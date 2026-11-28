@@ -12,6 +12,49 @@
   const WEATHER_REFRESH_INTERVAL_MS = 60 * 60 * 1000; // 1 heure
   const WEATHER_STALE_FALLBACK_MAX_MS = 4 * 60 * 60 * 1000; // 4 heures max en mode dégradé cache
 
+  const EMOTION_PHOTO_MAP = {
+    neutre: 'assets/emotions/neutre.jpg',
+    tristesse: 'assets/emotions/tristesse.jpg',
+    rire: 'assets/emotions/rire.jpg',
+    surprise: 'assets/emotions/surprise.jpg',
+    tendresse: 'assets/emotions/tendresse.jpg',
+    joie: 'assets/emotions/joie.jpg',
+    contrariete: 'assets/emotions/contrariete.jpg',
+    colere: 'assets/emotions/colere.jpg',
+    inquietude: 'assets/emotions/inquietude.jpg',
+    amour: 'assets/emotions/amour.jpg',
+  };
+
+  function normalizePaulineEmotion(rawEmotion, fallback = 'neutre') {
+    const cleaned = String(rawEmotion || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z]/g, '')
+      .trim();
+    if (cleaned && Object.prototype.hasOwnProperty.call(EMOTION_PHOTO_MAP, cleaned)) {
+      return cleaned;
+    }
+    return Object.prototype.hasOwnProperty.call(EMOTION_PHOTO_MAP, fallback)
+      ? fallback
+      : 'neutre';
+  }
+
+  function getPaulineEmotionPhoto(emotion) {
+    return EMOTION_PHOTO_MAP[normalizePaulineEmotion(emotion, 'neutre')];
+  }
+
+  function getLastPaulineEmotion(messages) {
+    if (!Array.isArray(messages)) return 'neutre';
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const msg = messages[i];
+      if (msg && msg.sender === 'pauline' && msg.emotion) {
+        return normalizePaulineEmotion(msg.emotion, 'neutre');
+      }
+    }
+    return 'neutre';
+  }
+
   const WMO_WEATHER_LABELS = {
     0: 'ciel dégagé',
     1: 'plutôt dégagé',
@@ -610,6 +653,7 @@
       .join('\n');
 
     const weatherBlock = formatWeatherForPrompt(weather, clock.nowMs);
+    const lastEmotion = getLastPaulineEmotion(messages);
 
     return [
       buildPersonaCoreBlock(firstName),
@@ -641,14 +685,51 @@
       '5. LANGUE & RYTHME : Parle comme une vraie Française d’aujourd’hui dans un échange quotidien (ou adapte-toi s’il écrit dans une autre langue). Fais des réponses concises et naturelles (2 à 4 phrases en général pour la lecture mobile et la voix), sauf si le contexte appelle une vraie confidence ou anecdote.',
       '6. STYLE : Pas de formules d’assistant IA, pas de « selon ma mémoire ». Reste fluide, authentique et incarnée.',
       '',
+      '=== EXPRESSION ÉMOTIONNELLE & FORMAT STRUCTURÉ DE SORTIE ===',
+      '- Expression actuellement affichée sur ton dernier message : ' + lastEmotion,
+      '- Valeurs strictement autorisées pour "emotion" : neutre, tristesse, rire, surprise, tendresse, joie, contrariete, colere, inquietude, amour.',
+      '- Détermine l’émotion DOMINANTE que TU ressens et exprimes dans ta réponse selon son sens réel et le contexte de la discussion (ex. ne confonds pas le sujet du message avec ton émotion : une plaisanterie peut être "rire", "tendresse" ou "contrariete" selon ton vrai ressenti).',
+      '- Si l’élan émotionnel reste dans le même registre qu’au message précédent, conserve "' + lastEmotion + '" plutôt que de changer artificiellement de photo à chaque message.',
+      '- Si aucune émotion marquée ne ressort, choisis "neutre".',
+      '- Réponds STRICTEMENT par un objet JSON valide au format exact :',
+      '{ "emotion": "<valeur_parmi_les_10>", "reply": "<ta réponse parlée exacte de Pauline, sans JSON ni nom d’émotion à l’intérieur>" }',
+      '',
       historyBlock ? '=== HISTORIQUE RÉCENT DE LA DISCUSSION ===\n' + historyBlock + '\n' : '',
       '=== NOUVEAU MESSAGE DE TON COMPAGNON ===',
       userMessage,
-      '',
-      'Réponds directement en tant que Pauline :',
     ]
       .filter((line) => line !== null && line !== undefined)
       .join('\n');
+  }
+
+  function parsePaulineChatResponse(rawText) {
+    const rawStr = String(rawText || '').trim();
+    if (!rawStr) {
+      return { reply: '', emotion: 'neutre' };
+    }
+    const parsed = parseGeminiJsonSafe(rawStr);
+    if (parsed && typeof parsed === 'object') {
+      const candidateReply =
+        typeof parsed.reply === 'string'
+          ? parsed.reply
+          : typeof parsed.text === 'string'
+            ? parsed.text
+            : typeof parsed.message === 'string'
+              ? parsed.message
+              : typeof parsed.reponse === 'string'
+                ? parsed.reponse
+                : '';
+      if (candidateReply && candidateReply.trim()) {
+        return {
+          reply: candidateReply.trim(),
+          emotion: normalizePaulineEmotion(parsed.emotion, 'neutre'),
+        };
+      }
+    }
+    return {
+      reply: rawStr,
+      emotion: 'neutre',
+    };
   }
 
   function buildExtractionPrompt(params) {
@@ -887,6 +968,10 @@
   window.PaulineContext = {
     SAINT_PIERRE_DES_CORPS_COORDS,
     WEATHER_REFRESH_INTERVAL_MS,
+    EMOTION_PHOTO_MAP,
+    normalizePaulineEmotion,
+    getPaulineEmotionPhoto,
+    getLastPaulineEmotion,
     getRealtimeClockContext,
     fetchWeatherForSaintPierre,
     ensureFreshWeather,
@@ -895,6 +980,7 @@
     selectRelevantMemories,
     formatEventsForPrompt,
     buildPaulinePrompt,
+    parsePaulineChatResponse,
     buildExtractionPrompt,
     parseGeminiJsonSafe,
     applyExtractionResult,

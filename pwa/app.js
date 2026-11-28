@@ -387,17 +387,21 @@
     }
 
     state.messages.forEach((msg) => {
-      els.chatMessages.appendChild(createMessageRow(msg.sender, msg.text));
+      els.chatMessages.appendChild(
+        createMessageRow(msg.sender, msg.text, { emotion: msg.emotion })
+      );
     });
 
     if (state.isSending) {
-      els.chatMessages.appendChild(createMessageRow('pauline', 'Pauline écrit…'));
+      els.chatMessages.appendChild(
+        createMessageRow('pauline', 'Pauline écrit…', { isTypingPlaceholder: true })
+      );
     }
 
     scrollChatToBottom();
   }
 
-  function createMessageRow(sender, text) {
+  function createMessageRow(sender, text, options = {}) {
     const isPauline = sender === 'pauline';
     const row = document.createElement('div');
     row.className = 'msg-row ' + (isPauline ? 'pauline' : 'user');
@@ -414,18 +418,55 @@
     }
 
     const bubble = document.createElement('div');
-    bubble.className = 'msg-bubble';
 
-    if (isPauline) {
+    if (isPauline && !options.isTypingPlaceholder) {
+      const emotionKey = window.PaulineContext
+        ? window.PaulineContext.normalizePaulineEmotion(options.emotion, 'neutre')
+        : 'neutre';
+      const photoUrl = window.PaulineContext
+        ? window.PaulineContext.getPaulineEmotionPhoto(emotionKey)
+        : 'assets/emotions/neutre.jpg';
+
+      bubble.className = 'msg-bubble msg-bubble-emotion';
+      bubble.dataset.emotion = emotionKey;
+
+      const bgImg = document.createElement('img');
+      bgImg.src = photoUrl;
+      bgImg.alt = '';
+      bgImg.decoding = 'async';
+      bgImg.className = 'msg-bubble-bg';
+      bgImg.setAttribute('aria-hidden', 'true');
+
+      const scrim = document.createElement('span');
+      scrim.className = 'msg-bubble-scrim';
+      scrim.setAttribute('aria-hidden', 'true');
+
+      const contentWrap = document.createElement('div');
+      contentWrap.className = 'msg-bubble-content';
+
       const nameTag = document.createElement('span');
       nameTag.className = 'msg-sender';
       nameTag.textContent = 'Pauline';
-      bubble.appendChild(nameTag);
-    }
 
-    const bodyText = document.createElement('span');
-    bodyText.textContent = text;
-    bubble.appendChild(bodyText);
+      const bodyText = document.createElement('span');
+      bodyText.textContent = text;
+
+      contentWrap.append(nameTag, bodyText);
+      bubble.append(bgImg, scrim, contentWrap);
+    } else {
+      bubble.className = 'msg-bubble';
+
+      if (isPauline) {
+        const nameTag = document.createElement('span');
+        nameTag.className = 'msg-sender';
+        nameTag.textContent = 'Pauline';
+        bubble.appendChild(nameTag);
+      }
+
+      const bodyText = document.createElement('span');
+      bodyText.textContent = text;
+      bubble.appendChild(bodyText);
+    }
 
     row.appendChild(bubble);
     return row;
@@ -1786,11 +1827,16 @@
       encodeURIComponent(model) +
       ':generateContent';
 
+    const generationConfig =
+      jsonMode === 'chat'
+        ? { responseMimeType: 'application/json', temperature: 0.85, maxOutputTokens: 760 }
+        : jsonMode
+          ? { responseMimeType: 'application/json', temperature: 0.2, maxOutputTokens: 640 }
+          : { temperature: 0.85, maxOutputTokens: 600 };
+
     const body = {
       contents: [{ role: 'user', parts: [{ text: promptText }] }],
-      generationConfig: jsonMode
-        ? { responseMimeType: 'application/json', temperature: 0.2, maxOutputTokens: 640 }
-        : { temperature: 0.85, maxOutputTokens: 600 },
+      generationConfig,
     };
 
     const controller = new AbortController();
@@ -1942,15 +1988,20 @@
     const promptText = buildPaulinePrompt(cleanText);
 
     try {
-      const reply = await callGemini(promptText, false);
-      if (!reply) {
+      const rawReply = await callGemini(promptText, window.PaulineContext ? 'chat' : false);
+      const parsedReply = window.PaulineContext
+        ? window.PaulineContext.parsePaulineChatResponse(rawReply)
+        : { reply: String(rawReply || '').trim(), emotion: 'neutre' };
+
+      if (!parsedReply.reply) {
         throw new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
       }
 
       const botMsg = {
         id: createId(),
         sender: 'pauline',
-        text: reply,
+        text: parsedReply.reply,
+        emotion: parsedReply.emotion,
         createdAt: Date.now(),
       };
       state.messages.push(botMsg);
@@ -1961,8 +2012,8 @@
       updateStatusLine();
       renderMessages();
 
-      speakText(reply);
-      maybeExtractMemory(cleanText, reply);
+      speakText(parsedReply.reply);
+      maybeExtractMemory(cleanText, parsedReply.reply);
     } catch (err) {
       state.isSending = false;
       updateSendButtonState();

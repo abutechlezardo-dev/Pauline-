@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pauline-pwa-v11';
+const CACHE_NAME = 'pauline-pwa-v12';
 
 const APP_SHELL_ASSETS = [
   './',
@@ -9,6 +9,16 @@ const APP_SHELL_ASSETS = [
   './piper-worker.js',
   './manifest.json',
   './assets/pauline.jpg',
+  './assets/emotions/neutre.jpg',
+  './assets/emotions/tristesse.jpg',
+  './assets/emotions/rire.jpg',
+  './assets/emotions/surprise.jpg',
+  './assets/emotions/tendresse.jpg',
+  './assets/emotions/joie.jpg',
+  './assets/emotions/contrariete.jpg',
+  './assets/emotions/colere.jpg',
+  './assets/emotions/inquietude.jpg',
+  './assets/emotions/amour.jpg',
   './icons/icon-192.png',
   './icons/icon-512.png',
   './icons/apple-touch-icon.png',
