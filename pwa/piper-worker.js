@@ -1,0 +1,799 @@
+/* Piper WASM + ONNX Runtime Web (1.20.1, single-thread) classic ES module Web Worker.
+ * Runs offline with cached OPFS voice weights, RAM-cached WASM/DATA buffers, batch phonemization,
+ * and zero-copy Float32Array PCM transfer back to the main thread. No SharedArrayBuffer required.
+ */
+
+const PIPER_VOICE_ID = 'fr_FR-siwis-medium';
+const PIPER_OPFS_DIR = 'piper';
+const PIPER_MODEL_FILENAME = PIPER_VOICE_ID + '.onnx';
+const PIPER_CONFIG_FILENAME = PIPER_VOICE_ID + '.onnx.json';
+
+const ORT_VERSION = '1.20.1';
+const ORT_DIST_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VERSION + '/dist/';
+const ORT_ESM_URL = ORT_DIST_BASE + 'ort.wasm.min.mjs';
+const ORT_WASM_MJS_URL = ORT_DIST_BASE + 'ort-wasm-simd-threaded.mjs';
+const ORT_WASM_BIN_URL = ORT_DIST_BASE + 'ort-wasm-simd-threaded.wasm';
+
+const PIPER_WASM_VERSION = '1.0.0';
+const PIPER_WASM_BASE =
+  'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@' + PIPER_WASM_VERSION + '/build/';
+const PIPER_PHONEMIZE_ESM_URLS = [
+  'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@' + PIPER_WASM_VERSION + '/+esm',
+  PIPER_WASM_BASE + 'piper_phonemize.js',
+];
+const PIPER_PHONEMIZE_WASM = PIPER_WASM_BASE + 'piper_phonemize.wasm';
+const PIPER_PHONEMIZE_DATA = PIPER_WASM_BASE + 'piper_phonemize.data';
+
+const workerState = {
+  ortModule: null,
+  ortPromise: null,
+  ortSession: null,
+  ortSessionPromise: null,
+  modelConfig: null,
+  phonemizerFactory: null,
+  phonemizerFactoryPromise: null,
+  phonemizeWasmBytes: null,
+  phonemizeDataBuffer: null,
+  assetsPreloadPromise: null,
+  warmPhonemizerPromise: null,
+  onnxQueue: Promise.resolve(),
+  cancelledRunIds: new Set(),
+};
+
+function wrapStageError(stageLabel, err) {
+  const raw = (err && (err.message || String(err))) || 'Erreur inconnue.';
+  if (raw.startsWith('[')) return err instanceof Error ? err : new Error(raw);
+  return new Error('[' + stageLabel + '] ' + raw);
+}
+
+function createCancelledError(runId) {
+  const err = new Error('Synthèse interrompue (run ' + runId + ').');
+  err.cancelled = true;
+  return err;
+}
+
+function isRunCancelled(runId) {
+  return runId !== undefined && runId !== null && workerState.cancelledRunIds.has(runId);
+}
+
+function markRunCancelled(runId) {
+  if (runId === undefined || runId === null) return;
+  workerState.cancelledRunIds.add(runId);
+  if (workerState.cancelledRunIds.size > 48) {
+    const first = workerState.cancelledRunIds.values().next().value;
+    workerState.cancelledRunIds.delete(first);
+  }
+}
+
+function resolveOrtNamespace(candidate) {
+  if (!candidate) return null;
+  if (candidate.InferenceSession && candidate.Tensor && candidate.env && candidate.env.wasm) {
+    return candidate;
+  }
+  if (
+    candidate.default &&
+    candidate.default.InferenceSession &&
+    candidate.default.Tensor &&
+    candidate.default.env &&
+    candidate.default.env.wasm
+  ) {
+    return candidate.default;
+  }
+  return null;
+}
+
+function applyOnnxSingleThreadConfig(ortCandidate) {
+  const ort = resolveOrtNamespace(ortCandidate);
+  if (!ort || !ort.env || !ort.env.wasm) return false;
+  ort.env.wasm.numThreads = 1;
+  ort.env.wasm.simd = true;
+  ort.env.wasm.proxy = false;
+  ort.env.wasm.wasmPaths = ORT_DIST_BASE;
+  return true;
+}
+
+async function ensureOnnxRuntimeConfigured() {
+  if (workerState.ortModule) {
+    applyOnnxSingleThreadConfig(workerState.ortModule);
+    return workerState.ortModule;
+  }
+  if (workerState.ortPromise) return workerState.ortPromise;
+
+  workerState.ortPromise = (async () => {
+    try {
+      const imported = await import(ORT_ESM_URL);
+      const ort = resolveOrtNamespace(imported);
+      if (!ort || !applyOnnxSingleThreadConfig(ort)) {
+        throw new Error('ONNX Runtime Web (' + ORT_VERSION + ') chargé sans API InferenceSession/Tensor.');
+      }
+      workerState.ortModule = ort;
+      return ort;
+    } catch (err) {
+      workerState.ortPromise = null;
+      throw wrapStageError('ONNX Runtime ' + ORT_VERSION, err);
+    }
+  })();
+
+  return workerState.ortPromise;
+}
+
+async function fetchValidatedAsset(url, kind) {
+  let response;
+  try {
+    response = await fetch(url, { mode: 'cors' });
+  } catch (fetchErr) {
+    throw wrapStageError('Préchargement WASM', fetchErr);
+  }
+  if (!response.ok) {
+    throw wrapStageError('Préchargement WASM', new Error('HTTP ' + response.status + ' sur ' + url));
+  }
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html')) {
+    throw wrapStageError(
+      'Préchargement WASM',
+      new Error('Réponse HTML inattendue au lieu de ' + kind + ' (' + url + ')')
+    );
+  }
+  const buffer = await response.arrayBuffer();
+  if (!buffer || buffer.byteLength === 0) {
+    throw wrapStageError('Préchargement WASM', new Error('Fichier vide : ' + url));
+  }
+  if (kind === 'wasm') {
+    const header = new Uint8Array(buffer.slice(0, 4));
+    const isWasm =
+      header.length === 4 &&
+      header[0] === 0x00 &&
+      header[1] === 0x61 &&
+      header[2] === 0x73 &&
+      header[3] === 0x6d;
+    if (!isWasm) {
+      throw wrapStageError('Préchargement WASM', new Error('En-tête WASM invalide pour ' + url));
+    }
+  }
+  return buffer;
+}
+
+async function ensureRuntimeAssetsPreloaded() {
+  if (workerState.phonemizeWasmBytes && workerState.phonemizeDataBuffer) {
+    return;
+  }
+  if (workerState.assetsPreloadPromise) {
+    return workerState.assetsPreloadPromise;
+  }
+
+  workerState.assetsPreloadPromise = (async () => {
+    try {
+      const [phonemizeWasmBuf, phonemizeDataBuf] = await Promise.all([
+        fetchValidatedAsset(PIPER_PHONEMIZE_WASM, 'wasm'),
+        fetchValidatedAsset(PIPER_PHONEMIZE_DATA, 'data'),
+        fetchValidatedAsset(ORT_ESM_URL, 'js'),
+        fetchValidatedAsset(ORT_WASM_MJS_URL, 'js'),
+        fetchValidatedAsset(ORT_WASM_BIN_URL, 'wasm'),
+        loadPiperPhonemizerFactory(),
+      ]);
+      workerState.phonemizeWasmBytes = new Uint8Array(phonemizeWasmBuf);
+      workerState.phonemizeDataBuffer = phonemizeDataBuf;
+    } catch (err) {
+      workerState.assetsPreloadPromise = null;
+      throw err;
+    }
+  })();
+
+  return workerState.assetsPreloadPromise;
+}
+
+async function loadPiperPhonemizerFactory() {
+  if (workerState.phonemizerFactory) return workerState.phonemizerFactory;
+  if (workerState.phonemizerFactoryPromise) return workerState.phonemizerFactoryPromise;
+
+  workerState.phonemizerFactoryPromise = (async () => {
+    let lastError = null;
+    for (let i = 0; i < PIPER_PHONEMIZE_ESM_URLS.length; i += 1) {
+      const url = PIPER_PHONEMIZE_ESM_URLS[i];
+      try {
+        const mod = await import(url);
+        const factory =
+          (mod && typeof mod.createPiperPhonemize === 'function' && mod.createPiperPhonemize) ||
+          (mod && typeof mod.default === 'function' && mod.default) ||
+          (typeof globalThis !== 'undefined' &&
+          typeof globalThis.createPiperPhonemize === 'function'
+            ? globalThis.createPiperPhonemize
+            : null);
+        if (factory) {
+          workerState.phonemizerFactory = factory;
+          return factory;
+        }
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    workerState.phonemizerFactoryPromise = null;
+    throw wrapStageError(
+      'Phonémisation WASM',
+      lastError || new Error('Factory createPiperPhonemize introuvable.')
+    );
+  })();
+
+  return workerState.phonemizerFactoryPromise;
+}
+
+async function findOpfsFileHandle(dirHandle, targetName, maxDepth = 3) {
+  if (!dirHandle) return null;
+  try {
+    return await dirHandle.getFileHandle(targetName);
+  } catch {
+    // Not in this directory
+  }
+  if (maxDepth <= 0 || typeof dirHandle.values !== 'function') return null;
+  for await (const entry of dirHandle.values()) {
+    if (entry && entry.kind === 'directory') {
+      const nested = await findOpfsFileHandle(entry, targetName, maxDepth - 1);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+async function findOpfsVoiceHandles() {
+  if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+    return { modelHandle: null, configHandle: null };
+  }
+  const root = await navigator.storage.getDirectory();
+  let modelHandle = null;
+  let configHandle = null;
+  try {
+    const piperDir = await root.getDirectoryHandle(PIPER_OPFS_DIR);
+    modelHandle = await findOpfsFileHandle(piperDir, PIPER_MODEL_FILENAME, 1);
+    configHandle = await findOpfsFileHandle(piperDir, PIPER_CONFIG_FILENAME, 1);
+  } catch {
+    // Directory not created yet
+  }
+  if (!modelHandle) {
+    modelHandle = await findOpfsFileHandle(root, PIPER_MODEL_FILENAME, 3);
+  }
+  if (!configHandle) {
+    configHandle = await findOpfsFileHandle(root, PIPER_CONFIG_FILENAME, 3);
+  }
+  return { modelHandle, configHandle };
+}
+
+async function isPiperModelStoredInOpfs() {
+  try {
+    const { modelHandle, configHandle } = await findOpfsVoiceHandles();
+    if (!modelHandle || !configHandle) return false;
+    const [modelFile, configFile] = await Promise.all([
+      modelHandle.getFile(),
+      configHandle.getFile(),
+    ]);
+    return Boolean(modelFile && modelFile.size > 1024 * 1024 && configFile && configFile.size > 50);
+  } catch {
+    return false;
+  }
+}
+
+async function readPiperAssetsFromOpfs() {
+  try {
+    const { modelHandle, configHandle } = await findOpfsVoiceHandles();
+    if (!modelHandle || !configHandle) {
+      throw new Error('Modèle ou configuration introuvable dans OPFS.');
+    }
+    const [modelFile, configFile] = await Promise.all([
+      modelHandle.getFile(),
+      configHandle.getFile(),
+    ]);
+    if (!modelFile || modelFile.size < 1024 * 1024) {
+      throw new Error(
+        'Fichier ONNX incomplet dans OPFS (' + (modelFile ? modelFile.size : 0) + ' o).'
+      );
+    }
+    const [modelBuffer, configText] = await Promise.all([
+      modelFile.arrayBuffer(),
+      configFile.text(),
+    ]);
+    const modelConfig = JSON.parse(configText);
+    if (!modelConfig || typeof modelConfig !== 'object') {
+      throw new Error('Fichier .onnx.json invalide.');
+    }
+    return {
+      modelBytes: new Uint8Array(modelBuffer),
+      modelConfig,
+    };
+  } catch (err) {
+    throw wrapStageError('Stockage OPFS', err);
+  }
+}
+
+async function ensureOnnxSessionReady() {
+  const ort = await ensureOnnxRuntimeConfigured();
+  if (workerState.ortSession && workerState.modelConfig) {
+    return {
+      ort,
+      ortSession: workerState.ortSession,
+      modelConfig: workerState.modelConfig,
+    };
+  }
+  if (workerState.ortSessionPromise) return workerState.ortSessionPromise;
+
+  workerState.ortSessionPromise = (async () => {
+    try {
+      const [{ modelBytes, modelConfig }] = await Promise.all([
+        readPiperAssetsFromOpfs(),
+        ensureRuntimeAssetsPreloaded(),
+      ]);
+      applyOnnxSingleThreadConfig(ort);
+      let ortSession;
+      try {
+        ortSession = await ort.InferenceSession.create(modelBytes, {
+          executionProviders: ['wasm'],
+        });
+      } catch (sessionErr) {
+        throw wrapStageError('Session ONNX', sessionErr);
+      }
+      workerState.ortSession = ortSession;
+      workerState.modelConfig = modelConfig;
+      return { ort, ortSession, modelConfig };
+    } catch (err) {
+      workerState.ortSession = null;
+      workerState.ortSessionPromise = null;
+      throw err;
+    }
+  })();
+
+  return workerState.ortSessionPromise;
+}
+
+async function createWarmPhonemizerSlot() {
+  await ensureRuntimeAssetsPreloaded();
+  const createPhonemizer = await loadPiperPhonemizerFactory();
+  const collector = { lines: [], errors: [] };
+
+  const moduleOptions = {
+    locateFile: (path) => {
+      if (!path) return path;
+      if (path.endsWith('.wasm')) return PIPER_PHONEMIZE_WASM;
+      if (path.endsWith('.data')) return PIPER_PHONEMIZE_DATA;
+      return PIPER_WASM_BASE + path;
+    },
+    getPreloadedPackage: (_remoteName, remoteSize) => {
+      const buf = workerState.phonemizeDataBuffer;
+      if (!buf) return null;
+      if (!remoteSize || buf.byteLength === remoteSize) {
+        return buf;
+      }
+      return null;
+    },
+    print: (line) => {
+      if (typeof line === 'string' && line.trim()) {
+        collector.lines.push(line.trim());
+      }
+    },
+    printErr: (errLine) => {
+      if (typeof errLine === 'string' && errLine.trim()) {
+        collector.errors.push(errLine.trim());
+      }
+    },
+  };
+
+  if (workerState.phonemizeWasmBytes) {
+    moduleOptions.wasmBinary = workerState.phonemizeWasmBytes;
+  }
+
+  const instance = await createPhonemizer(moduleOptions);
+  return { instance, collector };
+}
+
+function schedulePrewarmPhonemizer() {
+  if (workerState.warmPhonemizerPromise) return workerState.warmPhonemizerPromise;
+  workerState.warmPhonemizerPromise = createWarmPhonemizerSlot().catch(() => {
+    workerState.warmPhonemizerPromise = null;
+    return null;
+  });
+  return workerState.warmPhonemizerPromise;
+}
+
+async function acquireWarmPhonemizerSlot() {
+  let slot = null;
+  if (workerState.warmPhonemizerPromise) {
+    const pending = workerState.warmPhonemizerPromise;
+    workerState.warmPhonemizerPromise = null;
+    slot = await pending;
+  }
+  if (!slot) {
+    slot = await createWarmPhonemizerSlot();
+  }
+  return slot;
+}
+
+function mapPhonemesArrayToIds(phonemes, phonemeIdMap) {
+  if (!Array.isArray(phonemes) || !phonemeIdMap || typeof phonemeIdMap !== 'object') {
+    return [];
+  }
+  const ids = [];
+  const bos = phonemeIdMap['^'];
+  const pad = phonemeIdMap['_'];
+  const eos = phonemeIdMap['$'];
+  if (Array.isArray(bos)) ids.push(...bos);
+  if (Array.isArray(pad)) ids.push(...pad);
+  for (let i = 0; i < phonemes.length; i += 1) {
+    const mapped = phonemeIdMap[phonemes[i]];
+    if (Array.isArray(mapped)) {
+      ids.push(...mapped);
+      if (Array.isArray(pad)) ids.push(...pad);
+    }
+  }
+  if (Array.isArray(eos)) ids.push(...eos);
+  return ids;
+}
+
+function parsePhonemeLines(lines, modelConfig) {
+  const parsedIdsList = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (!line || !line.startsWith('{')) continue;
+    const parsed = JSON.parse(line);
+    const ids = [];
+    if (Array.isArray(parsed.phoneme_ids) && parsed.phoneme_ids.length > 0) {
+      for (let j = 0; j < parsed.phoneme_ids.length; j += 1) {
+        ids.push(Number(parsed.phoneme_ids[j]));
+      }
+    } else if (Array.isArray(parsed.phonemes) && modelConfig && modelConfig.phoneme_id_map) {
+      const mapped = mapPhonemesArrayToIds(parsed.phonemes, modelConfig.phoneme_id_map);
+      for (let j = 0; j < mapped.length; j += 1) {
+        ids.push(Number(mapped[j]));
+      }
+    }
+    if (ids.length > 0) {
+      parsedIdsList.push(ids);
+    }
+  }
+  return parsedIdsList;
+}
+
+async function runSinglePhonemize(text, espeakVoice, modelConfig) {
+  const slot = await acquireWarmPhonemizerSlot();
+  slot.collector.lines.length = 0;
+  slot.collector.errors.length = 0;
+  slot.instance.callMain([
+    '-l',
+    espeakVoice,
+    '--input',
+    JSON.stringify([{ text: String(text || '').trim() }]),
+    '--espeak_data',
+    '/espeak-ng-data',
+  ]);
+  const parsed = parsePhonemeLines(slot.collector.lines, modelConfig);
+  const merged = [];
+  for (let i = 0; i < parsed.length; i += 1) {
+    merged.push(...parsed[i]);
+  }
+  if (merged.length === 0) {
+    throw new Error(slot.collector.errors.join(' | ') || 'Aucun phoneme_id généré.');
+  }
+  return merged;
+}
+
+async function phonemizeChunksBatch(chunks, modelConfig, runId) {
+  const cleanChunks = Array.isArray(chunks)
+    ? chunks.map((c) => String(c || '').trim()).filter(Boolean)
+    : [];
+  if (cleanChunks.length === 0) return [];
+
+  const espeakVoice =
+    (modelConfig && modelConfig.espeak && modelConfig.espeak.voice) || 'fr';
+
+  try {
+    if (isRunCancelled(runId)) {
+      throw createCancelledError(runId);
+    }
+
+    const slot = await acquireWarmPhonemizerSlot();
+    if (isRunCancelled(runId)) {
+      throw createCancelledError(runId);
+    }
+
+    slot.collector.lines.length = 0;
+    slot.collector.errors.length = 0;
+    const payload = JSON.stringify(cleanChunks.map((text) => ({ text })));
+    slot.instance.callMain([
+      '-l',
+      espeakVoice,
+      '--input',
+      payload,
+      '--espeak_data',
+      '/espeak-ng-data',
+    ]);
+
+    const perLineIds = parsePhonemeLines(slot.collector.lines, modelConfig);
+
+    // Pre-warm the next phonemizer right away while ONNX inference/audio playback proceeds
+    schedulePrewarmPhonemizer();
+
+    if (cleanChunks.length === 1) {
+      if (perLineIds.length === 0) {
+        throw new Error(slot.collector.errors.join(' | ') || 'Aucun phoneme_id généré.');
+      }
+      if (perLineIds.length === 1) {
+        return perLineIds;
+      }
+      const mergedSingle = [];
+      for (let i = 0; i < perLineIds.length; i += 1) {
+        mergedSingle.push(...perLineIds[i]);
+      }
+      return [mergedSingle];
+    }
+
+    if (perLineIds.length === cleanChunks.length) {
+      return perLineIds;
+    }
+
+    // Fallback: if piper_phonemize emitted a different number of lines (e.g. multi-line clause),
+    // synthesize each chunk individually using RAM-cached WASM/data without blocking alignment.
+    const perChunkResults = [];
+    for (let i = 0; i < cleanChunks.length; i += 1) {
+      if (isRunCancelled(runId)) {
+        throw createCancelledError(runId);
+      }
+      perChunkResults.push(await runSinglePhonemize(cleanChunks[i], espeakVoice, modelConfig));
+    }
+    schedulePrewarmPhonemizer();
+    return perChunkResults;
+  } catch (err) {
+    if (err && err.cancelled) throw err;
+    throw wrapStageError('Phonémisation WASM', err);
+  }
+}
+
+function enqueueOnnxWork(taskFn) {
+  const next = workerState.onnxQueue.then(taskFn, taskFn);
+  workerState.onnxQueue = next.catch(() => undefined);
+  return next;
+}
+
+async function extractNormalizedFloatSamples(outputTensor) {
+  if (!outputTensor) {
+    throw new Error('Tenseur de sortie absent après session.run().');
+  }
+  let raw = null;
+  if (typeof outputTensor.getData === 'function') {
+    raw = await outputTensor.getData();
+  } else if (outputTensor.data != null) {
+    raw = outputTensor.data;
+  }
+  if (
+    !raw ||
+    (!(raw instanceof Float32Array) &&
+      !(raw instanceof Int16Array) &&
+      !(raw instanceof Float64Array) &&
+      !ArrayBuffer.isView(raw) &&
+      !Array.isArray(raw))
+  ) {
+    throw new Error('Format de sortie audio ONNX inattendu (data manquante).');
+  }
+
+  const len = raw.length;
+  if (len <= 0) {
+    throw new Error('Le tenseur audio de sortie est vide.');
+  }
+
+  const out = new Float32Array(len);
+  if (raw instanceof Int16Array) {
+    for (let i = 0; i < len; i += 1) {
+      out[i] = Math.max(-1, Math.min(1, raw[i] / 32768));
+    }
+  } else if (raw instanceof Float32Array) {
+    out.set(raw);
+  } else {
+    for (let i = 0; i < len; i += 1) {
+      out[i] = Number(raw[i]) || 0;
+    }
+  }
+  return out;
+}
+
+async function runOnnxForPhonemeIds(phonemeIds, runId) {
+  return enqueueOnnxWork(async () => {
+    if (isRunCancelled(runId)) {
+      throw createCancelledError(runId);
+    }
+
+    const { ort, ortSession, modelConfig } = await ensureOnnxSessionReady();
+    if (isRunCancelled(runId)) {
+      throw createCancelledError(runId);
+    }
+
+    let inputTensor = null;
+    let lengthsTensor = null;
+    let scalesTensor = null;
+    let sidTensor = null;
+    let outputTensor = null;
+
+    try {
+      let results;
+      try {
+        const phonemeBigInts = BigInt64Array.from(phonemeIds, (id) => BigInt(id));
+        inputTensor = new ort.Tensor('int64', phonemeBigInts, [1, phonemeBigInts.length]);
+        lengthsTensor = new ort.Tensor(
+          'int64',
+          BigInt64Array.from([BigInt(phonemeBigInts.length)]),
+          [1]
+        );
+        const noiseScale = Number(modelConfig?.inference?.noise_scale ?? 0.667);
+        const lengthScale = Number(modelConfig?.inference?.length_scale ?? 1.0);
+        const noiseW = Number(modelConfig?.inference?.noise_w ?? 0.8);
+        scalesTensor = new ort.Tensor(
+          'float32',
+          new Float32Array([noiseScale, lengthScale, noiseW]),
+          [3]
+        );
+
+        const feeds = {
+          input: inputTensor,
+          input_lengths: lengthsTensor,
+          scales: scalesTensor,
+        };
+        if (Array.isArray(ortSession.inputNames) && ortSession.inputNames.includes('sid')) {
+          const speakerMap = modelConfig && modelConfig.speaker_id_map;
+          const defaultSid =
+            speakerMap && typeof speakerMap === 'object'
+              ? Number(Object.values(speakerMap)[0] ?? 0)
+              : 0;
+          sidTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(defaultSid)]), [1]);
+          feeds.sid = sidTensor;
+        }
+
+        results = await ortSession.run(feeds);
+      } catch (inferErr) {
+        throw wrapStageError('Inférence Tensor', inferErr);
+      }
+
+      if (isRunCancelled(runId)) {
+        throw createCancelledError(runId);
+      }
+
+      const outKey =
+        (Array.isArray(ortSession.outputNames) && ortSession.outputNames[0]) || 'output';
+      outputTensor =
+        (results && results[outKey]) || (results && Object.values(results)[0]) || null;
+
+      let floatSamples;
+      try {
+        floatSamples = await extractNormalizedFloatSamples(outputTensor);
+      } catch (extractErr) {
+        throw wrapStageError('Encodage Audio', extractErr);
+      }
+
+      const sampleRate = Number(modelConfig?.audio?.sample_rate || 22050);
+      return {
+        samples: floatSamples,
+        sampleRate,
+      };
+    } finally {
+      [inputTensor, lengthsTensor, scalesTensor, sidTensor, outputTensor].forEach((tensor) => {
+        if (tensor && typeof tensor.dispose === 'function') {
+          try {
+            tensor.dispose();
+          } catch {
+            // Ignore dispose failures
+          }
+        }
+      });
+    }
+  });
+}
+
+async function handleWorkerInit(payload) {
+  const forceReload = Boolean(payload && payload.forceReload);
+  const verifyInference = Boolean(payload && payload.verifyInference);
+
+  if (forceReload) {
+    await resetSessionInternal();
+  }
+
+  const stored = await isPiperModelStoredInOpfs();
+  if (!stored) {
+    return { stored: false };
+  }
+
+  const { modelConfig } = await ensureOnnxSessionReady();
+  schedulePrewarmPhonemizer();
+
+  if (verifyInference) {
+    const [phonemeIds] = await phonemizeChunksBatch(['Bonjour, ma voix est prête.'], modelConfig, null);
+    const audio = await runOnnxForPhonemeIds(phonemeIds, null);
+    if (!audio || !audio.samples || audio.samples.length === 0) {
+      throw wrapStageError('Encodage Audio', new Error('La vérification audio Piper a échoué.'));
+    }
+  }
+
+  const sampleRate = Number(modelConfig?.audio?.sample_rate || 22050);
+  return { stored: true, sampleRate };
+}
+
+async function resetSessionInternal() {
+  if (workerState.ortSession && typeof workerState.ortSession.release === 'function') {
+    try {
+      await workerState.ortSession.release();
+    } catch {
+      // Ignore release errors
+    }
+  }
+  workerState.ortSession = null;
+  workerState.ortSessionPromise = null;
+  workerState.modelConfig = null;
+  workerState.warmPhonemizerPromise = null;
+}
+
+self.addEventListener('message', async (event) => {
+  const data = event.data || {};
+  const id = data.id;
+  const type = data.type;
+  const payload = data.payload || {};
+
+  if (type === 'cancel') {
+    markRunCancelled(payload.runId);
+    return;
+  }
+
+  try {
+    if (type === 'init') {
+      const result = await handleWorkerInit(payload);
+      self.postMessage({ id, ok: true, result });
+      return;
+    }
+
+    if (type === 'resetSession') {
+      await resetSessionInternal();
+      self.postMessage({ id, ok: true, result: { reset: true } });
+      return;
+    }
+
+    if (type === 'phonemizeBatch') {
+      const runId = payload.runId;
+      const chunks = payload.chunks || [];
+      const { modelConfig } = await ensureOnnxSessionReady();
+      const phonemeIdsPerChunk = await phonemizeChunksBatch(chunks, modelConfig, runId);
+      const sampleRate = Number(modelConfig?.audio?.sample_rate || 22050);
+      self.postMessage({
+        id,
+        ok: true,
+        result: { phonemeIdsPerChunk, sampleRate },
+      });
+      return;
+    }
+
+    if (type === 'synthesizeFromPhonemeIds') {
+      const runId = payload.runId;
+      const phonemeIds = payload.phonemeIds || [];
+      const { samples, sampleRate } = await runOnnxForPhonemeIds(phonemeIds, runId);
+      const samplesBuffer = samples.buffer;
+      self.postMessage(
+        { id, ok: true, result: { samplesBuffer, sampleRate } },
+        [samplesBuffer]
+      );
+      return;
+    }
+
+    if (type === 'synthesizeText') {
+      const runId = payload.runId;
+      const text = payload.text || '';
+      const { modelConfig } = await ensureOnnxSessionReady();
+      const [phonemeIds] = await phonemizeChunksBatch([text], modelConfig, runId);
+      const { samples, sampleRate } = await runOnnxForPhonemeIds(phonemeIds, runId);
+      const samplesBuffer = samples.buffer;
+      self.postMessage(
+        { id, ok: true, result: { samplesBuffer, sampleRate } },
+        [samplesBuffer]
+      );
+      return;
+    }
+
+    throw new Error('Commande Worker Piper inconnue : ' + type);
+  } catch (err) {
+    self.postMessage({
+      id,
+      ok: false,
+      cancelled: Boolean(err && err.cancelled),
+      error: (err && (err.message || String(err))) || 'Erreur Worker Piper inconnue.',
+    });
+  }
+});

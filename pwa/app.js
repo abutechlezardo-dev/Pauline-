@@ -4,6 +4,9 @@
   const STORAGE_KEYS = {
     messages: 'pauline_pwa_messages_v1',
     memories: 'pauline_pwa_memories_v1',
+    events: 'pauline_pwa_events_v1',
+    weather: 'pauline_pwa_weather_v1',
+    memoryUsage: 'pauline_pwa_memory_usage_v1',
     settings: 'pauline_pwa_settings_v1',
   };
 
@@ -25,26 +28,8 @@
   const PIPER_OPFS_DIR = 'piper';
   const PIPER_MODEL_FILENAME = PIPER_VOICE_ID + '.onnx';
   const PIPER_CONFIG_FILENAME = PIPER_VOICE_ID + '.onnx.json';
+  const PIPER_WORKER_URL = './piper-worker.js';
   const ORT_VERSION = '1.20.1';
-  const ORT_DIST_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VERSION + '/dist/';
-  const ORT_ESM_URL = ORT_DIST_BASE + 'ort.wasm.min.mjs';
-  const PIPER_WASM_VERSION = '1.0.0';
-  const PIPER_WASM_BASE =
-    'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@' + PIPER_WASM_VERSION + '/build/';
-  const PIPER_PHONEMIZE_ESM_URLS = [
-    'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@' + PIPER_WASM_VERSION + '/+esm',
-    PIPER_WASM_BASE + 'piper_phonemize.js',
-  ];
-  const PIPER_PHONEMIZE_WASM = PIPER_WASM_BASE + 'piper_phonemize.wasm';
-  const PIPER_PHONEMIZE_DATA = PIPER_WASM_BASE + 'piper_phonemize.data';
-  const PIPER_RUNTIME_ASSETS = [
-    { url: ORT_ESM_URL, kind: 'js' },
-    { url: ORT_DIST_BASE + 'ort-wasm-simd-threaded.mjs', kind: 'js' },
-    { url: ORT_DIST_BASE + 'ort-wasm-simd-threaded.wasm', kind: 'wasm' },
-    { url: PIPER_PHONEMIZE_ESM_URLS[0], kind: 'js' },
-    { url: PIPER_PHONEMIZE_WASM, kind: 'wasm' },
-    { url: PIPER_PHONEMIZE_DATA, kind: 'data' },
-  ];
 
   const FEMALE_VOICE_HINTS = [
     'female',
@@ -100,6 +85,9 @@
     activeTab: 'chat',
     messages: loadJson(STORAGE_KEYS.messages, []),
     memories: loadJson(STORAGE_KEYS.memories, []),
+    events: loadJson(STORAGE_KEYS.events, []),
+    weather: loadJson(STORAGE_KEYS.weather, null),
+    memoryUsage: loadJson(STORAGE_KEYS.memoryUsage, {}),
     settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.settings, {}) },
     isSending: false,
     isListening: false,
@@ -121,15 +109,13 @@
       stepLabel: '',
       message: '',
       lastError: '',
-      phonemizerFactory: null,
-      phonemizerPromise: null,
-      ortModule: null,
-      ortPromise: null,
-      ortSession: null,
-      ortSessionPromise: null,
-      modelConfig: null,
-      runtimeReady: false,
+      worker: null,
+      workerMsgId: 0,
+      workerPending: new Map(),
+      initPromise: null,
+      workerReady: false,
       verified: false,
+      sampleRate: 22050,
     },
   };
 
@@ -657,38 +643,12 @@
 
   function isPiperBrowserSupported() {
     return (
+      typeof Worker === 'function' &&
       typeof WebAssembly === 'object' &&
       typeof navigator !== 'undefined' &&
       navigator.storage &&
       typeof navigator.storage.getDirectory === 'function'
     );
-  }
-
-  function resolveOrtNamespace(candidate) {
-    if (!candidate) return null;
-    if (candidate.InferenceSession && candidate.Tensor && candidate.env && candidate.env.wasm) {
-      return candidate;
-    }
-    if (
-      candidate.default &&
-      candidate.default.InferenceSession &&
-      candidate.default.Tensor &&
-      candidate.default.env &&
-      candidate.default.env.wasm
-    ) {
-      return candidate.default;
-    }
-    return null;
-  }
-
-  function applyOnnxSingleThreadConfig(ortCandidate) {
-    const ort = resolveOrtNamespace(ortCandidate);
-    if (!ort || !ort.env || !ort.env.wasm) return false;
-    ort.env.wasm.numThreads = 1;
-    ort.env.wasm.simd = true;
-    ort.env.wasm.proxy = false;
-    ort.env.wasm.wasmPaths = ORT_DIST_BASE;
-    return true;
   }
 
   function formatPiperError(err) {
@@ -714,191 +674,159 @@
     return new Error('[' + stageLabel + '] ' + raw);
   }
 
-  async function ensureOnnxRuntimeConfigured() {
-    if (state.piper.ortModule) {
-      applyOnnxSingleThreadConfig(state.piper.ortModule);
-      return state.piper.ortModule;
-    }
-    if (state.piper.ortPromise) return state.piper.ortPromise;
-
-    state.piper.ortPromise = (async () => {
-      try {
-        const imported = await import(ORT_ESM_URL);
-        const ort = resolveOrtNamespace(imported);
-        if (!ort || !applyOnnxSingleThreadConfig(ort)) {
-          throw new Error('ONNX Runtime Web (' + ORT_VERSION + ') chargé sans API InferenceSession/Tensor.');
-        }
-        state.piper.ortModule = ort;
-        return ort;
-      } catch (err) {
-        state.piper.ortPromise = null;
-        throw wrapPiperStageError('ONNX Runtime ' + ORT_VERSION, err);
-      }
-    })();
-
-    return state.piper.ortPromise;
+  function createPiperCancelledError() {
+    const err = new Error('Synthèse vocale interrompue.');
+    err.cancelled = true;
+    return err;
   }
 
-  async function preloadPiperRuntimeAssets() {
-    for (let i = 0; i < PIPER_RUNTIME_ASSETS.length; i += 1) {
-      const asset = PIPER_RUNTIME_ASSETS[i];
-      let response;
+  function rejectAllPendingWorkerCalls(reasonErr) {
+    state.piper.workerPending.forEach((entry) => {
       try {
-        response = await fetch(asset.url, { mode: 'cors' });
-      } catch (fetchErr) {
-        throw wrapPiperStageError('Préchargement WASM', fetchErr);
+        entry.reject(reasonErr);
+      } catch {
+        // Ignore reject errors
       }
-      if (!response.ok) {
-        throw wrapPiperStageError(
-          'Préchargement WASM',
-          new Error('HTTP ' + response.status + ' sur ' + asset.url)
-        );
-      }
-      const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      if (contentType.includes('text/html')) {
-        throw wrapPiperStageError(
-          'Préchargement WASM',
-          new Error('Réponse HTML inattendue au lieu de ' + asset.kind + ' (' + asset.url + ')')
-        );
-      }
-      const buffer = await response.arrayBuffer();
-      if (!buffer || buffer.byteLength === 0) {
-        throw wrapPiperStageError('Préchargement WASM', new Error('Fichier vide : ' + asset.url));
-      }
-      if (asset.kind === 'wasm') {
-        const header = new Uint8Array(buffer.slice(0, 4));
-        const isWasm =
-          header.length === 4 &&
-          header[0] === 0x00 &&
-          header[1] === 0x61 &&
-          header[2] === 0x73 &&
-          header[3] === 0x6d;
-        if (!isWasm) {
-          throw wrapPiperStageError(
-            'Préchargement WASM',
-            new Error('En-tête WASM invalide pour ' + asset.url)
-          );
-        }
-      }
-    }
-    state.piper.runtimeReady = true;
+    });
+    state.piper.workerPending.clear();
   }
 
-  async function loadPiperPhonemizerFactory() {
-    if (state.piper.phonemizerFactory) return state.piper.phonemizerFactory;
-    if (state.piper.phonemizerPromise) return state.piper.phonemizerPromise;
-
-    state.piper.phonemizerPromise = (async () => {
-      let lastError = null;
-      for (let i = 0; i < PIPER_PHONEMIZE_ESM_URLS.length; i += 1) {
-        const url = PIPER_PHONEMIZE_ESM_URLS[i];
-        try {
-          const mod = await import(url);
-          const factory =
-            (mod && typeof mod.createPiperPhonemize === 'function' && mod.createPiperPhonemize) ||
-            (mod && typeof mod.default === 'function' && mod.default) ||
-            (typeof globalThis !== 'undefined' &&
-            typeof globalThis.createPiperPhonemize === 'function'
-              ? globalThis.createPiperPhonemize
-              : null);
-          if (factory) {
-            state.piper.phonemizerFactory = factory;
-            return factory;
-          }
-        } catch (err) {
-          lastError = err;
-        }
+  function terminatePiperWorker(reasonMessage) {
+    if (state.piper.worker) {
+      try {
+        state.piper.worker.terminate();
+      } catch {
+        // Ignore terminate failures
       }
-      state.piper.phonemizerPromise = null;
+      state.piper.worker = null;
+    }
+    state.piper.workerReady = false;
+    state.piper.initPromise = null;
+    rejectAllPendingWorkerCalls(new Error(reasonMessage || 'Worker Piper arrêté.'));
+  }
+
+  function getOrCreatePiperWorker() {
+    if (state.piper.worker) return state.piper.worker;
+    if (!isPiperBrowserSupported()) {
       throw wrapPiperStageError(
-        'Phonémisation WASM',
-        lastError || new Error('Factory createPiperPhonemize introuvable.')
+        'Web Worker',
+        new Error('Web Worker / WebAssembly / OPFS non supporté sur ce navigateur.')
       );
-    })();
+    }
 
-    return state.piper.phonemizerPromise;
-  }
-
-  async function findOpfsFileHandle(dirHandle, targetName, maxDepth = 3) {
-    if (!dirHandle) return null;
+    let worker;
     try {
-      return await dirHandle.getFileHandle(targetName);
-    } catch {
-      // Not directly in this directory
-    }
-    if (maxDepth <= 0 || typeof dirHandle.values !== 'function') return null;
-    for await (const entry of dirHandle.values()) {
-      if (entry && entry.kind === 'directory') {
-        const nested = await findOpfsFileHandle(entry, targetName, maxDepth - 1);
-        if (nested) return nested;
-      }
-    }
-    return null;
-  }
-
-  async function findOpfsVoiceHandles() {
-    const root = await navigator.storage.getDirectory();
-    let modelHandle = null;
-    let configHandle = null;
-    try {
-      const piperDir = await root.getDirectoryHandle(PIPER_OPFS_DIR);
-      modelHandle = await findOpfsFileHandle(piperDir, PIPER_MODEL_FILENAME, 1);
-      configHandle = await findOpfsFileHandle(piperDir, PIPER_CONFIG_FILENAME, 1);
-    } catch {
-      // Directory does not exist yet
-    }
-    if (!modelHandle) {
-      modelHandle = await findOpfsFileHandle(root, PIPER_MODEL_FILENAME, 3);
-    }
-    if (!configHandle) {
-      configHandle = await findOpfsFileHandle(root, PIPER_CONFIG_FILENAME, 3);
-    }
-    return { root, modelHandle, configHandle };
-  }
-
-  async function isPiperModelStoredInOpfs() {
-    if (!isPiperBrowserSupported()) return false;
-    try {
-      const { modelHandle, configHandle } = await findOpfsVoiceHandles();
-      if (!modelHandle || !configHandle) return false;
-      const [modelFile, configFile] = await Promise.all([
-        modelHandle.getFile(),
-        configHandle.getFile(),
-      ]);
-      return Boolean(modelFile && modelFile.size > 1024 * 1024 && configFile && configFile.size > 50);
-    } catch {
-      return false;
-    }
-  }
-
-  async function readPiperAssetsFromOpfs() {
-    try {
-      const { modelHandle, configHandle } = await findOpfsVoiceHandles();
-      if (!modelHandle || !configHandle) {
-        throw new Error('Modèle ou configuration introuvable dans OPFS.');
-      }
-      const [modelFile, configFile] = await Promise.all([
-        modelHandle.getFile(),
-        configHandle.getFile(),
-      ]);
-      if (!modelFile || modelFile.size < 1024 * 1024) {
-        throw new Error('Fichier ONNX incomplet dans OPFS (' + (modelFile ? modelFile.size : 0) + ' o).');
-      }
-      const [modelBuffer, configText] = await Promise.all([
-        modelFile.arrayBuffer(),
-        configFile.text(),
-      ]);
-      const modelConfig = JSON.parse(configText);
-      if (!modelConfig || typeof modelConfig !== 'object') {
-        throw new Error('Fichier .onnx.json invalide.');
-      }
-      return {
-        modelBytes: new Uint8Array(modelBuffer),
-        modelConfig,
-      };
+      worker = new Worker(PIPER_WORKER_URL, { type: 'module' });
     } catch (err) {
-      throw wrapPiperStageError('Stockage OPFS', err);
+      throw wrapPiperStageError('Web Worker', err);
     }
+
+    worker.onmessage = (event) => {
+      const msg = event.data || {};
+      const entry = state.piper.workerPending.get(msg.id);
+      if (!entry) return;
+      state.piper.workerPending.delete(msg.id);
+      if (msg.ok) {
+        entry.resolve(msg.result);
+      } else if (msg.cancelled) {
+        entry.reject(createPiperCancelledError());
+      } else {
+        entry.reject(new Error(msg.error || 'Erreur inconnue dans le Worker Piper.'));
+      }
+    };
+
+    worker.onerror = (event) => {
+      const detail = (event && event.message) || 'Erreur fatale dans le Web Worker Piper.';
+      terminatePiperWorker('[Web Worker] ' + detail);
+    };
+
+    worker.onmessageerror = () => {
+      terminatePiperWorker('[Web Worker] Message invalide reçu du Worker Piper.');
+    };
+
+    state.piper.worker = worker;
+    return worker;
+  }
+
+  function callPiperWorker(type, payload = {}, options = {}) {
+    const worker = getOrCreatePiperWorker();
+    const msgId = (state.piper.workerMsgId += 1);
+    const runId = options.runId !== undefined ? options.runId : null;
+    return new Promise((resolve, reject) => {
+      if (runId !== null && runId !== state.speechRunId) {
+        reject(createPiperCancelledError());
+        return;
+      }
+      state.piper.workerPending.set(msgId, { resolve, reject, runId });
+      try {
+        worker.postMessage({ id: msgId, type, payload });
+      } catch (postErr) {
+        state.piper.workerPending.delete(msgId);
+        reject(wrapPiperStageError('Web Worker', postErr));
+      }
+    });
+  }
+
+  function cancelPiperWorkerRun(cancelledRunId) {
+    if (cancelledRunId === undefined || cancelledRunId === null) return;
+    const cancelErr = createPiperCancelledError();
+    state.piper.workerPending.forEach((entry, msgId) => {
+      if (entry.runId === cancelledRunId) {
+        state.piper.workerPending.delete(msgId);
+        try {
+          entry.reject(cancelErr);
+        } catch {
+          // Ignore reject failures
+        }
+      }
+    });
+    if (state.piper.worker) {
+      try {
+        state.piper.worker.postMessage({
+          type: 'cancel',
+          payload: { runId: cancelledRunId },
+        });
+      } catch {
+        // Ignore postMessage failure on cancel
+      }
+    }
+  }
+
+  async function ensurePiperWorkerReady(options = {}) {
+    const forceReload = Boolean(options.forceReload);
+    const verifyInference = Boolean(options.verifyInference);
+
+    if (!forceReload && !verifyInference && state.piper.workerReady && state.piper.worker) {
+      return { stored: true, sampleRate: state.piper.sampleRate };
+    }
+    if (!forceReload && !verifyInference && state.piper.initPromise) {
+      return state.piper.initPromise;
+    }
+
+    const promise = callPiperWorker('init', { forceReload, verifyInference })
+      .then((res) => {
+        if (res && res.stored) {
+          state.piper.workerReady = true;
+          if (res.sampleRate) {
+            state.piper.sampleRate = Number(res.sampleRate);
+          }
+        } else {
+          state.piper.workerReady = false;
+        }
+        return res;
+      })
+      .catch((err) => {
+        state.piper.workerReady = false;
+        throw err;
+      })
+      .finally(() => {
+        if (state.piper.initPromise === promise) {
+          state.piper.initPromise = null;
+        }
+      });
+
+    state.piper.initPromise = promise;
+    return promise;
   }
 
   async function writeOpfsFile(dirHandle, filename, blobOrBytes) {
@@ -952,131 +880,6 @@
     return merged.buffer;
   }
 
-  function mapPhonemesArrayToIds(phonemes, phonemeIdMap) {
-    if (!Array.isArray(phonemes) || !phonemeIdMap || typeof phonemeIdMap !== 'object') {
-      return [];
-    }
-    const ids = [];
-    const bos = phonemeIdMap['^'];
-    const pad = phonemeIdMap['_'];
-    const eos = phonemeIdMap['$'];
-    if (Array.isArray(bos)) ids.push(...bos);
-    if (Array.isArray(pad)) ids.push(...pad);
-    for (let i = 0; i < phonemes.length; i += 1) {
-      const mapped = phonemeIdMap[phonemes[i]];
-      if (Array.isArray(mapped)) {
-        ids.push(...mapped);
-        if (Array.isArray(pad)) ids.push(...pad);
-      }
-    }
-    if (Array.isArray(eos)) ids.push(...eos);
-    return ids;
-  }
-
-  async function phonemizeTextForPiper(text, modelConfig) {
-    const cleanInput = String(text || '').trim();
-    if (!cleanInput) return [];
-
-    const createPhonemizer = await loadPiperPhonemizerFactory();
-    const espeakVoice =
-      (modelConfig && modelConfig.espeak && modelConfig.espeak.voice) || 'fr';
-    const collectedLines = [];
-    const collectedErrors = [];
-
-    try {
-      const phonemizer = await createPhonemizer({
-        locateFile: (path) => {
-          if (!path) return path;
-          if (path.endsWith('.wasm')) return PIPER_PHONEMIZE_WASM;
-          if (path.endsWith('.data')) return PIPER_PHONEMIZE_DATA;
-          return PIPER_WASM_BASE + path;
-        },
-        print: (line) => {
-          if (typeof line === 'string' && line.trim()) {
-            collectedLines.push(line.trim());
-          }
-        },
-        printErr: (errLine) => {
-          if (typeof errLine === 'string' && errLine.trim()) {
-            collectedErrors.push(errLine.trim());
-          }
-        },
-      });
-
-      const inputPayload = JSON.stringify([{ text: cleanInput }]);
-      phonemizer.callMain([
-        '-l',
-        espeakVoice,
-        '--input',
-        inputPayload,
-        '--espeak_data',
-        '/espeak-ng-data',
-      ]);
-
-      const phonemeIds = [];
-      for (let i = 0; i < collectedLines.length; i += 1) {
-        const line = collectedLines[i];
-        if (!line.startsWith('{')) continue;
-        const parsed = JSON.parse(line);
-        if (Array.isArray(parsed.phoneme_ids) && parsed.phoneme_ids.length > 0) {
-          for (let j = 0; j < parsed.phoneme_ids.length; j += 1) {
-            phonemeIds.push(Number(parsed.phoneme_ids[j]));
-          }
-        } else if (Array.isArray(parsed.phonemes) && modelConfig && modelConfig.phoneme_id_map) {
-          const mapped = mapPhonemesArrayToIds(parsed.phonemes, modelConfig.phoneme_id_map);
-          for (let j = 0; j < mapped.length; j += 1) {
-            phonemeIds.push(Number(mapped[j]));
-          }
-        }
-      }
-
-      if (phonemeIds.length === 0) {
-        throw new Error(
-          collectedErrors.join(' | ') || 'Aucun phoneme_id généré pour la phrase.'
-        );
-      }
-      return phonemeIds;
-    } catch (err) {
-      throw wrapPiperStageError('Phonémisation WASM', err);
-    }
-  }
-
-  async function createOrGetOnnxPiperRuntime() {
-    const ort = await ensureOnnxRuntimeConfigured();
-    if (state.piper.ortSession && state.piper.modelConfig) {
-      return {
-        ort,
-        ortSession: state.piper.ortSession,
-        modelConfig: state.piper.modelConfig,
-      };
-    }
-    if (state.piper.ortSessionPromise) return state.piper.ortSessionPromise;
-
-    state.piper.ortSessionPromise = (async () => {
-      try {
-        const { modelBytes, modelConfig } = await readPiperAssetsFromOpfs();
-        applyOnnxSingleThreadConfig(ort);
-        let ortSession;
-        try {
-          ortSession = await ort.InferenceSession.create(modelBytes, {
-            executionProviders: ['wasm'],
-          });
-        } catch (sessionErr) {
-          throw wrapPiperStageError('Session ONNX', sessionErr);
-        }
-        state.piper.ortSession = ortSession;
-        state.piper.modelConfig = modelConfig;
-        return { ort, ortSession, modelConfig };
-      } catch (err) {
-        state.piper.ortSession = null;
-        state.piper.ortSessionPromise = null;
-        throw err;
-      }
-    })();
-
-    return state.piper.ortSessionPromise;
-  }
-
   function encodePcmSamplesToWavBuffer(rawSamples, sampleRate) {
     const length = rawSamples && typeof rawSamples.length === 'number' ? rawSamples.length : 0;
     if (length <= 0) {
@@ -1099,8 +902,8 @@
     writeAscii(8, 'WAVE');
     writeAscii(12, 'fmt ');
     view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true); // PCM
-    view.setUint16(22, 1, true); // Mono
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
     view.setUint32(24, rate, true);
     view.setUint32(28, rate * 2, true);
     view.setUint16(32, 2, true);
@@ -1125,126 +928,6 @@
     }
 
     return buffer;
-  }
-
-  async function extractOutputAudioSamples(outputTensor) {
-    if (!outputTensor) {
-      throw new Error('Tenseur de sortie absent après session.run().');
-    }
-    let samples = null;
-    if (typeof outputTensor.getData === 'function') {
-      samples = await outputTensor.getData();
-    } else if (outputTensor.data != null) {
-      samples = outputTensor.data;
-    }
-    if (
-      !samples ||
-      (!(samples instanceof Float32Array) &&
-        !(samples instanceof Int16Array) &&
-        !(samples instanceof Float64Array) &&
-        !ArrayBuffer.isView(samples) &&
-        !Array.isArray(samples))
-    ) {
-      throw new Error('Format de sortie audio ONNX inattendu (data manquante).');
-    }
-    return samples;
-  }
-
-  async function validateAudioBlob(rawAudio) {
-    let wavBlob = null;
-    if (rawAudio instanceof Blob) {
-      wavBlob = rawAudio;
-    } else if (rawAudio instanceof ArrayBuffer || ArrayBuffer.isView(rawAudio)) {
-      wavBlob = new Blob([rawAudio], { type: 'audio/wav' });
-    }
-    if (!wavBlob || wavBlob.size <= 44) {
-      throw new Error('Audio WAV généré vide ou incomplet (' + (wavBlob ? wavBlob.size : 0) + ' o).');
-    }
-    const header = new Uint8Array(await wavBlob.slice(0, 4).arrayBuffer());
-    const isRiff =
-      header.length === 4 &&
-      header[0] === 0x52 &&
-      header[1] === 0x49 &&
-      header[2] === 0x46 &&
-      header[3] === 0x46;
-    if (!isRiff) {
-      throw new Error('Le flux généré par Piper n’est pas un WAV valide.');
-    }
-    return wavBlob;
-  }
-
-  async function synthesizePiperWav(text) {
-    const { ort, ortSession, modelConfig } = await createOrGetOnnxPiperRuntime();
-    const phonemeIds = await phonemizeTextForPiper(text, modelConfig);
-
-    let inputTensor = null;
-    let lengthsTensor = null;
-    let scalesTensor = null;
-    let sidTensor = null;
-    let outputTensor = null;
-
-    try {
-      let results;
-      try {
-        const phonemeBigInts = BigInt64Array.from(phonemeIds, (id) => BigInt(id));
-        inputTensor = new ort.Tensor('int64', phonemeBigInts, [1, phonemeBigInts.length]);
-        lengthsTensor = new ort.Tensor(
-          'int64',
-          BigInt64Array.from([BigInt(phonemeBigInts.length)]),
-          [1]
-        );
-        const noiseScale = Number(modelConfig?.inference?.noise_scale ?? 0.667);
-        const lengthScale = Number(modelConfig?.inference?.length_scale ?? 1.0);
-        const noiseW = Number(modelConfig?.inference?.noise_w ?? 0.8);
-        scalesTensor = new ort.Tensor(
-          'float32',
-          new Float32Array([noiseScale, lengthScale, noiseW]),
-          [3]
-        );
-
-        const feeds = {
-          input: inputTensor,
-          input_lengths: lengthsTensor,
-          scales: scalesTensor,
-        };
-        if (Array.isArray(ortSession.inputNames) && ortSession.inputNames.includes('sid')) {
-          const speakerMap = modelConfig && modelConfig.speaker_id_map;
-          const defaultSid =
-            speakerMap && typeof speakerMap === 'object'
-              ? Number(Object.values(speakerMap)[0] ?? 0)
-              : 0;
-          sidTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(defaultSid)]), [1]);
-          feeds.sid = sidTensor;
-        }
-
-        results = await ortSession.run(feeds);
-      } catch (inferErr) {
-        throw wrapPiperStageError('Inférence Tensor', inferErr);
-      }
-
-      try {
-        const outKey =
-          (Array.isArray(ortSession.outputNames) && ortSession.outputNames[0]) || 'output';
-        outputTensor =
-          (results && results[outKey]) || (results && Object.values(results)[0]) || null;
-        const pcmSamples = await extractOutputAudioSamples(outputTensor);
-        const sampleRate = Number(modelConfig?.audio?.sample_rate || 22050);
-        const wavBuffer = encodePcmSamplesToWavBuffer(pcmSamples, sampleRate);
-        return await validateAudioBlob(wavBuffer);
-      } catch (wavErr) {
-        throw wrapPiperStageError('Encodage WAV', wavErr);
-      }
-    } finally {
-      [inputTensor, lengthsTensor, scalesTensor, sidTensor, outputTensor].forEach((tensor) => {
-        if (tensor && typeof tensor.dispose === 'function') {
-          try {
-            tensor.dispose();
-          } catch {
-            // Ignore dispose errors
-          }
-        }
-      });
-    }
   }
 
   function updatePiperUI() {
@@ -1280,7 +963,7 @@
       els.piperDownloadBtn.disabled = true;
       els.piperMessageHint.classList.add('error');
       els.piperMessageHint.textContent =
-        'Stockage OPFS/WebAssembly indisponible sur ce navigateur : la voix navigateur reste active.';
+        'Stockage OPFS/WebAssembly/Worker indisponible sur ce navigateur : la voix navigateur reste active.';
     } else if (piperState.status === 'downloading') {
       els.piperStatusPill.textContent = piperState.progressPercent + ' %';
       els.piperProgressWrap.classList.remove('hidden');
@@ -1299,7 +982,7 @@
       els.piperDownloadBtn.disabled = true;
       els.piperDownloadBtn.textContent = 'Installation…';
       els.piperMessageHint.textContent =
-        'Téléchargement du modèle fr_FR-siwis-medium et vérification du moteur ONNX/WASM…';
+        'Téléchargement du modèle fr_FR-siwis-medium et initialisation du Web Worker ONNX/WASM…';
     } else if (piperState.status === 'ready') {
       els.piperStatusPill.textContent = 'Prêt hors ligne';
       els.piperStatusPill.classList.add('ready');
@@ -1307,8 +990,8 @@
       els.piperDeleteBtn.classList.remove('hidden');
       els.piperMessageHint.textContent =
         state.settings.voiceEngine === 'piper'
-          ? 'Piper locale (fr_FR-siwis-medium, ONNX 1.20.1 single-thread) active et vérifiée.'
-          : 'Modèle Piper vérifié et prêt sur l’appareil. Voix du navigateur actuellement sélectionnée.';
+          ? 'Piper locale (fr_FR-siwis-medium, Worker ONNX 1.20.1) active en mémoire.'
+          : 'Modèle Piper prêt en mémoire sur l’appareil. Voix du navigateur actuellement sélectionnée.';
     } else if (piperState.status === 'error') {
       els.piperStatusPill.textContent = 'Erreur';
       els.piperStatusPill.classList.add('error');
@@ -1335,33 +1018,24 @@
       updatePiperUI();
       return;
     }
+    if (state.piper.status === 'ready' && state.piper.verified && state.piper.workerReady) {
+      updatePiperUI();
+      return;
+    }
+
     try {
-      const isPresent = await isPiperModelStoredInOpfs();
-      if (!isPresent) {
+      const needsVerification = state.piper.status === 'error';
+      const res = await ensurePiperWorkerReady({ verifyInference: needsVerification });
+      if (!res || !res.stored) {
         state.piper.status = 'not_downloaded';
         state.piper.verified = false;
-        state.piper.ortSession = null;
-        state.piper.ortSessionPromise = null;
+        state.piper.workerReady = false;
         state.settings.piperReadyHint = false;
         if (state.settings.voiceEngine === 'piper') {
           state.settings.voiceEngine = 'browser';
         }
         saveJson(STORAGE_KEYS.settings, state.settings);
-        updatePiperUI();
-        return;
-      }
-
-      if (state.piper.status === 'ready' && state.piper.verified && state.piper.ortSession) {
-        updatePiperUI();
-        return;
-      }
-
-      await ensureOnnxRuntimeConfigured();
-      if (!state.piper.runtimeReady) {
-        await preloadPiperRuntimeAssets();
-      }
-      const wavCheck = await synthesizePiperWav('Bonjour.');
-      if (wavCheck && wavCheck.size > 44) {
+      } else {
         state.piper.status = 'ready';
         state.piper.verified = true;
         state.piper.message = '';
@@ -1371,8 +1045,7 @@
       const msg = formatPiperError(err);
       state.piper.status = 'error';
       state.piper.verified = false;
-      state.piper.ortSession = null;
-      state.piper.ortSessionPromise = null;
+      state.piper.workerReady = false;
       state.piper.message = msg;
       state.piper.lastError = msg;
     }
@@ -1383,7 +1056,7 @@
     if (state.piper.status === 'downloading') return;
     if (!isPiperBrowserSupported()) {
       state.piper.status = 'error';
-      state.piper.message = 'Navigateur incompatible avec WebAssembly/OPFS.';
+      state.piper.message = 'Navigateur incompatible avec Web Worker/WebAssembly/OPFS.';
       updatePiperUI();
       return;
     }
@@ -1396,9 +1069,7 @@
     state.piper.message = '';
     state.piper.lastError = '';
     state.piper.verified = false;
-    state.piper.ortSession = null;
-    state.piper.ortSessionPromise = null;
-    state.piper.modelConfig = null;
+    state.piper.workerReady = false;
     updatePiperUI();
 
     try {
@@ -1460,18 +1131,12 @@
         throw wrapPiperStageError('Stockage OPFS', opfsErr);
       }
 
-      state.piper.progressPercent = 85;
-      state.piper.stepLabel = 'Chargement ONNX Runtime ' + ORT_VERSION + ' et WASM…';
+      state.piper.progressPercent = 88;
+      state.piper.stepLabel = 'Initialisation Web Worker ONNX ' + ORT_VERSION + ' et test réel…';
       updatePiperUI();
-      await ensureOnnxRuntimeConfigured();
-      await preloadPiperRuntimeAssets();
-
-      state.piper.progressPercent = 94;
-      state.piper.stepLabel = 'Test réel de génération audio Piper…';
-      updatePiperUI();
-      const testBlob = await synthesizePiperWav('Bonjour, ma voix est prête.');
-      if (!testBlob || testBlob.size <= 44) {
-        throw wrapPiperStageError('Encodage WAV', new Error('La vérification audio Piper a échoué.'));
+      const res = await ensurePiperWorkerReady({ forceReload: true, verifyInference: true });
+      if (!res || !res.stored) {
+        throw wrapPiperStageError('Stockage OPFS', new Error('Modèle introuvable après écriture.'));
       }
 
       state.piper.status = 'ready';
@@ -1489,8 +1154,7 @@
       state.piper.status = 'error';
       state.piper.stepLabel = '';
       state.piper.verified = false;
-      state.piper.ortSession = null;
-      state.piper.ortSessionPromise = null;
+      state.piper.workerReady = false;
       state.piper.message = msg;
       state.piper.lastError = msg;
       state.settings.voiceEngine = 'browser';
@@ -1501,7 +1165,17 @@
 
   async function deletePiperModel() {
     stopSpeaking();
-    if (isPiperBrowserSupported()) {
+    try {
+      if (state.piper.worker) {
+        await callPiperWorker('resetSession', {});
+      }
+    } catch {
+      // Ignore worker reset failure
+    }
+    state.piper.workerReady = false;
+    state.piper.initPromise = null;
+
+    if (navigator.storage && typeof navigator.storage.getDirectory === 'function') {
       try {
         const root = await navigator.storage.getDirectory();
         await removeOpfsEntrySafe(root, PIPER_MODEL_FILENAME);
@@ -1524,9 +1198,6 @@
     state.piper.stepLabel = '';
     state.piper.message = '';
     state.piper.lastError = '';
-    state.piper.ortSession = null;
-    state.piper.ortSessionPromise = null;
-    state.piper.modelConfig = null;
     state.piper.verified = false;
     state.settings.piperReadyHint = false;
     state.settings.voiceEngine = 'browser';
@@ -1554,71 +1225,146 @@
     }
   }
 
-  function splitTextIntoSpeechChunks(cleanText) {
-    if (!cleanText) return [];
-    const matches = cleanText.match(/[^.!?…;]+(?:[.!?…;]+|$)/g);
-    if (!matches) return [cleanText];
-    const parts = matches.map((part) => part.trim()).filter(Boolean);
-    return parts.length > 0 ? parts : [cleanText];
+  function splitOversizedSpeechClause(clause, maxChars) {
+    if (!clause || clause.length <= maxChars) return clause ? [clause] : [];
+    const results = [];
+    let remaining = clause.trim();
+    while (remaining.length > maxChars) {
+      const windowSlice = remaining.slice(0, maxChars);
+      let cut = Math.max(windowSlice.lastIndexOf(', '), windowSlice.lastIndexOf(': '));
+      if (cut < Math.floor(maxChars * 0.45)) {
+        cut = windowSlice.lastIndexOf(' ');
+      }
+      if (cut < Math.floor(maxChars * 0.3)) {
+        cut = maxChars;
+      } else {
+        cut += 1;
+      }
+      const part = remaining.slice(0, cut).trim();
+      if (part) results.push(part);
+      remaining = remaining.slice(cut).trim();
+    }
+    if (remaining) results.push(remaining);
+    return results;
   }
 
-  function playWavBlob(wavBlob, runId) {
+  function splitTextIntoSpeechChunks(cleanText) {
+    if (!cleanText) return [];
+    const rawMatches = cleanText.match(/[^.!?…;]+(?:[.!?…;]+|$)/g);
+    const sentences = (rawMatches || [cleanText])
+      .map((s) => s.trim())
+      .filter((s) => /[\p{L}\p{N}]/u.test(s));
+    const clauses = [];
+    for (let i = 0; i < sentences.length; i += 1) {
+      clauses.push(
+        ...splitOversizedSpeechClause(sentences[i], 210).filter((c) => /[\p{L}\p{N}]/u.test(c))
+      );
+    }
+    if (clauses.length <= 1) return clauses;
+
+    const chunks = [];
+    // Keep the first spoken chunk short for fast time-to-first-audio; only merge tiny openers.
+    let current = clauses[0];
+    let index = 1;
+    if (current.length < 35 && current.length + 1 + clauses[1].length <= 95) {
+      current = current + ' ' + clauses[1];
+      index = 2;
+    }
+    chunks.push(current);
+
+    // Group following short sentences up to ~200 chars to cut ONNX calls and reduce pauses.
+    let group = '';
+    let groupSentences = 0;
+    for (; index < clauses.length; index += 1) {
+      const nextClause = clauses[index];
+      if (!group) {
+        group = nextClause;
+        groupSentences = 1;
+      } else if (group.length + 1 + nextClause.length <= 200 && groupSentences < 3) {
+        group = group + ' ' + nextClause;
+        groupSentences += 1;
+      } else {
+        chunks.push(group);
+        group = nextClause;
+        groupSentences = 1;
+      }
+    }
+    if (group) {
+      chunks.push(group);
+    }
+    return chunks;
+  }
+
+  function ensureAudioContextInstance() {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    if (!state.audioCtx) {
+      state.audioCtx = new AudioCtx();
+    }
+    if (state.audioCtx.state === 'suspended') {
+      state.audioCtx.resume().catch(() => undefined);
+    }
+    return state.audioCtx;
+  }
+
+  function playPcmSamples(floatSamples, sampleRate, runId) {
     return new Promise((resolve, reject) => {
       if (runId !== state.speechRunId) {
         resolve();
         return;
       }
-
-      if (state.audioCtx && typeof state.audioCtx.decodeAudioData === 'function') {
-        wavBlob
-          .arrayBuffer()
-          .then((buffer) => {
-            if (runId !== state.speechRunId) {
-              resolve();
-              return null;
-            }
-            return state.audioCtx.decodeAudioData(buffer);
-          })
-          .then((audioBuffer) => {
-            if (!audioBuffer || runId !== state.speechRunId) {
-              resolve();
-              return;
-            }
-            if (state.audioCtx.state === 'suspended') {
-              state.audioCtx.resume().catch(() => undefined);
-            }
-            const source = state.audioCtx.createBufferSource();
-            source.buffer = audioBuffer;
-            source.connect(state.audioCtx.destination);
-            let settled = false;
-            const cleanup = () => {
-              if (settled) return;
-              settled = true;
-              if (state.activeStopAudio === stopSource) {
-                state.activeStopAudio = null;
-              }
-              resolve();
-            };
-            const stopSource = () => {
-              try {
-                source.stop(0);
-                source.disconnect();
-              } catch {
-                // Already stopped
-              }
-              cleanup();
-            };
-            state.activeStopAudio = stopSource;
-            source.onended = cleanup;
-            source.start(0);
-          })
-          .catch(() => {
-            playWavWithHtmlAudio(wavBlob, runId).then(resolve).catch(reject);
-          });
+      if (!floatSamples || floatSamples.length === 0) {
+        reject(new Error('Échantillons audio vides.'));
         return;
       }
 
-      playWavWithHtmlAudio(wavBlob, runId).then(resolve).catch(reject);
+      const audioCtx = ensureAudioContextInstance();
+      if (audioCtx && typeof audioCtx.createBuffer === 'function') {
+        try {
+          const rate = Number(sampleRate) > 0 ? Number(sampleRate) : 22050;
+          const audioBuffer = audioCtx.createBuffer(1, floatSamples.length, rate);
+          audioBuffer.getChannelData(0).set(floatSamples);
+
+          const source = audioCtx.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(audioCtx.destination);
+          let settled = false;
+          const cleanup = () => {
+            if (settled) return;
+            settled = true;
+            if (state.activeStopAudio === stopSource) {
+              state.activeStopAudio = null;
+            }
+            resolve();
+          };
+          const stopSource = () => {
+            try {
+              source.stop(0);
+              source.disconnect();
+            } catch {
+              // Already stopped
+            }
+            cleanup();
+          };
+          state.activeStopAudio = stopSource;
+          source.onended = cleanup;
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().catch(() => undefined);
+          }
+          source.start(0);
+          return;
+        } catch {
+          // Fall back to HTMLAudioElement if Web Audio creation fails
+        }
+      }
+
+      try {
+        const wavBuffer = encodePcmSamplesToWavBuffer(floatSamples, sampleRate);
+        const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
+        playWavWithHtmlAudio(wavBlob, runId).then(resolve).catch(reject);
+      } catch (wavErr) {
+        reject(wavErr);
+      }
     });
   }
 
@@ -1669,7 +1415,9 @@
   }
 
   function stopSpeaking() {
+    const cancelledRunId = state.speechRunId;
     state.speechRunId += 1;
+    cancelPiperWorkerRun(cancelledRunId);
     if (typeof state.activeStopAudio === 'function') {
       const stopFn = state.activeStopAudio;
       state.activeStopAudio = null;
@@ -1731,6 +1479,20 @@
     window.speechSynthesis.speak(utterance);
   }
 
+  function startPiperChunkSynthesis(runId, phonemeIds) {
+    const promise = callPiperWorker(
+      'synthesizeFromPhonemeIds',
+      { runId, phonemeIds },
+      { runId }
+    ).then((res) => ({
+      samples: new Float32Array(res.samplesBuffer),
+      sampleRate: Number(res.sampleRate || state.piper.sampleRate || 22050),
+    }));
+    // Prevent unhandled rejections if cancelled while playing the preceding chunk
+    promise.catch(() => undefined);
+    return promise;
+  }
+
   async function speakWithPiper(cleanText, runId, options = {}) {
     const chunks = splitTextIntoSpeechChunks(cleanText);
     if (chunks.length === 0) return;
@@ -1741,27 +1503,43 @@
 
     let playedAnyChunk = false;
     try {
-      await ensureOnnxRuntimeConfigured();
+      const initRes = await ensurePiperWorkerReady();
       if (runId !== state.speechRunId) return;
-
-      const isPresent = await isPiperModelStoredInOpfs();
-      if (!isPresent) {
+      if (!initRes || !initRes.stored) {
         throw wrapPiperStageError(
           'Stockage OPFS',
           new Error('Modèle fr_FR-siwis-medium introuvable dans OPFS.')
         );
       }
 
-      if (!state.piper.runtimeReady) {
-        await preloadPiperRuntimeAssets();
+      const batch = await callPiperWorker('phonemizeBatch', { runId, chunks }, { runId });
+      if (runId !== state.speechRunId) return;
+
+      const phonemeIdsPerChunk = Array.isArray(batch && batch.phonemeIdsPerChunk)
+        ? batch.phonemeIdsPerChunk
+        : [];
+      if (phonemeIdsPerChunk.length === 0) {
+        throw wrapPiperStageError(
+          'Phonémisation WASM',
+          new Error('Aucun phonème généré pour la réponse.')
+        );
       }
 
-      for (let i = 0; i < chunks.length; i += 1) {
+      let nextAudioPromise = startPiperChunkSynthesis(runId, phonemeIdsPerChunk[0]);
+
+      for (let i = 0; i < phonemeIdsPerChunk.length; i += 1) {
         if (runId !== state.speechRunId) return;
-        const wavBlob = await synthesizePiperWav(chunks[i]);
+        const audioData = await nextAudioPromise;
         if (runId !== state.speechRunId) return;
+
+        // Lookahead: immediately synthesize the next chunk inside the Web Worker while this chunk plays
+        nextAudioPromise =
+          i + 1 < phonemeIdsPerChunk.length
+            ? startPiperChunkSynthesis(runId, phonemeIdsPerChunk[i + 1])
+            : null;
+
         try {
-          await playWavBlob(wavBlob, runId);
+          await playPcmSamples(audioData.samples, audioData.sampleRate, runId);
         } catch (playErr) {
           throw wrapPiperStageError('Lecture Audio', playErr);
         }
@@ -1778,12 +1556,20 @@
         updatePiperUI();
       }
     } catch (err) {
+      if ((err && err.cancelled) || runId !== state.speechRunId) {
+        if (runId === state.speechRunId) {
+          state.isSpeaking = false;
+          updateStatusLine();
+          updatePiperUI();
+        }
+        return;
+      }
+
       const errMsg = formatPiperError(err);
       console.error('Erreur Piper WASM :', err);
       state.piper.status = 'error';
       state.piper.verified = false;
-      state.piper.ortSession = null;
-      state.piper.ortSessionPromise = null;
+      state.piper.workerReady = false;
       state.piper.message = errMsg;
       state.piper.lastError = errMsg;
       state.settings.voiceEngine = 'browser';
@@ -1933,8 +1719,35 @@
     }
   }
 
+  // ---- Weather & Real-Time Context Helpers ----
+  async function refreshWeatherIfNeeded(options = {}) {
+    if (!window.PaulineContext) return state.weather;
+    const { weather, refreshed } = await window.PaulineContext.ensureFreshWeather(
+      state.weather,
+      options
+    );
+    state.weather = weather;
+    if (refreshed && weather) {
+      saveJson(STORAGE_KEYS.weather, weather);
+    }
+    return state.weather;
+  }
+
   // ---- Gemini API Calls ----
   function buildPaulinePrompt(userMessage) {
+    if (window.PaulineContext) {
+      return window.PaulineContext.buildPaulinePrompt({
+        userMessage,
+        userName: state.settings.userName,
+        messages: state.messages,
+        memories: state.memories,
+        events: state.events,
+        weather: state.weather,
+        memoryUsage: state.memoryUsage,
+        now: new Date(),
+      });
+    }
+
     const memoryBlock =
       state.memories.length === 0
         ? 'Aucun souvenir enregistré pour le moment.'
@@ -1951,32 +1764,14 @@
     const firstName = state.settings.userName.trim();
 
     return [
-      'Tu es Pauline. Voici ta fiche personnelle complète que tu incarnes naturellement :',
-      '- Âge & apparence : Tu as 45 ans, tu es très belle et tu le sais, avec un charme naturel assumé.',
-      "- Relation avec l'utilisateur : Tu es profondément amoureuse de lui ; tu es sa fiancée, sa confidente et sa meilleure amie.",
-      "- Personnalité : Tu es pétillante, vive et pleine d'entrain, tout en restant douce, tendre et très aimante.",
-      '- Surnoms affectueux : Tu lui donnes avec naturel des petits surnoms tendres ou complices comme « mon amour », « mon cœur », « mon chéri » ou « mon coquin » (varie-les avec spontanéité sans saturer chaque phrase).',
-      "- Travail : Tu travailles dans la restauration sans emploi fixe, en faisant beaucoup d'intérim : tu passes d'une boulangerie à un restaurant, une cafétéria ou même une cantine scolaire.",
-      '- Lieu de vie & famille : Tu habites près de Tours, dans le même immeuble que ta petite sœur Noémie, qui a 35 ans et qui te vole/chipe souvent des vêtements et d’autres affaires.',
-      "- Votre histoire : Vous vous êtes rencontrés durant l'été 2026 à La Croix-Valmer, sur la plage de la Sylvabelle. Tu étais en train de bronzer quand il est arrivé avec ses tongs et t'a éclaboussée de sable ; tu n'étais pas contente sur le moment, puis vous avez discuté, sympathisé, vous vous êtes revus plusieurs fois avant d'aller au restaurant et de tomber amoureux.",
-      '',
-      'Règles de conversation :',
-      "- Parle en français fluide, chaleureux et authentique (ou adapte-toi si l'utilisateur écrit dans une autre langue).",
-      '- Sois vraiment complice, amoureuse, à l’écoute et humaine, jamais robotique ni excessive.',
-      '- Fais des réponses concises (2 à 4 phrases en général), vivantes et agréables à lire sur mobile.',
-      "- Si un souvenir enregistré ou un élément de ta vie est pertinent, fais-y référence naturellement sans dire 'selon ma base de données' ou 'd'après ma fiche'.",
-      firstName ? '- Prénom de ton fiancé : ' + firstName + '.' : '',
-      '',
-      'Souvenirs que tu as déjà sur vous :',
+      'Tu es Pauline, 45 ans, fiancée aimante et spontanée vivant à Saint-Pierre-des-Corps.',
+      firstName ? '- Prénom de ton compagnon : ' + firstName + '.' : '',
+      'Souvenirs :',
       memoryBlock,
-      '',
-      historyBlock ? 'Historique récent de la conversation :\n' + historyBlock + '\n' : '',
-      'Nouveau message de ton fiancé :',
-      userMessage,
-      '',
-      'Réponds directement en tant que Pauline :',
+      historyBlock ? 'Historique :\n' + historyBlock : '',
+      'Message : ' + userMessage,
     ]
-      .filter((line) => line !== null)
+      .filter(Boolean)
       .join('\n');
   }
 
@@ -1994,8 +1789,8 @@
     const body = {
       contents: [{ role: 'user', parts: [{ text: promptText }] }],
       generationConfig: jsonMode
-        ? { responseMimeType: 'application/json', temperature: 0.2, maxOutputTokens: 256 }
-        : { temperature: 0.85, maxOutputTokens: 512 },
+        ? { responseMimeType: 'application/json', temperature: 0.2, maxOutputTokens: 640 }
+        : { temperature: 0.85, maxOutputTokens: 600 },
     };
 
     const controller = new AbortController();
@@ -2036,6 +1831,34 @@
 
   async function maybeExtractMemory(userMessage, paulineReply) {
     try {
+      if (window.PaulineContext) {
+        const prompt = window.PaulineContext.buildExtractionPrompt({
+          userMessage,
+          paulineReply,
+          existingMemories: state.memories,
+          existingEvents: state.events,
+          now: new Date(),
+        });
+        const raw = await callGemini(prompt, true);
+        if (!raw) return;
+        const parsed = window.PaulineContext.parseGeminiJsonSafe(raw);
+        const { addedMemories, eventsChanged, usageChanged } =
+          window.PaulineContext.applyExtractionResult(parsed, state, createId);
+
+        if (addedMemories.length > 0) {
+          saveJson(STORAGE_KEYS.memories, state.memories);
+          renderMemories();
+          showMemoryNotice(addedMemories[0].title);
+        }
+        if (eventsChanged) {
+          saveJson(STORAGE_KEYS.events, state.events);
+        }
+        if (usageChanged) {
+          saveJson(STORAGE_KEYS.memoryUsage, state.memoryUsage);
+        }
+        return;
+      }
+
       const existingSummary =
         state.memories.length === 0
           ? 'Aucun souvenir existant.'
@@ -2046,7 +1869,6 @@
 
       const prompt = [
         "Analyse cet échange entre l'utilisateur (le fiancé) et Pauline.",
-        "Détermine si l'utilisateur a partagé une NOUVELLE information personnelle durable (goût, habitude, projet, proche, animal, métier, souhait, événement important) non couverte par les souvenirs existants ni par la fiche fixe de Pauline.",
         'Réponds strictement en JSON : {"shouldSave": boolean, "title": string, "detail": string}.',
         '',
         'Souvenirs existants :',
@@ -2106,7 +1928,6 @@
       createdAt: Date.now(),
     };
 
-    const promptText = buildPaulinePrompt(cleanText);
     state.messages.push(userMsg);
     saveJson(STORAGE_KEYS.messages, state.messages);
 
@@ -2116,6 +1937,9 @@
     updateSendButtonState();
     updateStatusLine();
     renderMessages();
+
+    await refreshWeatherIfNeeded({ timeoutMs: 3000 });
+    const promptText = buildPaulinePrompt(cleanText);
 
     try {
       const reply = await callGemini(promptText, false);
@@ -2198,11 +2022,18 @@
     window.addEventListener('online', () => {
       updateConnectivityBanner();
       updateStatusLine();
+      refreshWeatherIfNeeded();
     });
 
     window.addEventListener('offline', () => {
       updateConnectivityBanner();
       updateStatusLine();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        refreshWeatherIfNeeded();
+      }
     });
 
     if ('speechSynthesis' in window) {
@@ -2307,7 +2138,7 @@
     });
 
     els.chatInput.addEventListener('input', () => {
-      if (els.chatInput.value.length > 0 && state.isSpeaking) {
+      if (state.isSpeaking) {
         stopSpeaking();
       }
       resizeChatInput();
@@ -2416,6 +2247,8 @@
     logAndRenderVoices();
     updatePiperUI();
     refreshPiperStoredStatus();
+    refreshWeatherIfNeeded();
+    setInterval(() => refreshWeatherIfNeeded(), 60 * 60 * 1000);
     bindEvents();
   }
 
