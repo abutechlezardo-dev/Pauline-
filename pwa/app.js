@@ -18,6 +18,8 @@
     voiceEnabled: true,
     voiceEngine: 'browser',
     piperReadyHint: false,
+    browserVoiceExplicit: false,
+    piperNeedsVerification: false,
   };
 
   const OBSOLETE_MODELS = new Set(['gemini-2.5-flash-lite']);
@@ -31,6 +33,7 @@
   const PIPER_CONFIG_FILENAME = PIPER_VOICE_ID + '.onnx.json';
   const PIPER_WORKER_URL = './piper-worker.js';
   const ORT_VERSION = '1.20.1';
+  const PIPER_STARTUP_WAIT_TIMEOUT_MS = 10000;
 
   const FEMALE_VOICE_HINTS = [
     'female',
@@ -105,7 +108,7 @@
     dictationFinalText: '',
     manualMicStop: false,
     piper: {
-      status: 'not_downloaded', // 'not_downloaded' | 'downloading' | 'ready' | 'error'
+      status: 'not_downloaded', // 'not_downloaded' | 'checking' | 'downloading' | 'ready' | 'error'
       progressPercent: 0,
       loadedBytes: 0,
       totalBytes: 0,
@@ -116,6 +119,8 @@
       workerMsgId: 0,
       workerPending: new Map(),
       initPromise: null,
+      refreshPromise: null,
+      hasCheckedStorage: false,
       workerReady: false,
       verified: false,
       sampleRate: 22050,
@@ -1011,6 +1016,12 @@
       els.piperMessageHint.classList.add('error');
       els.piperMessageHint.textContent =
         'Stockage OPFS/WebAssembly/Worker indisponible sur ce navigateur : la voix navigateur reste active.';
+    } else if (piperState.status === 'checking') {
+      els.piperStatusPill.textContent = 'Vérification…';
+      els.piperDownloadBtn.disabled = true;
+      els.piperDownloadBtn.textContent = 'Initialisation…';
+      els.piperMessageHint.textContent =
+        'Vérification du modèle local fr_FR-siwis-medium et initialisation du Web Worker ONNX/WASM…';
     } else if (piperState.status === 'downloading') {
       els.piperStatusPill.textContent = piperState.progressPercent + ' %';
       els.piperProgressWrap.classList.remove('hidden');
@@ -1047,7 +1058,7 @@
       els.piperMessageHint.textContent =
         'Erreur Piper : ' +
         (piperState.message || 'Initialisation impossible.') +
-        ' (Voix navigateur conservée en secours.)';
+        ' (Voix navigateur utilisée temporairement en secours.)';
     } else {
       els.piperStatusPill.textContent = 'Non téléchargé';
       els.piperDownloadBtn.textContent = 'Télécharger Piper (fr_FR)';
@@ -1059,44 +1070,97 @@
   }
 
   async function refreshPiperStoredStatus() {
-    if (state.piper.status === 'downloading') return;
+    if (state.piper.status === 'downloading') {
+      return { stored: false, downloading: true };
+    }
     if (!isPiperBrowserSupported()) {
       state.piper.status = 'not_downloaded';
+      state.piper.hasCheckedStorage = true;
       updatePiperUI();
-      return;
+      return { stored: false };
     }
     if (state.piper.status === 'ready' && state.piper.verified && state.piper.workerReady) {
+      state.piper.hasCheckedStorage = true;
       updatePiperUI();
-      return;
+      return { stored: true, sampleRate: state.piper.sampleRate };
+    }
+    if (state.piper.refreshPromise) {
+      return state.piper.refreshPromise;
     }
 
-    try {
-      const needsVerification = state.piper.status === 'error';
-      const res = await ensurePiperWorkerReady({ verifyInference: needsVerification });
-      if (!res || !res.stored) {
-        state.piper.status = 'not_downloaded';
-        state.piper.verified = false;
-        state.piper.workerReady = false;
-        state.settings.piperReadyHint = false;
-        if (state.settings.voiceEngine === 'piper') {
-          state.settings.voiceEngine = 'browser';
+    const hadErrorBefore =
+      state.piper.status === 'error' || Boolean(state.settings.piperNeedsVerification);
+    if (
+      state.piper.status === 'not_downloaded' &&
+      (state.settings.voiceEngine === 'piper' || state.settings.piperReadyHint)
+    ) {
+      state.piper.status = 'checking';
+      updatePiperUI();
+    }
+
+    const promise = (async () => {
+      try {
+        const res = await ensurePiperWorkerReady({ verifyInference: hadErrorBefore });
+        state.piper.hasCheckedStorage = true;
+
+        if (!res || !res.stored) {
+          state.piper.status = 'not_downloaded';
+          state.piper.verified = false;
+          state.piper.workerReady = false;
+          state.settings.piperReadyHint = false;
+          state.settings.piperNeedsVerification = false;
+          if (state.settings.voiceEngine === 'piper') {
+            state.settings.voiceEngine = 'browser';
+          }
+          saveJson(STORAGE_KEYS.settings, state.settings);
+          return { stored: false };
         }
-        saveJson(STORAGE_KEYS.settings, state.settings);
-      } else {
+
         state.piper.status = 'ready';
         state.piper.verified = true;
         state.piper.message = '';
         state.piper.lastError = '';
+
+        let settingsChanged = false;
+        if (!state.settings.piperReadyHint) {
+          state.settings.piperReadyHint = true;
+          settingsChanged = true;
+        }
+        if (state.settings.piperNeedsVerification) {
+          state.settings.piperNeedsVerification = false;
+          settingsChanged = true;
+        }
+        // Automatically restore Piper as priority engine when OPFS model is present & functional,
+        // unless the user explicitly selected browser synthesis in Settings.
+        if (state.settings.voiceEngine !== 'piper' && !state.settings.browserVoiceExplicit) {
+          state.settings.voiceEngine = 'piper';
+          settingsChanged = true;
+        }
+        if (settingsChanged) {
+          saveJson(STORAGE_KEYS.settings, state.settings);
+        }
+        return { stored: true, sampleRate: res.sampleRate || state.piper.sampleRate };
+      } catch (err) {
+        state.piper.hasCheckedStorage = true;
+        const msg = formatPiperError(err);
+        state.piper.status = 'error';
+        state.piper.verified = false;
+        state.piper.workerReady = false;
+        state.piper.message = msg;
+        state.piper.lastError = msg;
+        // Keep voiceEngine untouched so browser fallback remains temporary and Piper
+        // is automatically checked/restored on next startup.
+        return { stored: false, error: msg };
+      } finally {
+        if (state.piper.refreshPromise === promise) {
+          state.piper.refreshPromise = null;
+        }
+        updatePiperUI();
       }
-    } catch (err) {
-      const msg = formatPiperError(err);
-      state.piper.status = 'error';
-      state.piper.verified = false;
-      state.piper.workerReady = false;
-      state.piper.message = msg;
-      state.piper.lastError = msg;
-    }
-    updatePiperUI();
+    })();
+
+    state.piper.refreshPromise = promise;
+    return promise;
   }
 
   async function downloadPiperModel() {
@@ -1190,10 +1254,13 @@
       state.piper.progressPercent = 100;
       state.piper.stepLabel = '';
       state.piper.verified = true;
+      state.piper.hasCheckedStorage = true;
       state.piper.lastError = '';
       state.piper.message = '';
       state.settings.piperReadyHint = true;
       state.settings.voiceEngine = 'piper';
+      state.settings.browserVoiceExplicit = false;
+      state.settings.piperNeedsVerification = false;
       saveJson(STORAGE_KEYS.settings, state.settings);
       updatePiperUI();
     } catch (err) {
@@ -1202,9 +1269,14 @@
       state.piper.stepLabel = '';
       state.piper.verified = false;
       state.piper.workerReady = false;
+      state.piper.hasCheckedStorage = true;
       state.piper.message = msg;
       state.piper.lastError = msg;
-      state.settings.voiceEngine = 'browser';
+      if (!state.settings.piperReadyHint) {
+        state.settings.voiceEngine = 'browser';
+      } else {
+        state.settings.piperNeedsVerification = true;
+      }
       saveJson(STORAGE_KEYS.settings, state.settings);
       updatePiperUI();
     }
@@ -1221,6 +1293,8 @@
     }
     state.piper.workerReady = false;
     state.piper.initPromise = null;
+    state.piper.refreshPromise = null;
+    state.piper.hasCheckedStorage = true;
 
     if (navigator.storage && typeof navigator.storage.getDirectory === 'function') {
       try {
@@ -1248,6 +1322,8 @@
     state.piper.verified = false;
     state.settings.piperReadyHint = false;
     state.settings.voiceEngine = 'browser';
+    state.settings.browserVoiceExplicit = false;
+    state.settings.piperNeedsVerification = false;
     saveJson(STORAGE_KEYS.settings, state.settings);
     updatePiperUI();
   }
@@ -1767,6 +1843,10 @@
         state.piper.verified = true;
         state.piper.lastError = '';
         state.piper.message = '';
+        if (state.settings.piperNeedsVerification) {
+          state.settings.piperNeedsVerification = false;
+          saveJson(STORAGE_KEYS.settings, state.settings);
+        }
         state.isSpeaking = false;
         updateStatusLine();
         updatePiperUI();
@@ -1788,8 +1868,12 @@
       state.piper.workerReady = false;
       state.piper.message = errMsg;
       state.piper.lastError = errMsg;
-      state.settings.voiceEngine = 'browser';
-      saveJson(STORAGE_KEYS.settings, state.settings);
+      // Keep voiceEngine untouched so fallback to speechSynthesis is temporary;
+      // mark piperNeedsVerification so next startup verifies OPFS/ONNX before restoring Piper.
+      if (!state.settings.piperNeedsVerification) {
+        state.settings.piperNeedsVerification = true;
+        saveJson(STORAGE_KEYS.settings, state.settings);
+      }
       updatePiperUI();
 
       if (runId === state.speechRunId) {
@@ -1807,7 +1891,57 @@
     }
   }
 
-  function speakText(rawText, options = {}) {
+  function wantsPiperAsPreferredEngine(options = {}) {
+    if (options.forceEngine === 'browser') return false;
+    if (options.forceEngine === 'piper') return true;
+    if (state.settings.voiceEngine === 'piper') return true;
+    return Boolean(state.settings.piperReadyHint && !state.settings.browserVoiceExplicit);
+  }
+
+  function shouldWaitForPiperStartup(options = {}) {
+    if (!wantsPiperAsPreferredEngine(options)) return false;
+    if (!isPiperBrowserSupported()) return false;
+    if (
+      state.piper.status === 'ready' ||
+      state.piper.status === 'downloading' ||
+      state.piper.status === 'error'
+    ) {
+      return false;
+    }
+    if (state.piper.refreshPromise) return true;
+    return !state.piper.hasCheckedStorage;
+  }
+
+  function waitForPiperStartupReady(runId, timeoutMs = PIPER_STARTUP_WAIT_TIMEOUT_MS) {
+    return new Promise((resolve) => {
+      let settled = false;
+      let timerId = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        if (state.activePauseCancel === finish) {
+          state.activePauseCancel = null;
+        }
+        resolve();
+      };
+
+      state.activePauseCancel = finish;
+      timerId = setTimeout(finish, timeoutMs);
+
+      Promise.resolve()
+        .then(() => refreshPiperStoredStatus())
+        .catch(() => undefined)
+        .finally(() => {
+          finish();
+        });
+    });
+  }
+
+  async function speakText(rawText, options = {}) {
     const ignoreVoiceToggle = Boolean(options.ignoreVoiceToggle);
     if (!ignoreVoiceToggle && !state.settings.voiceEnabled) return;
 
@@ -1817,9 +1951,18 @@
     stopSpeaking();
     const runId = state.speechRunId;
 
-    const engine = options.forceEngine || state.settings.voiceEngine || 'browser';
-    if (engine === 'piper' && state.piper.status === 'ready') {
-      speakWithPiper(clean, runId, options);
+    if (shouldWaitForPiperStartup(options)) {
+      state.isSpeaking = true;
+      updateStatusLine();
+      updatePiperUI();
+      await waitForPiperStartupReady(runId, PIPER_STARTUP_WAIT_TIMEOUT_MS);
+      if (runId !== state.speechRunId) {
+        return;
+      }
+    }
+
+    if (wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready') {
+      await speakWithPiper(clean, runId, options);
     } else {
       speakWithBrowserSynthesis(clean, runId, options);
     }
@@ -2326,8 +2469,12 @@
       const chosen = els.voiceEngineSelect.value;
       if (chosen === 'piper' && state.piper.status === 'ready') {
         state.settings.voiceEngine = 'piper';
+        state.settings.browserVoiceExplicit = false;
       } else {
         state.settings.voiceEngine = 'browser';
+        if (state.piper.status === 'ready') {
+          state.settings.browserVoiceExplicit = true;
+        }
         els.voiceEngineSelect.value = 'browser';
       }
       saveJson(STORAGE_KEYS.settings, state.settings);
@@ -2345,15 +2492,21 @@
         stopSpeaking();
         return;
       }
-      const chosen =
-        els.voiceEngineSelect.value === 'piper' && state.piper.status === 'ready'
-          ? 'piper'
-          : 'browser';
+      const selectValue = els.voiceEngineSelect.value;
+      const forceEngine =
+        state.piper.status === 'ready'
+          ? selectValue === 'piper'
+            ? 'piper'
+            : 'browser'
+          : state.settings.voiceEngine === 'piper' ||
+              (state.settings.piperReadyHint && !state.settings.browserVoiceExplicit)
+            ? undefined
+            : 'browser';
       speakText(
         "Coucou mon cœur ! Comment s'est passée ta journée ? Moi, j'avais trop hâte de te retrouver !",
         {
           ignoreVoiceToggle: true,
-          forceEngine: chosen,
+          forceEngine,
           isTest: true,
           emotion: 'joie',
         }
@@ -2431,10 +2584,15 @@
       state.settings.userName = els.prenomInput.value.trim();
       state.settings.apiKey = els.geminiKeyInput.value.trim();
       state.settings.model = els.modelSelect.value;
-      state.settings.voiceEngine =
-        els.voiceEngineSelect.value === 'piper' && state.piper.status === 'ready'
-          ? 'piper'
-          : 'browser';
+      if (state.piper.status === 'ready') {
+        if (els.voiceEngineSelect.value === 'piper') {
+          state.settings.voiceEngine = 'piper';
+          state.settings.browserVoiceExplicit = false;
+        } else {
+          state.settings.voiceEngine = 'browser';
+          state.settings.browserVoiceExplicit = true;
+        }
+      }
       saveJson(STORAGE_KEYS.settings, state.settings);
       updateApiKeyBanner();
       updatePiperUI();
@@ -2484,6 +2642,14 @@
     }
     if (state.settings.voiceEngine !== 'piper' && state.settings.voiceEngine !== 'browser') {
       state.settings.voiceEngine = 'browser';
+      changed = true;
+    }
+    if (typeof state.settings.browserVoiceExplicit !== 'boolean') {
+      state.settings.browserVoiceExplicit = false;
+      changed = true;
+    }
+    if (typeof state.settings.piperNeedsVerification !== 'boolean') {
+      state.settings.piperNeedsVerification = false;
       changed = true;
     }
     if (changed) {
