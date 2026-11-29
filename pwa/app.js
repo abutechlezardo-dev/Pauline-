@@ -96,6 +96,7 @@
     isSpeaking: false,
     speechRunId: 0,
     activeStopAudio: null,
+    activePauseCancel: null,
     audioCtx: null,
     editingMemoryId: null,
     deferredPrompt: null,
@@ -546,9 +547,12 @@
     openModal(els.memoryModal);
   }
 
-  // ---- Speech Synthesis (forced fr-CA priority, rate 0.92, pitch 1, strip emojis/symbols) ----
+  // ---- Speech Synthesis (Piper Siwis prosody + French normalization + fr-CA fallback) ----
   function sanitizeTextForSpeech(rawText) {
     if (!rawText) return '';
+    if (window.PaulineSpeech && typeof window.PaulineSpeech.normalizeFrenchForSpeech === 'function') {
+      return window.PaulineSpeech.normalizeFrenchForSpeech(rawText);
+    }
     return rawText
       .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, ' ')
       .replace(/[^\p{L}\p{N}\s.,!?:;'’\-()…]/gu, ' ')
@@ -1350,7 +1354,59 @@
     return state.audioCtx;
   }
 
-  function playPcmSamples(floatSamples, sampleRate, runId) {
+  function trimPcmSilence(samples, sampleRate) {
+    if (!samples || samples.length === 0) return samples;
+    const threshold = 0.004;
+    let firstActive = -1;
+    let lastActive = -1;
+    for (let i = 0; i < samples.length; i += 1) {
+      if (Math.abs(samples[i]) > threshold) {
+        firstActive = i;
+        break;
+      }
+    }
+    if (firstActive < 0) return samples;
+    for (let i = samples.length - 1; i >= firstActive; i -= 1) {
+      if (Math.abs(samples[i]) > threshold) {
+        lastActive = i;
+        break;
+      }
+    }
+    const preRoll = Math.round(sampleRate * 0.01); // 10 ms naturel en attaque
+    const postRoll = Math.round(sampleRate * 0.02); // 20 ms naturel en fin
+    const start = Math.max(0, firstActive - preRoll);
+    const end = Math.min(samples.length, lastActive + 1 + postRoll);
+    if (end - start <= Math.round(sampleRate * 0.04)) {
+      return samples;
+    }
+    return samples.subarray(start, end);
+  }
+
+  function waitSpeechPause(ms, runId) {
+    if (!ms || ms <= 0 || runId !== state.speechRunId) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      let timerId = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        if (state.activePauseCancel === finish) {
+          state.activePauseCancel = null;
+        }
+        resolve();
+      };
+      state.activePauseCancel = finish;
+      timerId = setTimeout(finish, ms);
+    });
+  }
+
+  function playPcmSamples(floatSamples, sampleRate, runId, audioProfile = null) {
     return new Promise((resolve, reject) => {
       if (runId !== state.speechRunId) {
         resolve();
@@ -1361,16 +1417,64 @@
         return;
       }
 
+      const rate = Number(sampleRate) > 0 ? Number(sampleRate) : 22050;
+      const trimmedSamples = trimPcmSilence(floatSamples, rate);
+      const profile = audioProfile || {};
+      const baseRate = Math.max(0.955, Math.min(1.045, Number(profile.baseRate) || 1.0));
+      const terminalRateDelta = Math.max(
+        -0.045,
+        Math.min(0.045, Number(profile.terminalRateDelta) || 0)
+      );
+      const endRate = Math.max(0.945, Math.min(1.06, baseRate + terminalRateDelta));
+      const shelfDb = Math.max(-3.0, Math.min(3.0, Number(profile.highShelfDb) || 0));
+      const targetGain = Math.max(0.8, Math.min(1.15, Number(profile.gain) || 1.0));
+
       const audioCtx = ensureAudioContextInstance();
       if (audioCtx && typeof audioCtx.createBuffer === 'function') {
         try {
-          const rate = Number(sampleRate) > 0 ? Number(sampleRate) : 22050;
-          const audioBuffer = audioCtx.createBuffer(1, floatSamples.length, rate);
-          audioBuffer.getChannelData(0).set(floatSamples);
+          const audioBuffer = audioCtx.createBuffer(1, trimmedSamples.length, rate);
+          audioBuffer.getChannelData(0).set(trimmedSamples);
 
           const source = audioCtx.createBufferSource();
           source.buffer = audioBuffer;
-          source.connect(audioCtx.destination);
+
+          const startAt = audioCtx.currentTime;
+          const approxDur = trimmedSamples.length / (rate * baseRate);
+
+          // Micro-contour prosodique doux en fin de segment (? montant, . descendant, … retenu)
+          if (source.playbackRate && typeof source.playbackRate.setValueAtTime === 'function') {
+            source.playbackRate.setValueAtTime(baseRate, startAt);
+            if (approxDur > 0.28 && Math.abs(endRate - baseRate) >= 0.004) {
+              const rampStart = startAt + Math.max(0.04, approxDur - 0.22);
+              source.playbackRate.setValueAtTime(baseRate, rampStart);
+              source.playbackRate.linearRampToValueAtTime(endRate, startAt + approxDur);
+            }
+          }
+
+          let lastNode = source;
+          if (typeof audioCtx.createBiquadFilter === 'function' && Math.abs(shelfDb) >= 0.25) {
+            const toneFilter = audioCtx.createBiquadFilter();
+            toneFilter.type = 'highshelf';
+            toneFilter.frequency.value = 2800;
+            toneFilter.gain.value = shelfDb;
+            lastNode.connect(toneFilter);
+            lastNode = toneFilter;
+          }
+
+          if (typeof audioCtx.createGain === 'function') {
+            const gainNode = audioCtx.createGain();
+            gainNode.gain.setValueAtTime(0.001, startAt);
+            gainNode.gain.linearRampToValueAtTime(targetGain, startAt + Math.min(0.012, approxDur * 0.2));
+            if (approxDur > 0.05) {
+              const fadeOutStart = startAt + Math.max(0.02, approxDur - 0.018);
+              gainNode.gain.setValueAtTime(targetGain, fadeOutStart);
+              gainNode.gain.linearRampToValueAtTime(0.001, startAt + approxDur);
+            }
+            lastNode.connect(gainNode);
+            lastNode = gainNode;
+          }
+
+          lastNode.connect(audioCtx.destination);
           let settled = false;
           const cleanup = () => {
             if (settled) return;
@@ -1394,7 +1498,7 @@
           if (audioCtx.state === 'suspended') {
             audioCtx.resume().catch(() => undefined);
           }
-          source.start(0);
+          source.start(startAt);
           return;
         } catch {
           // Fall back to HTMLAudioElement if Web Audio creation fails
@@ -1402,7 +1506,7 @@
       }
 
       try {
-        const wavBuffer = encodePcmSamplesToWavBuffer(floatSamples, sampleRate);
+        const wavBuffer = encodePcmSamplesToWavBuffer(trimmedSamples, rate);
         const wavBlob = new Blob([wavBuffer], { type: 'audio/wav' });
         playWavWithHtmlAudio(wavBlob, runId).then(resolve).catch(reject);
       } catch (wavErr) {
@@ -1461,6 +1565,11 @@
     const cancelledRunId = state.speechRunId;
     state.speechRunId += 1;
     cancelPiperWorkerRun(cancelledRunId);
+    if (typeof state.activePauseCancel === 'function') {
+      const cancelPause = state.activePauseCancel;
+      state.activePauseCancel = null;
+      cancelPause();
+    }
     if (typeof state.activeStopAudio === 'function') {
       const stopFn = state.activeStopAudio;
       state.activeStopAudio = null;
@@ -1474,7 +1583,7 @@
     updatePiperUI();
   }
 
-  function speakWithBrowserSynthesis(cleanText, runId) {
+  function speakWithBrowserSynthesis(cleanText, runId, options = {}) {
     if (!('speechSynthesis' in window) || !cleanText || runId !== state.speechRunId) {
       state.isSpeaking = false;
       updateStatusLine();
@@ -1484,48 +1593,81 @@
 
     window.speechSynthesis.cancel();
 
-    const utterance = new SpeechSynthesisUtterance(cleanText);
-    utterance.rate = 0.92;
-    utterance.pitch = 1;
-    utterance.lang = 'fr-CA';
+    const segments =
+      window.PaulineSpeech && typeof window.PaulineSpeech.segmentExpressiveSpeech === 'function'
+        ? window.PaulineSpeech.segmentExpressiveSpeech(cleanText, options.emotion)
+        : [{ text: cleanText, kind: 'statement', audioProfile: { baseRate: 1.0 } }];
 
     const preferredVoice = selectBestFrenchVoice();
-    if (preferredVoice) {
-      utterance.voice = preferredVoice;
-      utterance.lang = preferredVoice.lang || 'fr-CA';
-    }
+    const emotionKey = String(options.emotion || 'neutre').toLowerCase();
+    let idx = 0;
 
-    utterance.onstart = () => {
-      if (runId !== state.speechRunId) {
-        window.speechSynthesis.cancel();
+    const speakNext = () => {
+      if (runId !== state.speechRunId) return;
+      if (idx >= segments.length) {
+        state.isSpeaking = false;
+        updateStatusLine();
+        updatePiperUI();
         return;
       }
-      state.isSpeaking = true;
-      updateStatusLine();
-      updatePiperUI();
-    };
-    utterance.onend = () => {
-      if (runId === state.speechRunId) {
-        state.isSpeaking = false;
+
+      const seg = segments[idx];
+      idx += 1;
+      const utterance = new SpeechSynthesisUtterance(seg.text);
+      const baseBrowserRate =
+        emotionKey === 'tristesse' || emotionKey === 'tendresse' || emotionKey === 'amour'
+          ? 0.88
+          : emotionKey === 'joie' || emotionKey === 'rire' || emotionKey === 'surprise'
+            ? 0.96
+            : 0.92;
+      utterance.rate = Math.max(
+        0.78,
+        Math.min(1.08, baseBrowserRate * (seg.audioProfile ? seg.audioProfile.baseRate : 1))
+      );
+      utterance.pitch =
+        seg.kind === 'question'
+          ? 1.07
+          : seg.kind === 'exclamation'
+            ? 1.04
+            : emotionKey === 'tristesse'
+              ? 0.94
+              : 1.0;
+      utterance.lang = preferredVoice ? preferredVoice.lang || 'fr-CA' : 'fr-CA';
+      if (preferredVoice) {
+        utterance.voice = preferredVoice;
+      }
+
+      utterance.onstart = () => {
+        if (runId !== state.speechRunId) {
+          window.speechSynthesis.cancel();
+          return;
+        }
+        state.isSpeaking = true;
         updateStatusLine();
         updatePiperUI();
-      }
-    };
-    utterance.onerror = () => {
-      if (runId === state.speechRunId) {
-        state.isSpeaking = false;
-        updateStatusLine();
-        updatePiperUI();
-      }
+      };
+      utterance.onend = () => {
+        if (runId !== state.speechRunId) return;
+        speakNext();
+      };
+      utterance.onerror = () => {
+        if (runId === state.speechRunId) {
+          state.isSpeaking = false;
+          updateStatusLine();
+          updatePiperUI();
+        }
+      };
+
+      window.speechSynthesis.speak(utterance);
     };
 
-    window.speechSynthesis.speak(utterance);
+    speakNext();
   }
 
-  function startPiperChunkSynthesis(runId, phonemeIds) {
+  function startPiperChunkSynthesis(runId, phonemeIds, scales = null) {
     const promise = callPiperWorker(
       'synthesizeFromPhonemeIds',
-      { runId, phonemeIds },
+      { runId, phonemeIds, scales },
       { runId }
     ).then((res) => ({
       samples: new Float32Array(res.samplesBuffer),
@@ -1537,8 +1679,17 @@
   }
 
   async function speakWithPiper(cleanText, runId, options = {}) {
-    const chunks = splitTextIntoSpeechChunks(cleanText);
-    if (chunks.length === 0) return;
+    const segments =
+      window.PaulineSpeech && typeof window.PaulineSpeech.segmentExpressiveSpeech === 'function'
+        ? window.PaulineSpeech.segmentExpressiveSpeech(cleanText, options.emotion)
+        : splitTextIntoSpeechChunks(cleanText).map((t) => ({
+            text: t,
+            kind: 'statement',
+            scales: null,
+            audioProfile: null,
+            pauseAfterMs: 180,
+          }));
+    if (segments.length === 0) return;
 
     state.isSpeaking = true;
     updateStatusLine();
@@ -1555,7 +1706,8 @@
         );
       }
 
-      const batch = await callPiperWorker('phonemizeBatch', { runId, chunks }, { runId });
+      const chunksText = segments.map((s) => s.text);
+      const batch = await callPiperWorker('phonemizeBatch', { runId, chunks: chunksText }, { runId });
       if (runId !== state.speechRunId) return;
 
       const phonemeIdsPerChunk = Array.isArray(batch && batch.phonemeIdsPerChunk)
@@ -1568,25 +1720,46 @@
         );
       }
 
-      let nextAudioPromise = startPiperChunkSynthesis(runId, phonemeIdsPerChunk[0]);
+      const firstSegment = segments[0] || {};
+      let nextAudioPromise = startPiperChunkSynthesis(
+        runId,
+        phonemeIdsPerChunk[0],
+        firstSegment.scales || null
+      );
 
       for (let i = 0; i < phonemeIdsPerChunk.length; i += 1) {
         if (runId !== state.speechRunId) return;
         const audioData = await nextAudioPromise;
         if (runId !== state.speechRunId) return;
 
-        // Lookahead: immediately synthesize the next chunk inside the Web Worker while this chunk plays
+        // Lookahead: immediately synthesize the next expressive segment inside Web Worker while current plays
+        const nextIdx = i + 1;
         nextAudioPromise =
-          i + 1 < phonemeIdsPerChunk.length
-            ? startPiperChunkSynthesis(runId, phonemeIdsPerChunk[i + 1])
+          nextIdx < phonemeIdsPerChunk.length
+            ? startPiperChunkSynthesis(
+                runId,
+                phonemeIdsPerChunk[nextIdx],
+                segments[nextIdx] ? segments[nextIdx].scales : null
+              )
             : null;
 
+        const currentSeg = segments[i] || {};
         try {
-          await playPcmSamples(audioData.samples, audioData.sampleRate, runId);
+          await playPcmSamples(
+            audioData.samples,
+            audioData.sampleRate,
+            runId,
+            currentSeg.audioProfile || null
+          );
         } catch (playErr) {
           throw wrapPiperStageError('Lecture Audio', playErr);
         }
         playedAnyChunk = true;
+
+        if (nextIdx < phonemeIdsPerChunk.length && currentSeg.pauseAfterMs > 0) {
+          await waitSpeechPause(currentSeg.pauseAfterMs, runId);
+          if (runId !== state.speechRunId) return;
+        }
       }
 
       if (runId === state.speechRunId) {
@@ -1624,7 +1797,7 @@
           if (!options.isTest) {
             showError('Voix Piper indisponible (' + errMsg + '). Voix navigateur utilisée.');
           }
-          speakWithBrowserSynthesis(cleanText, runId);
+          speakWithBrowserSynthesis(cleanText, runId, options);
         } else {
           state.isSpeaking = false;
           updateStatusLine();
@@ -1648,7 +1821,7 @@
     if (engine === 'piper' && state.piper.status === 'ready') {
       speakWithPiper(clean, runId, options);
     } else {
-      speakWithBrowserSynthesis(clean, runId);
+      speakWithBrowserSynthesis(clean, runId, options);
     }
   }
 
@@ -2042,7 +2215,7 @@
       updateStatusLine();
       renderMessages();
 
-      speakText(parsedReply.reply);
+      speakText(parsedReply.reply, { emotion: parsedReply.emotion });
       maybeExtractMemory(cleanText, parsedReply.reply, exchangeNow);
     } catch (err) {
       state.isSending = false;
@@ -2176,11 +2349,15 @@
         els.voiceEngineSelect.value === 'piper' && state.piper.status === 'ready'
           ? 'piper'
           : 'browser';
-      speakText("Coucou mon amour, c'est Pauline ! Ma voix est prête pour discuter avec toi.", {
-        ignoreVoiceToggle: true,
-        forceEngine: chosen,
-        isTest: true,
-      });
+      speakText(
+        "Coucou mon cœur ! Comment s'est passée ta journée ? Moi, j'avais trop hâte de te retrouver !",
+        {
+          ignoreVoiceToggle: true,
+          forceEngine: chosen,
+          isTest: true,
+          emotion: 'joie',
+        }
+      );
     });
 
     els.piperDeleteBtn.addEventListener('click', () => {

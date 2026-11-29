@@ -1,10 +1,11 @@
-const CACHE_NAME = 'pauline-pwa-v13';
+const CACHE_NAME = 'pauline-pwa-v14';
 
 const APP_SHELL_ASSETS = [
   './',
   './index.html',
   './styles.css',
   './pauline-context.js',
+  './pauline-speech.js',
   './app.js',
   './piper-worker.js',
   './manifest.json',

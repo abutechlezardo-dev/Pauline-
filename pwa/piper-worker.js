@@ -590,7 +590,31 @@ async function extractNormalizedFloatSamples(outputTensor) {
   return out;
 }
 
-async function runOnnxForPhonemeIds(phonemeIds, runId) {
+function resolveSafeInferenceScales(modelConfig, customScales) {
+  const defaultNoiseScale = Number(modelConfig?.inference?.noise_scale ?? 0.667);
+  const defaultLengthScale = Number(modelConfig?.inference?.length_scale ?? 1.0);
+  const defaultNoiseW = Number(modelConfig?.inference?.noise_w ?? 0.8);
+
+  const clamp = (val, fallback, min, max) => {
+    const n = Number(val);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return Math.max(min, Math.min(max, n));
+  };
+
+  const noiseScale = customScales
+    ? clamp(customScales.noiseScale, defaultNoiseScale, 0.35, 0.90)
+    : defaultNoiseScale;
+  const lengthScale = customScales
+    ? clamp(customScales.lengthScale, defaultLengthScale, 0.75, 1.35)
+    : defaultLengthScale;
+  const noiseW = customScales
+    ? clamp(customScales.noiseW, defaultNoiseW, 0.45, 1.10)
+    : defaultNoiseW;
+
+  return { noiseScale, lengthScale, noiseW };
+}
+
+async function runOnnxForPhonemeIds(phonemeIds, runId, customScales = null) {
   return enqueueOnnxWork(async () => {
     if (isRunCancelled(runId)) {
       throw createCancelledError(runId);
@@ -617,9 +641,10 @@ async function runOnnxForPhonemeIds(phonemeIds, runId) {
           BigInt64Array.from([BigInt(phonemeBigInts.length)]),
           [1]
         );
-        const noiseScale = Number(modelConfig?.inference?.noise_scale ?? 0.667);
-        const lengthScale = Number(modelConfig?.inference?.length_scale ?? 1.0);
-        const noiseW = Number(modelConfig?.inference?.noise_w ?? 0.8);
+        const { noiseScale, lengthScale, noiseW } = resolveSafeInferenceScales(
+          modelConfig,
+          customScales
+        );
         scalesTensor = new ort.Tensor(
           'float32',
           new Float32Array([noiseScale, lengthScale, noiseW]),
@@ -764,7 +789,12 @@ self.addEventListener('message', async (event) => {
     if (type === 'synthesizeFromPhonemeIds') {
       const runId = payload.runId;
       const phonemeIds = payload.phonemeIds || [];
-      const { samples, sampleRate } = await runOnnxForPhonemeIds(phonemeIds, runId);
+      const customScales = payload.scales || null;
+      const { samples, sampleRate } = await runOnnxForPhonemeIds(
+        phonemeIds,
+        runId,
+        customScales
+      );
       const samplesBuffer = samples.buffer;
       self.postMessage(
         { id, ok: true, result: { samplesBuffer, sampleRate } },
@@ -776,9 +806,14 @@ self.addEventListener('message', async (event) => {
     if (type === 'synthesizeText') {
       const runId = payload.runId;
       const text = payload.text || '';
+      const customScales = payload.scales || null;
       const { modelConfig } = await ensureOnnxSessionReady();
       const [phonemeIds] = await phonemizeChunksBatch([text], modelConfig, runId);
-      const { samples, sampleRate } = await runOnnxForPhonemeIds(phonemeIds, runId);
+      const { samples, sampleRate } = await runOnnxForPhonemeIds(
+        phonemeIds,
+        runId,
+        customScales
+      );
       const samplesBuffer = samples.buffer;
       self.postMessage(
         { id, ok: true, result: { samplesBuffer, sampleRate } },
