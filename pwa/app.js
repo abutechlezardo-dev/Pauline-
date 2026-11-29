@@ -7,6 +7,7 @@
     events: 'pauline_pwa_events_v1',
     weather: 'pauline_pwa_weather_v1',
     memoryUsage: 'pauline_pwa_memory_usage_v1',
+    lastExchangeAt: 'pauline_pwa_last_exchange_v1',
     settings: 'pauline_pwa_settings_v1',
   };
 
@@ -88,6 +89,7 @@
     events: loadJson(STORAGE_KEYS.events, []),
     weather: loadJson(STORAGE_KEYS.weather, null),
     memoryUsage: loadJson(STORAGE_KEYS.memoryUsage, {}),
+    lastExchangeAt: loadJson(STORAGE_KEYS.lastExchangeAt, null),
     settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.settings, {}) },
     isSending: false,
     isListening: false,
@@ -1775,17 +1777,29 @@
   }
 
   // ---- Gemini API Calls ----
-  function buildPaulinePrompt(userMessage) {
+  function buildPaulinePrompt(userMessage, timeContext = {}) {
+    const priorMessages = Array.isArray(timeContext.messages)
+      ? timeContext.messages
+      : state.messages;
+    const previousExchangeAt =
+      timeContext.previousExchangeAt !== undefined
+        ? timeContext.previousExchangeAt
+        : state.lastExchangeAt;
+    const exchangeNowMs = Number.isFinite(Number(timeContext.nowMs))
+      ? Number(timeContext.nowMs)
+      : Date.now();
+
     if (window.PaulineContext) {
       return window.PaulineContext.buildPaulinePrompt({
         userMessage,
         userName: state.settings.userName,
-        messages: state.messages,
+        messages: priorMessages,
+        previousExchangeAt,
         memories: state.memories,
         events: state.events,
         weather: state.weather,
         memoryUsage: state.memoryUsage,
-        now: new Date(),
+        now: new Date(exchangeNowMs),
       });
     }
 
@@ -1797,7 +1811,7 @@
             .map((m) => '- ' + m.title + ' : ' + m.detail)
             .join('\n');
 
-    const historyBlock = state.messages
+    const historyBlock = priorMessages
       .slice(-14)
       .map((m) => (m.sender === 'pauline' ? 'Pauline' : 'Utilisateur') + ': ' + m.text)
       .join('\n');
@@ -1875,7 +1889,7 @@
     }
   }
 
-  async function maybeExtractMemory(userMessage, paulineReply) {
+  async function maybeExtractMemory(userMessage, paulineReply, exchangeNowMs = Date.now()) {
     try {
       if (window.PaulineContext) {
         const prompt = window.PaulineContext.buildExtractionPrompt({
@@ -1883,13 +1897,13 @@
           paulineReply,
           existingMemories: state.memories,
           existingEvents: state.events,
-          now: new Date(),
+          now: new Date(exchangeNowMs),
         });
         const raw = await callGemini(prompt, true);
         if (!raw) return;
         const parsed = window.PaulineContext.parseGeminiJsonSafe(raw);
         const { addedMemories, eventsChanged, usageChanged } =
-          window.PaulineContext.applyExtractionResult(parsed, state, createId);
+          window.PaulineContext.applyExtractionResult(parsed, state, createId, exchangeNowMs);
 
         if (addedMemories.length > 0) {
           saveJson(STORAGE_KEYS.memories, state.memories);
@@ -1967,15 +1981,24 @@
       return;
     }
 
+    const exchangeNow = Date.now();
+    const priorMessages = state.messages.slice();
+    const previousExchangeAt =
+      priorMessages.length > 0
+        ? priorMessages[priorMessages.length - 1].createdAt
+        : state.lastExchangeAt;
+
     const userMsg = {
       id: createId(),
       sender: 'user',
       text: cleanText,
-      createdAt: Date.now(),
+      createdAt: exchangeNow,
     };
 
     state.messages.push(userMsg);
     saveJson(STORAGE_KEYS.messages, state.messages);
+    state.lastExchangeAt = exchangeNow;
+    saveJson(STORAGE_KEYS.lastExchangeAt, exchangeNow);
 
     els.chatInput.value = '';
     resizeChatInput();
@@ -1985,7 +2008,11 @@
     renderMessages();
 
     await refreshWeatherIfNeeded({ timeoutMs: 3000 });
-    const promptText = buildPaulinePrompt(cleanText);
+    const promptText = buildPaulinePrompt(cleanText, {
+      messages: priorMessages,
+      previousExchangeAt,
+      nowMs: exchangeNow,
+    });
 
     try {
       const rawReply = await callGemini(promptText, window.PaulineContext ? 'chat' : false);
@@ -1997,15 +2024,18 @@
         throw new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
       }
 
+      const replyNow = Date.now();
       const botMsg = {
         id: createId(),
         sender: 'pauline',
         text: parsedReply.reply,
         emotion: parsedReply.emotion,
-        createdAt: Date.now(),
+        createdAt: replyNow,
       };
       state.messages.push(botMsg);
       saveJson(STORAGE_KEYS.messages, state.messages);
+      state.lastExchangeAt = replyNow;
+      saveJson(STORAGE_KEYS.lastExchangeAt, replyNow);
 
       state.isSending = false;
       updateSendButtonState();
@@ -2013,7 +2043,7 @@
       renderMessages();
 
       speakText(parsedReply.reply);
-      maybeExtractMemory(cleanText, parsedReply.reply);
+      maybeExtractMemory(cleanText, parsedReply.reply, exchangeNow);
     } catch (err) {
       state.isSending = false;
       updateSendButtonState();

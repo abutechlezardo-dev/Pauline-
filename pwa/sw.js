@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pauline-pwa-v12';
+const CACHE_NAME = 'pauline-pwa-v13';
 
 const APP_SHELL_ASSETS = [
   './',

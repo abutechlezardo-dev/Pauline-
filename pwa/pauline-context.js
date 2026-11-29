@@ -137,6 +137,8 @@
     return WMO_WEATHER_LABELS[Number(code)] || 'temps variable';
   }
 
+  const PARIS_TIME_ZONE = 'Europe/Paris';
+
   function getDayPeriod(hour) {
     if (hour >= 5 && hour < 12) return 'matin';
     if (hour >= 12 && hour < 14) return 'midi';
@@ -145,70 +147,232 @@
     return 'nuit';
   }
 
-  function formatDurationFrench(ms) {
-    if (!ms || ms < 0) return '';
-    const mins = Math.round(ms / 60000);
-    if (mins < 2) return "à l'instant";
-    if (mins < 60) return 'il y a ' + mins + ' minute' + (mins > 1 ? 's' : '');
-    const hours = Math.round(mins / 60);
-    if (hours < 24) return 'il y a environ ' + hours + ' heure' + (hours > 1 ? 's' : '');
-    const days = Math.round(hours / 24);
-    return 'il y a ' + days + ' jour' + (days > 1 ? 's' : '');
-  }
+  function getParisParts(dateInput) {
+    const date = dateInput instanceof Date ? dateInput : new Date(Number(dateInput) || Date.now());
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: PARIS_TIME_ZONE,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+    }).formatToParts(date);
 
-  function getRealtimeClockContext(lastMessageCreatedAt, nowInput) {
-    const now = nowInput instanceof Date ? nowInput : new Date();
-    let timeZone = 'Europe/Paris';
-    try {
-      const resolved = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      if (resolved) timeZone = resolved;
-    } catch {
-      // Fallback to Europe/Paris
-    }
+    const getNum = (type, fallback) => {
+      const found = parts.find((p) => p.type === type);
+      const n = Number(found && found.value);
+      return Number.isFinite(n) ? n : fallback;
+    };
 
-    const weekday = new Intl.DateTimeFormat('fr-FR', { weekday: 'long', timeZone }).format(now);
+    const year = getNum('year', date.getUTCFullYear());
+    const month = getNum('month', date.getUTCMonth() + 1);
+    const day = getNum('day', date.getUTCDate());
+    const hour = getNum('hour', 0) % 24;
+    const minute = getNum('minute', 0);
+    const second = getNum('second', 0);
+
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const isoDate = year + '-' + pad2(month) + '-' + pad2(day);
+    const timeStr = pad2(hour) + ':' + pad2(minute);
+
+    const weekday = new Intl.DateTimeFormat('fr-FR', {
+      weekday: 'long',
+      timeZone: PARIS_TIME_ZONE,
+    }).format(date);
+    const weekdayShort = new Intl.DateTimeFormat('fr-FR', {
+      weekday: 'short',
+      timeZone: PARIS_TIME_ZONE,
+    }).format(date);
     const fullDate = new Intl.DateTimeFormat('fr-FR', {
       weekday: 'long',
       day: 'numeric',
       month: 'long',
       year: 'numeric',
-      timeZone,
-    }).format(now);
-    const timeStr = new Intl.DateTimeFormat('fr-FR', {
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false,
-      timeZone,
-    }).format(now);
+      timeZone: PARIS_TIME_ZONE,
+    }).format(date);
 
-    const hourParts = new Intl.DateTimeFormat('fr-FR', {
-      hour: 'numeric',
-      hour12: false,
-      timeZone,
-    }).formatToParts(now);
-    const rawHour = Number(hourParts.find((p) => p.type === 'hour')?.value ?? now.getHours());
-    const hourNum = Number.isFinite(rawHour) ? rawHour % 24 : now.getHours();
-    const period = getDayPeriod(hourNum);
+    return {
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+      isoDate,
+      timeStr,
+      weekday,
+      weekdayShort,
+      fullDate,
+    };
+  }
 
-    const isoDate = [
-      new Intl.DateTimeFormat('en-CA', { year: 'numeric', timeZone }).format(now),
-      new Intl.DateTimeFormat('en-CA', { month: '2-digit', timeZone }).format(now),
-      new Intl.DateTimeFormat('en-CA', { day: '2-digit', timeZone }).format(now),
-    ].join('-');
+  function getParisUtcOffsetMinutes(dateInput) {
+    const date = dateInput instanceof Date ? dateInput : new Date(Number(dateInput) || Date.now());
+    const p = getParisParts(date);
+    const parisAsUtcMs = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const epochSecMs = Math.floor(date.getTime() / 1000) * 1000;
+    return Math.round((parisAsUtcMs - epochSecMs) / 60000);
+  }
 
-    const elapsedLabel = lastMessageCreatedAt
-      ? formatDurationFrench(now.getTime() - Number(lastMessageCreatedAt))
+  function normalizeTimeHHMM(rawTime) {
+    const str = String(rawTime || '').trim();
+    const match = str.match(/^(\d{1,2})\s*[:hH]\s*(\d{2})$/);
+    if (!match) return '';
+    const hh = Number(match[1]);
+    const mm = Number(match[2]);
+    if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+      return '';
+    }
+    return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+  }
+
+  function parisDateTimeToEpochMs(isoDate, hhmm) {
+    if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(isoDate).trim())) return null;
+    const cleanTime = normalizeTimeHHMM(hhmm);
+    if (!cleanTime) return null;
+    const [y, m, d] = String(isoDate).trim().split('-').map(Number);
+    const [hh, mm] = cleanTime.split(':').map(Number);
+    const wallUtcMs = Date.UTC(y, m - 1, d, hh, mm, 0);
+    const offset1 = getParisUtcOffsetMinutes(new Date(wallUtcMs - 60 * 60000));
+    const ts1 = wallUtcMs - offset1 * 60000;
+    const offset2 = getParisUtcOffsetMinutes(new Date(ts1));
+    return wallUtcMs - offset2 * 60000;
+  }
+
+  function formatExactDurationFrench(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+    const totalSecs = Math.floor(ms / 1000);
+    if (totalSecs < 10) return 'moins de 10 secondes';
+    if (totalSecs < 60) {
+      return totalSecs + ' seconde' + (totalSecs > 1 ? 's' : '');
+    }
+    const totalMins = Math.floor(totalSecs / 60);
+    if (totalMins < 60) {
+      return totalMins + ' minute' + (totalMins > 1 ? 's' : '');
+    }
+    const totalHours = Math.floor(totalMins / 60);
+    const remMins = totalMins % 60;
+    if (totalHours < 24) {
+      if (remMins === 0) {
+        return totalHours + ' heure' + (totalHours > 1 ? 's' : '');
+      }
+      return (
+        totalHours +
+        ' heure' +
+        (totalHours > 1 ? 's' : '') +
+        ' et ' +
+        remMins +
+        ' minute' +
+        (remMins > 1 ? 's' : '')
+      );
+    }
+    const days = Math.floor(totalHours / 24);
+    const remHours = totalHours % 24;
+    if (days < 3 && remHours > 0) {
+      return (
+        days +
+        ' jour' +
+        (days > 1 ? 's' : '') +
+        ' et ' +
+        remHours +
+        ' heure' +
+        (remHours > 1 ? 's' : '')
+      );
+    }
+    return days + ' jour' + (days > 1 ? 's' : '');
+  }
+
+  function formatDurationFrench(ms) {
+    if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+    if (ms < 60000) return "à l'instant";
+    return 'il y a ' + formatExactDurationFrench(ms);
+  }
+
+  function formatRelativeParisStamp(tsMs, refClockParts) {
+    const num = Number(tsMs);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const msgParts = getParisParts(new Date(num));
+    if (msgParts.isoDate === refClockParts.isoDate) {
+      return "aujourd'hui à " + msgParts.timeStr;
+    }
+    const prevDayParts = getParisParts(new Date(Date.UTC(refClockParts.year, refClockParts.month - 1, refClockParts.day - 1, 12, 0, 0)));
+    if (msgParts.isoDate === prevDayParts.isoDate) {
+      return 'hier à ' + msgParts.timeStr;
+    }
+    return (
+      msgParts.weekday +
+      ' ' +
+      String(msgParts.day).padStart(2, '0') +
+      '/' +
+      String(msgParts.month).padStart(2, '0') +
+      ' à ' +
+      msgParts.timeStr
+    );
+  }
+
+  function formatMessageTimestampParis(createdAt, currentIsoDate) {
+    const num = Number(createdAt);
+    if (!Number.isFinite(num) || num <= 0) return '';
+    const p = getParisParts(new Date(num));
+    if (!currentIsoDate || p.isoDate === currentIsoDate) {
+      return p.timeStr;
+    }
+    return (
+      p.weekdayShort +
+      ' ' +
+      String(p.day).padStart(2, '0') +
+      '/' +
+      String(p.month).padStart(2, '0') +
+      ' ' +
+      p.timeStr
+    );
+  }
+
+  function getRealtimeClockContext(lastMessageCreatedAt, nowInput) {
+    const now = nowInput instanceof Date ? nowInput : new Date(nowInput || Date.now());
+    const nowMs = now.getTime();
+    const parts = getParisParts(now);
+    const offsetMinutes = getParisUtcOffsetMinutes(now);
+    const isDst = offsetMinutes === 120;
+    const offsetSign = offsetMinutes >= 0 ? '+' : '-';
+    const offsetHoursAbs = Math.abs(Math.trunc(offsetMinutes / 60));
+    const dstLabel = isDst
+      ? "heure d'été (UTC+2)"
+      : offsetMinutes === 60
+        ? "heure d'hiver (UTC+1)"
+        : 'UTC' + offsetSign + offsetHoursAbs;
+
+    const period = getDayPeriod(parts.hour);
+    const lastMsNum = Number(lastMessageCreatedAt);
+    const hasValidLast = Number.isFinite(lastMsNum) && lastMsNum > 0 && nowMs >= lastMsNum;
+    const elapsedMs = hasValidLast ? nowMs - lastMsNum : null;
+    const lastExchangeTimeStr = hasValidLast ? formatRelativeParisStamp(lastMsNum, parts) : '';
+    const elapsedExactLabel = hasValidLast
+      ? formatExactDurationFrench(elapsedMs)
+      : '';
+    const elapsedLabel = hasValidLast
+      ? formatDurationFrench(elapsedMs)
       : 'première conversation enregistrée ou reprise à zéro';
 
     return {
-      nowMs: now.getTime(),
-      isoDate,
-      weekday,
-      fullDate,
-      timeStr,
-      hour: hourNum,
-      timeZone,
+      nowMs,
+      isoDate: parts.isoDate,
+      weekday: parts.weekday,
+      fullDate: parts.fullDate,
+      timeStr: parts.timeStr,
+      hour: parts.hour,
+      minute: parts.minute,
+      timeZone: PARIS_TIME_ZONE,
+      offsetMinutes,
+      isDst,
+      dstLabel,
       period,
+      lastExchangeMs: hasValidLast ? lastMsNum : null,
+      lastExchangeTimeStr,
+      elapsedMs,
+      elapsedExactLabel,
       elapsedLabel,
     };
   }
@@ -497,12 +661,31 @@
     return { associative, recentGeneral };
   }
 
+  const PERIOD_ORDER = {
+    matin: 1,
+    midi: 2,
+    'après-midi': 3,
+    soirée: 4,
+    nuit: 5,
+  };
+
+  function resolveEventTargetMs(ev) {
+    if (Number.isFinite(Number(ev.scheduledAtMs)) && Number(ev.scheduledAtMs) > 0) {
+      return Number(ev.scheduledAtMs);
+    }
+    if (ev.scheduledDate && ev.scheduledTime) {
+      return parisDateTimeToEpochMs(ev.scheduledDate, ev.scheduledTime);
+    }
+    return null;
+  }
+
   function formatEventsForPrompt(events, clock) {
     if (!Array.isArray(events) || events.length === 0) {
       return 'Aucun projet, rendez-vous ou événement spécifique enregistré pour le moment.';
     }
 
     const planned = [];
+    const inProgress = [];
     const pastUnconfirmed = [];
     const done = [];
     const cancelledOrPostponed = [];
@@ -515,12 +698,59 @@
       } else if (ev.status === 'cancelled' || ev.status === 'postponed') {
         cancelledOrPostponed.push(ev);
       } else {
-        const isPastDate =
-          ev.scheduledDate && /^\d{4}-\d{2}-\d{2}$/.test(ev.scheduledDate) && ev.scheduledDate < clock.isoDate;
-        if (isPastDate) {
-          pastUnconfirmed.push(ev);
+        const targetMs = resolveEventTargetMs(ev);
+        if (targetMs !== null) {
+          const diffMs = targetMs - clock.nowMs;
+          const durationMs =
+            Number.isFinite(Number(ev.durationMinutes)) && Number(ev.durationMinutes) > 0
+              ? Number(ev.durationMinutes) * 60000
+              : 0;
+
+          if (diffMs > 60000) {
+            planned.push({
+              ev,
+              tag: 'PRÉVU DANS ' + formatExactDurationFrench(diffMs).toUpperCase(),
+            });
+          } else if (durationMs > 0 && clock.nowMs < targetMs + durationMs) {
+            inProgress.push({
+              ev,
+              tag: 'EN COURS (depuis ' + formatExactDurationFrench(Math.max(0, clock.nowMs - targetMs)) + ')',
+            });
+          } else if (diffMs >= -60000) {
+            inProgress.push({
+              ev,
+              tag: "À L'INSTANT PRÉVU — NON CONFIRMÉ",
+            });
+          } else {
+            pastUnconfirmed.push({
+              ev,
+              tag: 'HORAIRE PASSÉ DEPUIS ' + formatExactDurationFrench(-diffMs).toUpperCase() + ' — NON CONFIRMÉ',
+            });
+          }
+          continue;
+        }
+
+        const hasIsoDate = ev.scheduledDate && /^\d{4}-\d{2}-\d{2}$/.test(ev.scheduledDate);
+        if (hasIsoDate && ev.scheduledDate < clock.isoDate) {
+          pastUnconfirmed.push({ ev, tag: 'DATE PASSÉE - NON CONFIRMÉ' });
+        } else if (hasIsoDate && ev.scheduledDate === clock.isoDate) {
+          const evPeriodOrder = PERIOD_ORDER[ev.scheduledPeriod] || 0;
+          const nowPeriodOrder = PERIOD_ORDER[clock.period] || 0;
+          if (
+            evPeriodOrder > 0 &&
+            nowPeriodOrder > 0 &&
+            ev.scheduledPeriod !== 'nuit' &&
+            clock.period !== 'nuit' &&
+            evPeriodOrder < nowPeriodOrder
+          ) {
+            pastUnconfirmed.push({ ev, tag: "MOMENT PASSÉ AUJOURD'HUI - NON CONFIRMÉ" });
+          } else if (evPeriodOrder > 0 && evPeriodOrder === nowPeriodOrder) {
+            inProgress.push({ ev, tag: "AUJOURD'HUI (moment en cours) - NON CONFIRMÉ" });
+          } else {
+            planned.push({ ev, tag: "PRÉVU AUJOURD'HUI" });
+          }
         } else {
-          planned.push(ev);
+          planned.push({ ev, tag: 'PRÉVU' });
         }
       }
     }
@@ -530,9 +760,11 @@
         Array.isArray(ev.people) && ev.people.length > 0
           ? ' | Avec : ' + ev.people.join(', ')
           : '';
-      const whenStr =
-        (ev.scheduledDate ? ev.scheduledDate : '') +
-        (ev.scheduledPeriod ? ' (' + ev.scheduledPeriod + ')' : '');
+      const whenParts = [];
+      if (ev.scheduledDate) whenParts.push(ev.scheduledDate);
+      if (ev.scheduledTime) whenParts.push('à ' + ev.scheduledTime);
+      if (ev.scheduledPeriod) whenParts.push('(' + ev.scheduledPeriod + ')');
+      const whenStr = whenParts.join(' ');
       const outcomeStr = ev.outcome ? ' | Bilan vécu : ' + ev.outcome : '';
       return (
         '- [' +
@@ -548,14 +780,18 @@
 
     const blocks = [];
     if (planned.length > 0) {
-      blocks.push('Projets / sorties / rendez-vous PRÉVUS (à venir, pas encore réalisés) :');
-      planned.slice(0, 12).forEach((ev) => blocks.push(formatLine(ev, 'PRÉVU')));
+      blocks.push('Projets / trajets / rendez-vous PRÉVUS POUR PLUS TARD (PAS ENCORE RÉALISÉS — ne considère jamais qu’ils sont déjà faits) :');
+      planned.slice(0, 12).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
+    }
+    if (inProgress.length > 0) {
+      blocks.push("Événements À L'HEURE PRÉVUE OU EN COURS ACTUELLEMENT (vérifie le contexte sans supposer qu'ils sont terminés) :");
+      inProgress.slice(0, 6).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
     }
     if (pastUnconfirmed.length > 0) {
       blocks.push(
-        "Projets dont la date prévue est dépassée MAIS NON ENCORE CONFIRMÉS (ne prétends pas les avoir faits comme une certitude absolue tant que rien n'est confirmé ; pour un projet de Pauline, demande-toi/précise ou demande à ton compagnon s'il s'est bien passé selon le contexte) :"
+        "Projets dont l'horaire/date prévu est DÉPASSÉ MAIS NON ENCORE CONFIRMÉS (n'affirme JAMAIS qu'ils ont eu lieu comme un fait accompli : demande simplement comment ça s'est passé ou s'il est bien arrivé) :"
       );
-      pastUnconfirmed.slice(0, 8).forEach((ev) => blocks.push(formatLine(ev, 'DATE PASSÉE - NON CONFIRMÉ')));
+      pastUnconfirmed.slice(0, 8).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
     }
     if (done.length > 0) {
       blocks.push('Événements RÉELLEMENT RÉALISÉS et confirmés (anecdotes fiables) :');
@@ -612,6 +848,7 @@
       userMessage,
       userName,
       messages,
+      previousExchangeAt,
       memories,
       events,
       weather,
@@ -620,10 +857,13 @@
     } = params;
 
     const firstName = String(userName || '').trim();
-    const clock = getRealtimeClockContext(
-      messages && messages.length > 0 ? messages[messages.length - 1].createdAt : null,
-      now
-    );
+    const lastMessageAt =
+      previousExchangeAt !== undefined && previousExchangeAt !== null
+        ? previousExchangeAt
+        : messages && messages.length > 0
+          ? messages[messages.length - 1].createdAt
+          : null;
+    const clock = getRealtimeClockContext(lastMessageAt, now);
 
     const { associative, recentGeneral } = selectRelevantMemories(
       userMessage,
@@ -649,21 +889,38 @@
 
     const historyBlock = (messages || [])
       .slice(-16)
-      .map((m) => (m.sender === 'pauline' ? 'Pauline' : 'Lui') + ': ' + m.text)
+      .map((m) => {
+        const ts = formatMessageTimestampParis(m.createdAt, clock.isoDate);
+        const speaker = m.sender === 'pauline' ? 'Pauline' : 'Lui';
+        return (ts ? '[' + ts + '] ' : '') + speaker + ': ' + m.text;
+      })
       .join('\n');
 
     const weatherBlock = formatWeatherForPrompt(weather, clock.nowMs);
     const lastEmotion = getLastPaulineEmotion(messages);
 
+    const lastExchangeLine = clock.lastExchangeTimeStr
+      ? clock.lastExchangeTimeStr + ' (temps exact écoulé : ' + clock.elapsedExactLabel + ')'
+      : 'aucun échange précédent enregistré';
+
     return [
       buildPersonaCoreBlock(firstName),
       '',
-      '=== CONTEXTE TEMPOREL RÉEL (HORLOGE DU TÉLÉPHONE À CET INSTANT) ===',
+      '=== CONTEXTE TEMPOREL RÉEL (HORLOGE EN TEMPS RÉEL — EUROPE/PARIS) ===',
       '- Date réelle : ' + clock.fullDate + ' (' + clock.isoDate + ')',
-      '- Jour : ' + clock.weekday + ' | Heure locale exacte : ' + clock.timeStr + ' (' + clock.timeZone + ')',
-      '- Période de la journée : ' + clock.period,
-      '- Écart depuis le dernier échange : ' + clock.elapsedLabel,
-      '- Adapte naturellement ton ton, ton niveau d’énergie et tes formulations au moment de la journée.',
+      '- Jour de la semaine : ' + clock.weekday,
+      '- Heure locale exacte : ' + clock.timeStr + ' (' + clock.timeZone + ' — ' + clock.dstLabel + ')',
+      '- Moment de la journée : ' + clock.period,
+      '- Dernier échange : ' + lastExchangeLine,
+      '- Adapte naturellement ton ton, ton rythme et ton niveau d’énergie à ce moment de la journée (' + clock.period + '), SANS JAMAIS inventer une activité non confirmée (ne prétends jamais avoir mangé, dormi, travaillé ou être sortie si ce n’est pas vrai/confirmé).',
+      '',
+      '=== CONTINUITÉ TEMPORELLE & DISTINCTION DES TEMPS (RÈGLE CRITIQUE) ===',
+      '- Compare TOUJOURS les horodatages [HH:MM] de l’historique à l’heure réelle actuelle (' + clock.timeStr + ') et à l’écart exact écoulé.',
+      '- Distingue strictement 4 réalités :',
+      '  1. Ce qui VIENT DE SE PASSER (messages récents horodatés ou faits confirmés à l’instant).',
+      '  2. Ce qui est EN TRAIN DE SE PASSER (l’échange actuel à ' + clock.timeStr + ' ou une activité confirmée en cours).',
+      '  3. Ce qui est PRÉVU POUR PLUS TARD (annonces futures comme « je rentre dans 10 minutes » ou rendez-vous à venir) : tant que le délai n’est pas écoulé ET confirmé, considère que CE N’EST PAS ENCORE FAIT. (Ex. si à 21:30 il dit qu’il rentre dans 10 min et réécrit à 21:32, seules 2 minutes ont passé : il est toujours en route et rentrera vers 21:40).',
+      '  4. Ce qui S’EST RÉELLEMENT PRODUIT vs HORAIRE DÉPASSÉ NON CONFIRMÉ : si l’heure prévue d’un trajet ou projet est déjà dépassée (ex. 21:45 alors qu’il devait rentrer à 21:40), N’AFFIRME JAMAIS comme un fait accompli qu’il est rentré ou que ça a eu lieu ; demande-lui naturellement s’il est bien arrivé ou comment ça s’est passé.',
       '',
       '=== MÉTÉO RÉELLE À SAINT-PIERRE-DES-CORPS ===',
       weatherBlock,
@@ -694,8 +951,8 @@
       '- Réponds STRICTEMENT par un objet JSON valide au format exact :',
       '{ "emotion": "<valeur_parmi_les_10>", "reply": "<ta réponse parlée exacte de Pauline, sans JSON ni nom d’émotion à l’intérieur>" }',
       '',
-      historyBlock ? '=== HISTORIQUE RÉCENT DE LA DISCUSSION ===\n' + historyBlock + '\n' : '',
-      '=== NOUVEAU MESSAGE DE TON COMPAGNON ===',
+      historyBlock ? '=== HISTORIQUE RÉCENT DE LA DISCUSSION (HORODATÉ EUROPE/PARIS) ===\n' + historyBlock + '\n' : '',
+      '=== NOUVEAU MESSAGE DE TON COMPAGNON (' + clock.timeStr + ') ===',
       userMessage,
     ]
       .filter((line) => line !== null && line !== undefined)
@@ -755,6 +1012,7 @@
                 ') ' +
                 ev.title +
                 (ev.scheduledDate ? ' | date=' + ev.scheduledDate : '') +
+                (ev.scheduledTime ? ' | heure=' + ev.scheduledTime : '') +
                 (ev.scheduledPeriod ? ' | moment=' + ev.scheduledPeriod : '') +
                 (Array.isArray(ev.people) && ev.people.length ? ' | avec=' + ev.people.join(',') : '') +
                 (ev.details ? ' | ' + ev.details : '')
@@ -762,20 +1020,29 @@
             .join('\n');
 
     return [
-      "Analyse cet échange entre l'utilisateur (le fiancé) et Pauline à la date réelle du " +
+      "Analyse cet échange entre l'utilisateur (le fiancé) et Pauline à la date et l'heure réelles du " +
         clock.fullDate +
         ' (' +
         clock.isoDate +
         ', ' +
         clock.timeStr +
+        ' ' +
+        clock.timeZone +
+        ', ' +
+        clock.dstLabel +
+        ', période : ' +
+        clock.period +
         ').',
       '',
       'Tu dois détecter DEUX choses strictement :',
       'A) "newMemories" : NOUVELLES informations personnelles durables (goûts, habitudes, proches, métier, confidences, faits personnels) partagées dans cet échange et NON déjà couvertes par les souvenirs existants ou la fiche de base de Pauline (45 ans, Noémie 35 ans, parents Geneviève/Jean-Luc à Aytré, amies Charlène/Éléonore/Estelle/Manon, intérim restauration/cantines, rencontre La Croix-Valmer été 2026).',
-      'B) "eventUpdates" : Projets annoncés, rendez-vous, sorties prévues, journées/missions confirmées, personnes rencontrées, événements RÉALISÉS ou ANNULÉS/REPORTÉS (aussi bien du côté de Pauline que de son compagnon ou de leurs proches).',
-      '   - Pour un nouvel événement/projet : action="create", status="planned" (si annoncé/prévu dans le futur) ou "done" (si réellement fait/confirmé dans cet échange).',
+      'B) "eventUpdates" : Projets annoncés, trajets/retours imminents ("je rentre dans 10 minutes", "on se voit à 20h"), rendez-vous, sorties prévues, journées/missions confirmées, personnes rencontrées, événements RÉALISÉS ou ANNULÉS/REPORTÉS (aussi bien du côté de Pauline que de son compagnon ou de leurs proches).',
+      '   - Pour un nouvel événement/projet/trajet : action="create", status="planned" (si annoncé/prévu dans le futur, même dans quelques minutes) ou "done" (UNIQUEMENT si explicitement confirmé comme déjà réellement accompli dans cet échange).',
+      '   - Si un délai relatif est donné (ex. "dans 10 minutes", "dans une demi-heure"), renseigne "offsetMinutes" (nombre entier de minutes, ex: 10) ET laisse l\'horodatage précis se calculer à partir de ' +
+        clock.timeStr +
+        '. Si une heure précise est dite (ex. "à 20h30"), renseigne "scheduledTime": "20:30" et "scheduledDate".',
       '   - Pour un événement EXISTANT dans la liste (si confirmé réalisé, annulé ou reporté) : action="update", targetId="<id>", nouveau status ("done" | "cancelled" | "postponed" | "planned"), et "outcome" avec les détails vécus.',
-      '   - IMPORTANT : Ne passe JAMAIS un événement à "done" si c’est juste une envie ou une possibilité hypothétique ("j’irais bien...", "peut-être...").',
+      '   - RÈGLE ABSOLUE : Ne passe JAMAIS un événement à "done" s’il est prévu dans le futur (même à +5 min) ou si c’est juste une envie/intention non encore confirmée.',
       '',
       'Réponds STRICTEMENT avec un objet JSON valide au format exact :',
       '{',
@@ -788,7 +1055,10 @@
       '    "actor": "pauline" | "user" | "both" | "friends" | "family",',
       '    "people": ["string"],',
       '    "scheduledDate": "YYYY-MM-DD ou texte court si imprécis",',
-      '    "scheduledPeriod": "matin" | "midi" | "après-midi" | "soirée" | "",',
+      '    "scheduledTime": "HH:MM ou chaîne vide si non précisé",',
+      '    "offsetMinutes": "nombre ou null (si délai relatif comme dans 10 minutes)",',
+      '    "durationMinutes": "nombre ou null (durée estimée si connue)",',
+      '    "scheduledPeriod": "matin" | "midi" | "après-midi" | "soirée" | "nuit" | "",',
       '    "details": "string",',
       '    "outcome": "string"',
       '  }],',
@@ -829,8 +1099,11 @@
     }
   }
 
-  function applyExtractionResult(parsed, state, createIdFn) {
-    const nowMs = Date.now();
+  function applyExtractionResult(parsed, state, createIdFn, nowMsOverride) {
+    const nowMs =
+      Number.isFinite(Number(nowMsOverride)) && Number(nowMsOverride) > 0
+        ? Number(nowMsOverride)
+        : Date.now();
     const addedMemories = [];
     let eventsChanged = false;
     let usageChanged = false;
@@ -892,26 +1165,77 @@
       state.events = [];
     }
 
+    const resolveScheduleFields = (upd, prev = {}) => {
+      let scheduledDate =
+        upd.scheduledDate !== undefined && upd.scheduledDate !== null && String(upd.scheduledDate).trim()
+          ? String(upd.scheduledDate).trim().slice(0, 40)
+          : prev.scheduledDate || '';
+      let scheduledTime =
+        upd.scheduledTime !== undefined && upd.scheduledTime !== null
+          ? normalizeTimeHHMM(upd.scheduledTime)
+          : prev.scheduledTime || '';
+      let scheduledPeriod =
+        upd.scheduledPeriod !== undefined && upd.scheduledPeriod !== null
+          ? String(upd.scheduledPeriod).trim().slice(0, 30)
+          : prev.scheduledPeriod || '';
+      let scheduledAtMs = prev.scheduledAtMs || null;
+
+      const offsetNum = Number(upd.offsetMinutes);
+      if (
+        upd.offsetMinutes !== null &&
+        upd.offsetMinutes !== undefined &&
+        upd.offsetMinutes !== '' &&
+        Number.isFinite(offsetNum) &&
+        offsetNum > 0
+      ) {
+        scheduledAtMs = nowMs + Math.round(offsetNum * 60000);
+        const targetParts = getParisParts(new Date(scheduledAtMs));
+        scheduledDate = targetParts.isoDate;
+        scheduledTime = targetParts.timeStr;
+        if (!scheduledPeriod) {
+          scheduledPeriod = getDayPeriod(targetParts.hour);
+        }
+      } else if (scheduledDate && scheduledTime) {
+        const computedMs = parisDateTimeToEpochMs(scheduledDate, scheduledTime);
+        if (computedMs !== null) {
+          scheduledAtMs = computedMs;
+        }
+      }
+
+      const rawDuration = Number(upd.durationMinutes);
+      const durationMinutes =
+        upd.durationMinutes !== null &&
+        upd.durationMinutes !== undefined &&
+        upd.durationMinutes !== '' &&
+        Number.isFinite(rawDuration) &&
+        rawDuration > 0
+          ? Math.round(rawDuration)
+          : prev.durationMinutes || null;
+
+      return {
+        scheduledDate,
+        scheduledTime,
+        scheduledPeriod,
+        scheduledAtMs,
+        durationMinutes,
+      };
+    };
+
     for (let i = 0; i < updates.length; i += 1) {
       const upd = updates[i];
       if (!upd || typeof upd !== 'object') continue;
-      const status = validStatuses.has(upd.status) ? upd.status : 'planned';
+      let status = validStatuses.has(upd.status) ? upd.status : 'planned';
 
       if (upd.action === 'update' && upd.targetId) {
         const idx = state.events.findIndex((e) => e.id === upd.targetId);
         if (idx >= 0) {
           const prev = state.events[idx];
+          const sched = resolveScheduleFields(upd, prev);
           state.events[idx] = {
             ...prev,
             title: upd.title ? String(upd.title).trim().slice(0, 140) : prev.title,
             status,
-            scheduledDate: upd.scheduledDate
-              ? String(upd.scheduledDate).trim().slice(0, 40)
-              : prev.scheduledDate,
-            scheduledPeriod:
-              upd.scheduledPeriod !== undefined
-                ? String(upd.scheduledPeriod).trim().slice(0, 30)
-                : prev.scheduledPeriod,
+            ...sched,
             people:
               Array.isArray(upd.people) && upd.people.length > 0
                 ? upd.people.map((p) => String(p).trim()).filter(Boolean).slice(0, 10)
@@ -932,12 +1256,19 @@
       const cleanEventTitle = String(upd.title || '').trim().slice(0, 140);
       if (!cleanEventTitle) continue;
 
+      const sched = resolveScheduleFields(upd);
+      // Garde-fou strict : un nouvel événement prévu dans le futur ne peut jamais être enregistré comme réalisé ("done")
+      if (status === 'done' && sched.scheduledAtMs && sched.scheduledAtMs > nowMs + 60000) {
+        status = 'planned';
+      }
+
       const normEvTitle = normalizeText(cleanEventTitle);
       const duplicatePlanned = state.events.find(
         (e) =>
           normalizeText(e.title) === normEvTitle &&
           e.status === status &&
-          (e.scheduledDate || '') === String(upd.scheduledDate || '').trim()
+          (e.scheduledDate || '') === sched.scheduledDate &&
+          (e.scheduledTime || '') === sched.scheduledTime
       );
       if (duplicatePlanned) continue;
 
@@ -949,8 +1280,7 @@
         people: Array.isArray(upd.people)
           ? upd.people.map((p) => String(p).trim()).filter(Boolean).slice(0, 10)
           : [],
-        scheduledDate: String(upd.scheduledDate || '').trim().slice(0, 40),
-        scheduledPeriod: String(upd.scheduledPeriod || '').trim().slice(0, 30),
+        ...sched,
         details: String(upd.details || '').trim().slice(0, 500),
         outcome: String(upd.outcome || '').trim().slice(0, 500),
         createdAt: nowMs,
@@ -967,11 +1297,18 @@
 
   window.PaulineContext = {
     SAINT_PIERRE_DES_CORPS_COORDS,
+    PARIS_TIME_ZONE,
     WEATHER_REFRESH_INTERVAL_MS,
     EMOTION_PHOTO_MAP,
     normalizePaulineEmotion,
     getPaulineEmotionPhoto,
     getLastPaulineEmotion,
+    getParisParts,
+    getParisUtcOffsetMinutes,
+    parisDateTimeToEpochMs,
+    formatExactDurationFrench,
+    formatDurationFrench,
+    formatMessageTimestampParis,
     getRealtimeClockContext,
     fetchWeatherForSaintPierre,
     ensureFreshWeather,
