@@ -9,18 +9,14 @@ const PIPER_MODEL_FILENAME = PIPER_VOICE_ID + '.onnx';
 const PIPER_CONFIG_FILENAME = PIPER_VOICE_ID + '.onnx.json';
 
 const ORT_VERSION = '1.20.1';
-const ORT_DIST_BASE = 'https://cdn.jsdelivr.net/npm/onnxruntime-web@' + ORT_VERSION + '/dist/';
+const ORT_DIST_BASE = new URL('./vendor/ort/', import.meta.url).href;
 const ORT_ESM_URL = ORT_DIST_BASE + 'ort.wasm.min.mjs';
 const ORT_WASM_MJS_URL = ORT_DIST_BASE + 'ort-wasm-simd-threaded.mjs';
 const ORT_WASM_BIN_URL = ORT_DIST_BASE + 'ort-wasm-simd-threaded.wasm';
 
 const PIPER_WASM_VERSION = '1.0.0';
-const PIPER_WASM_BASE =
-  'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@' + PIPER_WASM_VERSION + '/build/';
-const PIPER_PHONEMIZE_ESM_URLS = [
-  'https://cdn.jsdelivr.net/npm/@diffusionstudio/piper-wasm@' + PIPER_WASM_VERSION + '/+esm',
-  PIPER_WASM_BASE + 'piper_phonemize.js',
-];
+const PIPER_WASM_BASE = new URL('./vendor/piper-wasm/', import.meta.url).href;
+const PIPER_PHONEMIZE_ESM_URLS = [PIPER_WASM_BASE + 'piper_phonemize.mjs'];
 const PIPER_PHONEMIZE_WASM = PIPER_WASM_BASE + 'piper_phonemize.wasm';
 const PIPER_PHONEMIZE_DATA = PIPER_WASM_BASE + 'piper_phonemize.data';
 
@@ -120,7 +116,7 @@ async function ensureOnnxRuntimeConfigured() {
 async function fetchValidatedAsset(url, kind) {
   let response;
   try {
-    response = await fetch(url, { mode: 'cors' });
+    response = await fetch(url, { credentials: 'same-origin' });
   } catch (fetchErr) {
     throw wrapStageError('Préchargement WASM', fetchErr);
   }

@@ -881,6 +881,24 @@
     return promise;
   }
 
+  async function ensurePersistentStorageForPiper() {
+    try {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.storage ||
+        typeof navigator.storage.persisted !== 'function' ||
+        typeof navigator.storage.persist !== 'function'
+      ) {
+        return false;
+      }
+      const alreadyPersisted = await navigator.storage.persisted();
+      if (alreadyPersisted) return true;
+      return await navigator.storage.persist();
+    } catch {
+      return false;
+    }
+  }
+
   async function writeOpfsFile(dirHandle, filename, blobOrBytes) {
     const fileHandle = await dirHandle.getFileHandle(filename, { create: true });
     const writable = await fileHandle.createWritable();
@@ -1139,6 +1157,7 @@
         if (settingsChanged) {
           saveJson(STORAGE_KEYS.settings, state.settings);
         }
+        void ensurePersistentStorageForPiper();
         return { stored: true, sampleRate: res.sampleRate || state.piper.sampleRate };
       } catch (err) {
         state.piper.hasCheckedStorage = true;
@@ -1262,6 +1281,7 @@
       state.settings.browserVoiceExplicit = false;
       state.settings.piperNeedsVerification = false;
       saveJson(STORAGE_KEYS.settings, state.settings);
+      void ensurePersistentStorageForPiper();
       updatePiperUI();
     } catch (err) {
       const msg = formatPiperError(err);
