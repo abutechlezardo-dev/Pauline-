@@ -1,8 +1,8 @@
 /* Isolated Pocket TTS French (french_24l) prototype Web Worker.
- * Runs ONNX Runtime Web 1.20.1 in single-thread WASM (no SharedArrayBuffer needed),
- * downloads only the 4 inference ONNX graphs on demand into OPFS ('pocket-tts-fr/'),
- * loads only one precomputed voice state (Fantine or Estelle) at a time, and supports
- * cancellation + explicit session/memory release.
+ * Runs ONNX Runtime Web 1.20.1 in WASM SIMD (single-thread unless crossOriginIsolated),
+ * keeps ONNX sessions and active voice KV state cached in RAM across consecutive replies,
+ * pre-decodes FP16 voice tensors once per voice, enables ORT CPU arena + mem pattern,
+ * and streams audio progressively chunk by chunk.
  */
 
 const ORT_DIST_BASE = new URL('./vendor/ort/', import.meta.url).href;
@@ -41,11 +41,21 @@ const state = {
   tokenizer: null,
   sessions: null, // { text, flow, dec, main }
   sessionsLoadingPromise: null,
+  reusableTensors: null, // { emptySeq, emptyText, flowS0, flowT1, nanKvTemplate }
   loadedVoiceId: null,
-  loadedVoice: null, // { meta, buffer }
+  loadedVoice: null, // { meta, predecodedTensors, cfg }
+  voiceLoadingPromise: null,
   activeRunId: 0,
+  synthesizing: false,
   cancelledRunIds: new Set(),
   stage: 'idle',
+  runtimeInfo: {
+    wasmThreads: 1,
+    crossOriginIsolated: false,
+    simd: true,
+    arenaEnabled: true,
+    memPatternEnabled: true,
+  },
 };
 
 function post(type, payload = {}) {
@@ -76,6 +86,24 @@ function markCancelled(runId) {
   }
 }
 
+function safeDisposeTensor(tensor) {
+  if (!tensor || typeof tensor.dispose !== 'function') return;
+  try {
+    tensor.dispose();
+  } catch {
+    // Ignore already-disposed tensor
+  }
+}
+
+function safeDisposeTensorMap(map, excludeSet = null) {
+  if (!map || typeof map !== 'object') return;
+  for (const key of Object.keys(map)) {
+    const t = map[key];
+    if (excludeSet && excludeSet.has(t)) continue;
+    safeDisposeTensor(t);
+  }
+}
+
 async function getMemorySnapshot() {
   let storageEstimate = null;
   try {
@@ -101,6 +129,7 @@ async function getMemorySnapshot() {
     // Ignore non-standard performance.memory errors
   }
 
+  const voiceCfg = state.loadedVoiceId ? VOICE_FILES[state.loadedVoiceId] : null;
   return {
     deviceMemoryGB: typeof navigator !== 'undefined' && navigator.deviceMemory ? navigator.deviceMemory : null,
     cores: typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : null,
@@ -109,6 +138,8 @@ async function getMemorySnapshot() {
     storageEstimate,
     sessionsLoaded: Boolean(state.sessions),
     loadedVoiceId: state.loadedVoiceId,
+    loadedVoiceLabel: voiceCfg ? voiceCfg.label : null,
+    runtimeInfo: { ...state.runtimeInfo },
   };
 }
 
@@ -119,10 +150,24 @@ async function ensureOrt() {
   if (!ort || !ort.InferenceSession || !ort.Tensor || !ort.env || !ort.env.wasm) {
     throw new Error('ONNX Runtime Web (1.20.1) invalide ou incomplet.');
   }
-  ort.env.wasm.numThreads = 1;
+
+  const isolated = typeof self !== 'undefined' && Boolean(self.crossOriginIsolated);
+  const hwThreads =
+    typeof navigator !== 'undefined' && navigator.hardwareConcurrency ? navigator.hardwareConcurrency : 2;
+  const targetThreads = isolated ? Math.max(2, Math.min(4, Math.ceil(hwThreads / 2))) : 1;
+
+  ort.env.wasm.numThreads = targetThreads;
   ort.env.wasm.simd = true;
   ort.env.wasm.proxy = false;
   ort.env.wasm.wasmPaths = ORT_DIST_BASE;
+
+  state.runtimeInfo = {
+    wasmThreads: targetThreads,
+    crossOriginIsolated: isolated,
+    simd: true,
+    arenaEnabled: true,
+    memPatternEnabled: true,
+  };
   state.ort = ort;
   return ort;
 }
@@ -152,6 +197,23 @@ async function ensureBundleAndTokenizer() {
     };
   }
   return { bundle: state.bundle, tokenizer: state.tokenizer };
+}
+
+function ensureReusableTensors(ort, bundle) {
+  if (state.reusableTensors) return state.reusableTensors;
+  const kvEntry = bundle.flow_lm_state_manifest.find((e) => e.key === 'cache');
+  const kvTemplateLen = kvEntry ? kvEntry.shape.reduce((acc, v) => acc * v, 1) : 2 * 1 * 1000 * 16 * 64;
+  const nanKvTemplate = new Float32Array(kvTemplateLen);
+  nanKvTemplate.fill(NaN);
+
+  state.reusableTensors = {
+    emptySeq: new ort.Tensor('float32', new Float32Array(0), [1, 0, bundle.latent_dim]),
+    emptyText: new ort.Tensor('float32', new Float32Array(0), [1, 0, bundle.conditioning_dim]),
+    flowS0: new ort.Tensor('float32', Float32Array.from([0.0]), [1, 1]),
+    flowT1: new ort.Tensor('float32', Float32Array.from([1.0]), [1, 1]),
+    nanKvTemplate,
+  };
+  return state.reusableTensors;
 }
 
 async function getOpfsDir(create = false) {
@@ -224,13 +286,12 @@ async function writeOpfsFileAtomic(dir, filename, uint8Data) {
     throw new Error('Écriture OPFS non supportée sur ce navigateur.');
   }
 
-  // Copy/move into final handle cleanly
   if (typeof partHandle.move === 'function') {
     try {
       await partHandle.move(filename);
       return;
     } catch {
-      // Fallback to direct write if FileSystemHandle.move is unavailable/rejected
+      // Fallback if FileSystemHandle.move is unavailable
     }
   }
   const finalHandle = await dir.getFileHandle(filename, { create: true });
@@ -272,7 +333,6 @@ async function downloadEngineToOpfs() {
   const totalExpected = MODEL_FILES.reduce((sum, m) => sum + m.expectedBytes, 0);
   let cumulativeBytes = 0;
 
-  // Check already valid files first
   const existingMap = new Map();
   for (const model of MODEL_FILES) {
     try {
@@ -390,9 +450,16 @@ async function deleteOpfsModels() {
 }
 
 async function ensureSessions(runId) {
-  if (state.sessions) return state.sessions;
-  if (state.sessionsLoadingPromise) return state.sessionsLoadingPromise;
+  if (state.sessions) {
+    return { sessions: state.sessions, initMs: 0, reused: true };
+  }
+  if (state.sessionsLoadingPromise) {
+    const tWait0 = performance.now();
+    const sessions = await state.sessionsLoadingPromise;
+    return { sessions, initMs: Math.round(performance.now() - tWait0), reused: false };
+  }
 
+  const tInit0 = performance.now();
   state.sessionsLoadingPromise = (async () => {
     const status = await inspectOpfsStatus();
     if (!status.ready) {
@@ -401,20 +468,23 @@ async function ensureSessions(runId) {
 
     setStage('initialisation ONNX Runtime Web');
     const ort = await ensureOrt();
-    await ensureBundleAndTokenizer();
+    const { bundle } = await ensureBundleAndTokenizer();
+    ensureReusableTensors(ort, bundle);
     const dir = await getOpfsDir(false);
 
     const sessionOptions = {
       executionProviders: ['wasm'],
       graphOptimizationLevel: 'all',
+      enableCpuMemArena: true,
+      enableMemPattern: true,
+      executionMode: 'sequential',
     };
 
     const sessions = {};
-    // Load sequentially so temporary Uint8Array buffers are GC-eligible between each model
     for (const model of MODEL_FILES) {
       if (isCancelled(runId)) throw makeCancelledError(runId);
       setStage('chargement session ' + model.name);
-      post('status', { text: 'Chargement en mémoire : ' + model.name + '…' });
+      post('status', { text: 'Première initialisation en mémoire : ' + model.name + '…' });
       let bytes = await readOpfsFileBytes(dir, model.name);
       sessions[model.key] = await ort.InferenceSession.create(bytes, sessionOptions);
       bytes = null;
@@ -432,58 +502,10 @@ async function ensureSessions(runId) {
   })();
 
   try {
-    return await state.sessionsLoadingPromise;
+    const sessions = await state.sessionsLoadingPromise;
+    return { sessions, initMs: Math.round(performance.now() - tInit0), reused: false };
   } finally {
     state.sessionsLoadingPromise = null;
-  }
-}
-
-async function ensureVoiceLoaded(voiceId) {
-  const cfg = VOICE_FILES[voiceId];
-  if (!cfg) throw new Error('Voix inconnue : ' + voiceId);
-
-  if (state.loadedVoiceId === voiceId && state.loadedVoice) {
-    return state.loadedVoice;
-  }
-
-  // Release previous voice before loading the new one
-  if (state.loadedVoiceId && state.loadedVoiceId !== voiceId) {
-    state.loadedVoiceId = null;
-    state.loadedVoice = null;
-  }
-
-  setStage('chargement état vocal ' + cfg.label);
-  const [metaRes, binRes] = await Promise.all([
-    fetch(ASSETS_BASE + cfg.meta, { credentials: 'same-origin' }),
-    fetch(ASSETS_BASE + cfg.bin, { credentials: 'same-origin' }),
-  ]);
-  if (!metaRes.ok || !binRes.ok) {
-    throw new Error('Impossible de charger l\'état vocal ' + cfg.label + ' (' + metaRes.status + '/' + binRes.status + ').');
-  }
-  const meta = await metaRes.json();
-  const binBuffer = await binRes.arrayBuffer();
-  state.loadedVoiceId = voiceId;
-  state.loadedVoice = { meta, binBuffer, cfg };
-  return state.loadedVoice;
-}
-
-function releaseActiveVoice() {
-  state.loadedVoiceId = null;
-  state.loadedVoice = null;
-}
-
-async function releaseAllResources() {
-  releaseActiveVoice();
-  if (state.sessions) {
-    const sessionsToClose = Object.values(state.sessions);
-    state.sessions = null;
-    for (const s of sessionsToClose) {
-      try {
-        if (s && typeof s.release === 'function') await s.release();
-      } catch {
-        // Ignore release error
-      }
-    }
   }
 }
 
@@ -513,42 +535,155 @@ function float16ToFloat32(h) {
   return _f32View[0];
 }
 
-function hydrateVoiceStateToFlowInputs(ort, voiceData) {
-  const { meta, binBuffer } = voiceData;
+function predecodeVoiceTensors(meta, binBuffer) {
   const view = new DataView(binBuffer);
-  const flowState = {};
+  const predecodedTensors = [];
   let byteOffset = 0;
 
   for (const t of meta.tensors) {
     if (t.kind === 'kv') {
       const [kDim, bDim, maxCap, hDim, dDim] = t.shape;
       const vecLen = hDim * dDim;
-      const fullArr = new Float32Array(kDim * bDim * maxCap * vecLen);
-      fullArr.fill(NaN);
+      const sliceLen = t.used * vecLen;
+      const f32 = new Float32Array(kDim * bDim * sliceLen);
       const u16 = new Uint16Array(binBuffer, byteOffset, t.bytes / 2);
-      let srcIdx = 0;
-      for (let k = 0; k < kDim; k++) {
-        for (let b = 0; b < bDim; b++) {
-          for (let step = 0; step < t.used; step++) {
-            const dstBase = ((k * bDim + b) * maxCap + step) * vecLen;
-            for (let i = 0; i < vecLen; i++) {
-              fullArr[dstBase + i] = float16ToFloat32(u16[srcIdx++]);
-            }
-          }
-        }
+      for (let i = 0; i < f32.length; i++) {
+        f32[i] = float16ToFloat32(u16[i]);
       }
-      flowState[t.name] = new ort.Tensor('float32', fullArr, t.shape);
+      predecodedTensors.push({
+        name: t.name,
+        kind: 'kv',
+        shape: t.shape,
+        kDim,
+        bDim,
+        maxCap,
+        vecLen,
+        used: t.used,
+        sliceLen,
+        f32,
+      });
       byteOffset += t.bytes;
     } else if (t.dtype === 'int64') {
       const stepVal = view.getBigInt64(byteOffset, true);
-      const arr = new BigInt64Array([stepVal]);
-      flowState[t.name] = new ort.Tensor('int64', arr, t.shape);
+      predecodedTensors.push({
+        name: t.name,
+        kind: 'int64',
+        shape: t.shape,
+        stepVal,
+      });
       byteOffset += t.bytes;
+    } else {
+      predecodedTensors.push({
+        name: t.name,
+        kind: 'empty',
+        shape: t.shape,
+      });
+    }
+  }
+  return predecodedTensors;
+}
+
+async function ensureVoiceLoaded(voiceId) {
+  const cfg = VOICE_FILES[voiceId];
+  if (!cfg) throw new Error('Voix inconnue : ' + voiceId);
+
+  if (state.loadedVoiceId === voiceId && state.loadedVoice) {
+    return { voiceData: state.loadedVoice, voiceLoadMs: 0, reused: true };
+  }
+
+  if (state.voiceLoadingPromise) {
+    await state.voiceLoadingPromise;
+    if (state.loadedVoiceId === voiceId && state.loadedVoice) {
+      return { voiceData: state.loadedVoice, voiceLoadMs: 0, reused: true };
+    }
+  }
+
+  const tVoice0 = performance.now();
+  state.voiceLoadingPromise = (async () => {
+    if (state.loadedVoiceId && state.loadedVoiceId !== voiceId) {
+      state.loadedVoiceId = null;
+      state.loadedVoice = null;
+    }
+
+    setStage('chargement et pré-décodage voix ' + cfg.label);
+    const [metaRes, binRes] = await Promise.all([
+      fetch(ASSETS_BASE + cfg.meta, { credentials: 'same-origin' }),
+      fetch(ASSETS_BASE + cfg.bin, { credentials: 'same-origin' }),
+    ]);
+    if (!metaRes.ok || !binRes.ok) {
+      throw new Error('Impossible de charger l\'état vocal ' + cfg.label + ' (' + metaRes.status + '/' + binRes.status + ').');
+    }
+    const meta = await metaRes.json();
+    const binBuffer = await binRes.arrayBuffer();
+    const predecodedTensors = predecodeVoiceTensors(meta, binBuffer);
+
+    state.loadedVoiceId = voiceId;
+    state.loadedVoice = { meta, predecodedTensors, cfg };
+    return state.loadedVoice;
+  })();
+
+  try {
+    const voiceData = await state.voiceLoadingPromise;
+    return { voiceData, voiceLoadMs: Math.round(performance.now() - tVoice0), reused: false };
+  } finally {
+    state.voiceLoadingPromise = null;
+  }
+}
+
+function hydrateVoiceStateToFlowInputs(ort, voiceData, nanKvTemplate) {
+  const flowState = {};
+  for (const t of voiceData.predecodedTensors) {
+    if (t.kind === 'kv') {
+      const totalLen = t.kDim * t.bDim * t.maxCap * t.vecLen;
+      const fullArr = new Float32Array(totalLen);
+      if (nanKvTemplate && nanKvTemplate.length === totalLen) {
+        fullArr.set(nanKvTemplate);
+      } else {
+        fullArr.fill(NaN);
+      }
+      for (let k = 0; k < t.kDim; k++) {
+        for (let b = 0; b < t.bDim; b++) {
+          const kb = k * t.bDim + b;
+          const srcOff = kb * t.sliceLen;
+          const dstOff = kb * t.maxCap * t.vecLen;
+          fullArr.set(t.f32.subarray(srcOff, srcOff + t.sliceLen), dstOff);
+        }
+      }
+      flowState[t.name] = new ort.Tensor('float32', fullArr, t.shape);
+    } else if (t.kind === 'int64') {
+      flowState[t.name] = new ort.Tensor('int64', new BigInt64Array([t.stepVal]), t.shape);
     } else {
       flowState[t.name] = new ort.Tensor('float32', new Float32Array(0), t.shape);
     }
   }
   return flowState;
+}
+
+function releaseActiveVoice() {
+  state.loadedVoiceId = null;
+  state.loadedVoice = null;
+}
+
+async function releaseAllResources() {
+  releaseActiveVoice();
+  if (state.reusableTensors) {
+    safeDisposeTensor(state.reusableTensors.emptySeq);
+    safeDisposeTensor(state.reusableTensors.emptyText);
+    safeDisposeTensor(state.reusableTensors.flowS0);
+    safeDisposeTensor(state.reusableTensors.flowT1);
+    state.reusableTensors = null;
+  }
+  if (state.sessions) {
+    const sessionsToClose = Object.values(state.sessions);
+    state.sessions = null;
+    for (const s of sessionsToClose) {
+      try {
+        if (s && typeof s.release === 'function') await s.release();
+      } catch {
+        // Ignore release error
+      }
+    }
+  }
 }
 
 function initManifestState(ort, manifest) {
@@ -573,7 +708,12 @@ function initManifestState(ort, manifest) {
 
 function updateStateFromOutputs(targetState, outputs, manifest) {
   for (const entry of manifest) {
-    targetState[entry.input_name] = outputs[entry.output_name];
+    const prev = targetState[entry.input_name];
+    const next = outputs[entry.output_name];
+    if (prev && prev !== next) {
+      safeDisposeTensor(prev);
+    }
+    targetState[entry.input_name] = next;
   }
 }
 
@@ -625,7 +765,6 @@ function encodeSentencePiece(text, tok) {
 
 function prepareFrenchText(rawText, bundle) {
   let text = String(rawText || '').trim();
-  // Replace characters absent from french_24l training config
   text = text
     .replace(/["“”„«»()[\]]/g, '')
     .replace(/[’‘]/g, "'")
@@ -652,28 +791,37 @@ function prepareFrenchText(rawText, bundle) {
 }
 
 function splitIntoChunks(rawText, bundle, tok) {
-  const maxTokens = bundle.max_token_per_chunk || 50;
+  // Progressive chunking: keep individual sentences separate so the first sentence
+  // is heard immediately without waiting for the entire paragraph.
+  const maxTokens = Math.min(bundle.max_token_per_chunk || 50, 34);
   const cleaned = prepareFrenchText(rawText, bundle).text;
   const sentences = cleaned
     .split(/(?<=[.!?])\s+/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  const merged = [];
-  let current = '';
+  const grouped = [];
+  let pendingTiny = '';
   for (const sentence of sentences.length ? sentences : [cleaned]) {
-    const candidate = current ? current + ' ' + sentence : sentence;
-    if (current && encodeSentencePiece(candidate, tok).length > maxTokens) {
-      merged.push(current);
-      current = sentence;
+    const candidate = pendingTiny ? pendingTiny + ' ' + sentence : sentence;
+    const tokLen = encodeSentencePiece(candidate, tok).length;
+    if (pendingTiny && tokLen <= 22) {
+      grouped.push(candidate);
+      pendingTiny = '';
+    } else if (pendingTiny) {
+      grouped.push(pendingTiny);
+      pendingTiny = tokLen <= 5 ? sentence : '';
+      if (!pendingTiny) grouped.push(sentence);
+    } else if (tokLen <= 5) {
+      pendingTiny = sentence;
     } else {
-      current = candidate;
+      grouped.push(sentence);
     }
   }
-  if (current) merged.push(current);
+  if (pendingTiny) grouped.push(pendingTiny);
 
   const finalChunks = [];
-  for (const seg of merged) {
+  for (const seg of grouped) {
     if (encodeSentencePiece(seg, tok).length <= maxTokens) {
       finalChunks.push(seg);
       continue;
@@ -701,170 +849,260 @@ function randn() {
   return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
 }
 
+function applyEdgeFade(pcm, sampleRate, fadeMs = 4) {
+  const fadeSamples = Math.min(Math.floor((sampleRate * fadeMs) / 1000), Math.floor(pcm.length / 4));
+  if (fadeSamples <= 1) return pcm;
+  for (let i = 0; i < fadeSamples; i++) {
+    const g = i / fadeSamples;
+    pcm[i] *= g;
+    pcm[pcm.length - 1 - i] *= g;
+  }
+  return pcm;
+}
+
 async function synthesizeText({ runId, voiceId, text }) {
-  const tTotal0 = performance.now();
-  const sessions = await ensureSessions(runId);
-  if (isCancelled(runId)) throw makeCancelledError(runId);
-
-  const voiceData = await ensureVoiceLoaded(voiceId);
-  if (isCancelled(runId)) throw makeCancelledError(runId);
-
-  const ort = state.ort;
-  const bundle = state.bundle;
-  const tok = state.tokenizer;
-
-  const chunks = splitIntoChunks(text, bundle, tok);
-  const pcmSegments = [];
-  let totalFrames = 0;
-  let totalArMs = 0;
-  let totalDecMs = 0;
-  const temperature = 0.5;
-  const lsdSteps = 1;
-  const dt = 1.0 / lsdSteps;
-  const eosThreshold = -4.0;
-  const emptyText = new ort.Tensor('float32', new Float32Array(0), [1, 0, bundle.conditioning_dim]);
-
-  const tGenStart = performance.now();
-
-  for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+  state.synthesizing = true;
+  try {
+    const tTotal0 = performance.now();
+    const { sessions, initMs, reused: sessionsReused } = await ensureSessions(runId);
     if (isCancelled(runId)) throw makeCancelledError(runId);
-    const chunkInfo = prepareFrenchText(chunks[cIdx], bundle);
-    const tokenIds = encodeSentencePiece(chunkInfo.text, tok);
 
-    setStage('conditionnement voix & texte (' + (cIdx + 1) + '/' + chunks.length + ')');
-    const flowState = hydrateVoiceStateToFlowInputs(ort, voiceData);
+    const { voiceData, voiceLoadMs, reused: voiceReused } = await ensureVoiceLoaded(voiceId);
+    if (isCancelled(runId)) throw makeCancelledError(runId);
 
-    const textRes = await sessions.text.run({
-      token_ids: new ort.Tensor('int64', BigInt64Array.from(tokenIds.map(BigInt)), [1, tokenIds.length]),
-    });
-    const textEmb = textRes[sessions.text.outputNames[0]];
+    const ort = state.ort;
+    const bundle = state.bundle;
+    const tok = state.tokenizer;
+    const reusable = ensureReusableTensors(ort, bundle);
 
-    const condOut = await sessions.main.run({
-      sequence: new ort.Tensor('float32', new Float32Array(0), [1, 0, bundle.latent_dim]),
-      text_embeddings: textEmb,
-      ...flowState,
-    });
-    updateStateFromOutputs(flowState, condOut, bundle.flow_lm_state_manifest);
+    const chunks = splitIntoChunks(text, bundle, tok);
+    let totalFrames = 0;
+    let totalSamples = 0;
+    let totalArMs = 0;
+    let totalDecMs = 0;
+    let firstChunkMs = null;
 
-    let currLatent = new ort.Tensor('float32', new Float32Array(bundle.latent_dim).fill(NaN), [1, 1, bundle.latent_dim]);
-    const maxFrames = Math.ceil((tokenIds.length / 3 + 2) * bundle.frame_rate) + 18;
-    const latents = [];
-    let eosStep = null;
+    const temperature = 0.5;
+    const lsdSteps = 1;
+    const dt = 1.0 / lsdSteps;
+    const eosThreshold = -4.0;
+    const latentBytes = bundle.latent_dim;
+    const flowInArr = new Float32Array(latentBytes);
+    const latentStepArr = new Float32Array(latentBytes);
 
-    setStage('génération latente (' + (cIdx + 1) + '/' + chunks.length + ')');
-    const tAr0 = performance.now();
+    const tGenStart = performance.now();
 
-    for (let step = 0; step < maxFrames; step++) {
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
       if (isCancelled(runId)) throw makeCancelledError(runId);
+      const tChunk0 = performance.now();
+      const chunkInfo = prepareFrenchText(chunks[cIdx], bundle);
+      const tokenIds = encodeSentencePiece(chunkInfo.text, tok);
 
-      const mainOut = await sessions.main.run({
-        sequence: currLatent,
-        text_embeddings: emptyText,
-        ...flowState,
-      });
-      const conditioning = mainOut[sessions.main.outputNames[0]];
-      const eosLogit = mainOut[sessions.main.outputNames[1]].data[0];
-      updateStateFromOutputs(flowState, mainOut, bundle.flow_lm_state_manifest);
+      setStage('bloc ' + (cIdx + 1) + '/' + chunks.length + ' : préparation KV');
+      const flowState = hydrateVoiceStateToFlowInputs(ort, voiceData, reusable.nanKvTemplate);
+      let mimiState = null;
 
-      if (eosLogit > eosThreshold && eosStep === null) {
-        eosStep = step;
-      }
-      if (eosStep !== null && step >= eosStep + chunkInfo.framesAfterEos) {
-        break;
-      }
+      try {
+        const tokenTensor = new ort.Tensor(
+          'int64',
+          BigInt64Array.from(tokenIds.map(BigInt)),
+          [1, tokenIds.length]
+        );
+        const textRes = await sessions.text.run({ token_ids: tokenTensor });
+        safeDisposeTensor(tokenTensor);
+        const textEmb = textRes[sessions.text.outputNames[0]];
 
-      const std = Math.sqrt(temperature);
-      let xArr = new Float32Array(bundle.latent_dim);
-      for (let i = 0; i < xArr.length; i++) xArr[i] = randn() * std;
-
-      for (let j = 0; j < lsdSteps; j++) {
-        const s = j / lsdSteps;
-        const flowOut = await sessions.flow.run({
-          c: conditioning,
-          s: new ort.Tensor('float32', Float32Array.from([s]), [1, 1]),
-          t: new ort.Tensor('float32', Float32Array.from([s + dt]), [1, 1]),
-          x: new ort.Tensor('float32', xArr, [1, bundle.latent_dim]),
+        const condOut = await sessions.main.run({
+          sequence: reusable.emptySeq,
+          text_embeddings: textEmb,
+          ...flowState,
         });
-        const dir = flowOut[sessions.flow.outputNames[0]].data;
-        const nextX = new Float32Array(bundle.latent_dim);
-        for (let i = 0; i < nextX.length; i++) nextX[i] = xArr[i] + dir[i] * dt;
-        xArr = nextX;
-      }
+        safeDisposeTensor(textEmb);
+        updateStateFromOutputs(flowState, condOut, bundle.flow_lm_state_manifest);
+        safeDisposeTensor(condOut[sessions.main.outputNames[0]]);
+        safeDisposeTensor(condOut[sessions.main.outputNames[1]]);
 
-      latents.push(xArr);
-      currLatent = new ort.Tensor('float32', xArr, [1, 1, bundle.latent_dim]);
+        latentStepArr.fill(NaN);
+        let currLatent = new ort.Tensor('float32', latentStepArr, [1, 1, latentBytes]);
+        const maxFrames = Math.ceil((tokenIds.length / 3 + 2) * bundle.frame_rate) + 18;
+        const latents = [];
+        let eosStep = null;
 
-      if (step % 4 === 0) {
-        post('generation_progress', {
-          runId,
-          voiceId,
-          chunkIndex: cIdx + 1,
-          chunkCount: chunks.length,
-          step: step + 1,
-          maxFrames,
-        });
-        // Yield briefly so cancel messages can be queued on main event loop
-        await new Promise((r) => setTimeout(r, 0));
+        setStage('génération AR (bloc ' + (cIdx + 1) + '/' + chunks.length + ')');
+        const tAr0 = performance.now();
+
+        for (let step = 0; step < maxFrames; step++) {
+          if (isCancelled(runId)) {
+            safeDisposeTensor(currLatent);
+            throw makeCancelledError(runId);
+          }
+
+          const mainOut = await sessions.main.run({
+            sequence: currLatent,
+            text_embeddings: reusable.emptyText,
+            ...flowState,
+          });
+          safeDisposeTensor(currLatent);
+
+          const conditioning = mainOut[sessions.main.outputNames[0]];
+          const eosTensor = mainOut[sessions.main.outputNames[1]];
+          const eosLogit = eosTensor.data[0];
+          safeDisposeTensor(eosTensor);
+          updateStateFromOutputs(flowState, mainOut, bundle.flow_lm_state_manifest);
+
+          if (eosLogit > eosThreshold && eosStep === null) {
+            eosStep = step;
+          }
+          if (eosStep !== null && step >= eosStep + chunkInfo.framesAfterEos) {
+            safeDisposeTensor(conditioning);
+            break;
+          }
+
+          const std = Math.sqrt(temperature);
+          for (let i = 0; i < latentBytes; i++) flowInArr[i] = randn() * std;
+
+          for (let j = 0; j < lsdSteps; j++) {
+            const sTensor = lsdSteps === 1 ? reusable.flowS0 : new ort.Tensor('float32', Float32Array.from([j / lsdSteps]), [1, 1]);
+            const tTensor = lsdSteps === 1 ? reusable.flowT1 : new ort.Tensor('float32', Float32Array.from([(j + 1) / lsdSteps]), [1, 1]);
+            const xTensor = new ort.Tensor('float32', flowInArr, [1, latentBytes]);
+            const flowOut = await sessions.flow.run({
+              c: conditioning,
+              s: sTensor,
+              t: tTensor,
+              x: xTensor,
+            });
+            if (lsdSteps !== 1) {
+              safeDisposeTensor(sTensor);
+              safeDisposeTensor(tTensor);
+            }
+            safeDisposeTensor(xTensor);
+            const flowResTensor = flowOut[sessions.flow.outputNames[0]];
+            const dir = flowResTensor.data;
+            for (let i = 0; i < latentBytes; i++) flowInArr[i] += dir[i] * dt;
+            safeDisposeTensor(flowResTensor);
+          }
+          safeDisposeTensor(conditioning);
+
+          const frameCopy = new Float32Array(flowInArr);
+          latents.push(frameCopy);
+          latentStepArr.set(frameCopy);
+          currLatent = new ort.Tensor('float32', latentStepArr, [1, 1, latentBytes]);
+
+          if (step % 2 === 0) {
+            post('generation_progress', {
+              runId,
+              voiceId,
+              chunkIndex: cIdx + 1,
+              chunkCount: chunks.length,
+              step: step + 1,
+              maxFrames,
+            });
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+
+        const chunkArMs = performance.now() - tAr0;
+        totalArMs += chunkArMs;
+        totalFrames += latents.length;
+
+        setStage('décodage Mimi (bloc ' + (cIdx + 1) + '/' + chunks.length + ')');
+        const tDec0 = performance.now();
+        mimiState = initManifestState(ort, bundle.mimi_state_manifest);
+        const decodeChunkSize = 15;
+        const chunkPcmParts = [];
+
+        for (let idx = 0; idx < latents.length; idx += decodeChunkSize) {
+          if (isCancelled(runId)) throw makeCancelledError(runId);
+          const sub = latents.slice(idx, idx + decodeChunkSize);
+          const flat = new Float32Array(sub.length * latentBytes);
+          sub.forEach((f, j) => flat.set(f, j * latentBytes));
+          const latentIn = new ort.Tensor('float32', flat, [1, sub.length, latentBytes]);
+          const decOut = await sessions.dec.run({
+            latent: latentIn,
+            ...mimiState,
+          });
+          safeDisposeTensor(latentIn);
+          const audioOutTensor = decOut[sessions.dec.outputNames[0]];
+          chunkPcmParts.push(new Float32Array(audioOutTensor.data));
+          safeDisposeTensor(audioOutTensor);
+          updateStateFromOutputs(mimiState, decOut, bundle.mimi_state_manifest);
+        }
+
+        const chunkDecMs = performance.now() - tDec0;
+        totalDecMs += chunkDecMs;
+
+        const chunkSamples = chunkPcmParts.reduce((sum, seg) => sum + seg.length, 0);
+        const chunkPcm = new Float32Array(chunkSamples);
+        let cursor = 0;
+        for (const seg of chunkPcmParts) {
+          chunkPcm.set(seg, cursor);
+          cursor += seg.length;
+        }
+        applyEdgeFade(chunkPcm, bundle.sample_rate, 4);
+        totalSamples += chunkSamples;
+
+        const chunkGenMs = Math.round(performance.now() - tChunk0);
+        if (firstChunkMs === null) {
+          firstChunkMs = Math.round(performance.now() - tGenStart);
+        }
+
+        self.postMessage(
+          {
+            type: 'chunk_audio',
+            runId,
+            voiceId,
+            voiceLabel: voiceData.cfg.label,
+            voiceLicense: voiceData.cfg.license,
+            chunkIndex: cIdx + 1,
+            chunkCount: chunks.length,
+            chunkText: chunks[cIdx],
+            sampleRate: bundle.sample_rate,
+            pcm: chunkPcm,
+            frames: latents.length,
+            audioDurationSec: chunkSamples / bundle.sample_rate,
+            chunkGenMs,
+            chunkArMs: Math.round(chunkArMs),
+            chunkDecMs: Math.round(chunkDecMs),
+          },
+          [chunkPcm.buffer]
+        );
+      } finally {
+        safeDisposeTensorMap(flowState);
+        if (mimiState) safeDisposeTensorMap(mimiState);
       }
     }
 
-    totalArMs += performance.now() - tAr0;
-    totalFrames += latents.length;
+    const genMs = Math.round(performance.now() - tGenStart);
+    const totalWithLoadMs = Math.round(performance.now() - tTotal0);
+    const audioDurationSec = totalSamples / bundle.sample_rate;
+    const avgMsPerFrame = Math.round(totalArMs / Math.max(1, totalFrames));
+    const memory = await getMemorySnapshot();
+    setStage('idle');
 
-    setStage('décodage audio Mimi (' + (cIdx + 1) + '/' + chunks.length + ')');
-    const tDec0 = performance.now();
-    const mimiState = initManifestState(ort, bundle.mimi_state_manifest);
-    const decodeChunkSize = 15;
-
-    for (let idx = 0; idx < latents.length; idx += decodeChunkSize) {
-      if (isCancelled(runId)) throw makeCancelledError(runId);
-      const sub = latents.slice(idx, idx + decodeChunkSize);
-      const flat = new Float32Array(sub.length * bundle.latent_dim);
-      sub.forEach((f, j) => flat.set(f, j * bundle.latent_dim));
-      const decOut = await sessions.dec.run({
-        latent: new ort.Tensor('float32', flat, [1, sub.length, bundle.latent_dim]),
-        ...mimiState,
-      });
-      pcmSegments.push(new Float32Array(decOut[sessions.dec.outputNames[0]].data));
-      updateStateFromOutputs(mimiState, decOut, bundle.mimi_state_manifest);
-    }
-    totalDecMs += performance.now() - tDec0;
-  }
-
-  const totalSamples = pcmSegments.reduce((sum, seg) => sum + seg.length, 0);
-  const pcm = new Float32Array(totalSamples);
-  let cursor = 0;
-  for (const seg of pcmSegments) {
-    pcm.set(seg, cursor);
-    cursor += seg.length;
-  }
-
-  const genMs = Math.round(performance.now() - tGenStart);
-  const totalWithLoadMs = Math.round(performance.now() - tTotal0);
-  const audioDurationSec = totalSamples / bundle.sample_rate;
-  const memory = await getMemorySnapshot();
-  setStage('idle');
-
-  self.postMessage(
-    {
-      type: 'synthesized',
+    post('synthesized', {
       runId,
       voiceId,
       voiceLabel: voiceData.cfg.label,
       voiceLicense: voiceData.cfg.license,
       sampleRate: bundle.sample_rate,
-      pcm,
       frames: totalFrames,
       chunks: chunks.length,
       audioDurationSec,
+      initMs,
+      voiceLoadMs,
+      sessionsReused,
+      voiceReused,
       genMs,
+      firstChunkMs: firstChunkMs ?? genMs,
       arMs: Math.round(totalArMs),
       decMs: Math.round(totalDecMs),
       totalWithLoadMs,
+      avgMsPerFrame,
       memory,
-    },
-    [pcm.buffer]
-  );
+    });
+  } finally {
+    state.synthesizing = false;
+  }
 }
 
 self.onerror = (event) => {
@@ -892,6 +1130,10 @@ self.onmessage = async (event) => {
     }
 
     if (msg.type === 'download') {
+      if (state.synthesizing) {
+        post('error', { stage: state.stage, message: 'Une génération est déjà en cours.' });
+        return;
+      }
       const opfs = await downloadEngineToOpfs();
       const memory = await getMemorySnapshot();
       setStage('idle');
@@ -900,6 +1142,9 @@ self.onmessage = async (event) => {
     }
 
     if (msg.type === 'delete_opfs') {
+      if (state.synthesizing) {
+        markCancelled(state.activeRunId);
+      }
       const opfs = await deleteOpfsModels();
       const memory = await getMemorySnapshot();
       setStage('idle');
@@ -907,9 +1152,29 @@ self.onmessage = async (event) => {
       return;
     }
 
+    if (msg.type === 'preload_voice') {
+      if (state.synthesizing) return;
+      const t0 = performance.now();
+      const { sessions, initMs, reused: sessionsReused } = await ensureSessions(null);
+      if (!sessions) return;
+      const { voiceData, voiceLoadMs, reused: voiceReused } = await ensureVoiceLoaded(msg.voiceId);
+      const memory = await getMemorySnapshot();
+      setStage('idle');
+      post('preloaded', {
+        voiceId: msg.voiceId,
+        voiceLabel: voiceData.cfg.label,
+        initMs,
+        voiceLoadMs,
+        sessionsReused,
+        voiceReused,
+        totalMs: Math.round(performance.now() - t0),
+        memory,
+      });
+      return;
+    }
+
     if (msg.type === 'cancel') {
       markCancelled(msg.runId ?? state.activeRunId);
-      releaseActiveVoice();
       const memory = await getMemorySnapshot();
       post('cancelled', { runId: msg.runId ?? state.activeRunId, memory });
       return;
@@ -925,6 +1190,10 @@ self.onmessage = async (event) => {
     }
 
     if (msg.type === 'synthesize') {
+      if (state.synthesizing) {
+        post('busy_ignored', { runId: msg.runId });
+        return;
+      }
       state.activeRunId = msg.runId;
       await synthesizeText({
         runId: msg.runId,

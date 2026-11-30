@@ -35,7 +35,7 @@
         line-height: 1.5;
       }
       .container {
-        max-width: 720px;
+        max-width: 740px;
         margin: 0 auto;
         display: flex;
         flex-direction: column;
@@ -105,9 +105,19 @@
         color: var(--on-primary);
         border-color: transparent;
       }
+      button.secondary-accent {
+        background: rgba(232, 122, 93, 0.16);
+        border-color: rgba(232, 122, 93, 0.55);
+        color: #ffd9ce;
+      }
       button.danger {
         color: var(--danger);
         border-color: rgba(255, 107, 120, 0.45);
+      }
+      button.voice-chip[aria-pressed="true"] {
+        background: rgba(92, 214, 154, 0.16);
+        border-color: rgba(92, 214, 154, 0.65);
+        color: var(--ok);
       }
       button:disabled {
         opacity: 0.45;
@@ -142,7 +152,7 @@
       }
       textarea {
         width: 100%;
-        min-height: 92px;
+        min-height: 96px;
         padding: 12px;
         border-radius: 12px;
         border: 1px solid var(--border);
@@ -184,10 +194,10 @@
         border: 1px solid rgba(255, 107, 120, 0.5);
         color: #ffd3d7;
       }
-      .banner-warn {
-        background: rgba(247, 201, 110, 0.14);
-        border: 1px solid rgba(247, 201, 110, 0.45);
-        color: #ffe9b8;
+      .banner-info {
+        background: rgba(92, 214, 154, 0.1);
+        border: 1px solid rgba(92, 214, 154, 0.32);
+        color: #d6f5e6;
       }
       .hidden {
         display: none !important;
@@ -212,19 +222,22 @@
           <div>
             <h1>Banc d'essai Pocket TTS français</h1>
             <p class="subtitle">
-              Modèle <code>french_24l</code> (int4) · ONNX Runtime Web 1.20.1 WASM mono-thread · Piper Siwis intact
+              Modèle <code>french_24l</code> (int4) · Sessions &amp; voix conservées en RAM · Lecture progressive par phrases
             </p>
           </div>
           <span id="pocket-status-pill" class="pill" data-tone="idle">Vérification…</span>
         </div>
 
-        <div id="pocket-sw-warning" class="banner banner-warn hidden" style="margin-top: 12px;">
-          Service Worker principal actif : ne pas tester le mode hors ligne de cette page avant l'autorisation et la mise à jour de <code>pwa/sw.js</code> (afin d'éviter qu'une navigation mette en cache cette page à la place de <code>index.html</code>).
+        <div id="pocket-sw-warning" class="banner banner-info hidden" style="margin-top: 12px;">
+          Service Worker isolé actif : le moteur OPFS (202 Mo) et les sessions restent locaux et indépendants de Pauline / Piper.
         </div>
 
         <div class="btn-row">
           <button type="button" id="pocket-download-btn" class="primary">
             Télécharger le moteur
+          </button>
+          <button type="button" id="pocket-preload-btn" class="secondary-accent" disabled>
+            Précharger moteur + voix
           </button>
           <button type="button" id="pocket-release-btn">
             Libérer mémoire
@@ -242,18 +255,45 @@
         </div>
 
         <p class="hint">
-          Téléchargement à la demande (~202 Mo dans OPFS, sans <code>mimi_encoder_int8.onnx</code>). Aucune API distante payante.
+          Les sessions ONNX et la voix choisie restent chargées en mémoire entre plusieurs phrases successives (sans réinitialisation à chaque réponse).
         </p>
       </section>
 
       <section class="card">
-        <label for="pocket-text-input">Phrase de test en français</label>
-        <textarea id="pocket-text-input" rows="3"></textarea>
+        <label for="pocket-text-input">Texte en français à lire (modifiable librement)</label>
+        <textarea
+          id="pocket-text-input"
+          rows="3"
+          placeholder="Écris ici n'importe quelle phrase en français…"
+        ></textarea>
+
+        <div class="btn-row" role="group" aria-label="Choix du profil vocal">
+          <button
+            type="button"
+            id="pocket-voice-fantine-opt"
+            class="voice-chip"
+            aria-pressed="true"
+          >
+            Voix active : Fantine
+          </button>
+          <button
+            type="button"
+            id="pocket-voice-estelle-opt"
+            class="voice-chip"
+            aria-pressed="false"
+          >
+            Voix active : Estelle
+          </button>
+        </div>
+
         <div class="btn-row">
-          <button type="button" id="pocket-fantine-btn" class="primary" disabled>
+          <button type="button" id="pocket-speak-btn" class="primary" disabled>
+            Lire mon texte
+          </button>
+          <button type="button" id="pocket-fantine-btn" class="secondary-accent" disabled>
             Tester Fantine
           </button>
-          <button type="button" id="pocket-estelle-btn" class="primary" disabled>
+          <button type="button" id="pocket-estelle-btn" class="secondary-accent" disabled>
             Tester Estelle
           </button>
           <button type="button" id="pocket-stop-btn" class="danger" disabled>
@@ -262,9 +302,12 @@
           <button type="button" id="pocket-reset-text-btn">
             Phrase par défaut
           </button>
+          <button type="button" id="pocket-clear-text-btn">
+            Effacer
+          </button>
         </div>
         <p class="hint">
-          États vocaux complets (BOS + KV-cache 24 couches) précalculés : Fantine (<code>p244_023_enhanced.wav</code>, CC-BY-4.0) et Estelle (<code>developpeuse-3.wav</code>, CC0).
+          Streaming progressif : chaque phrase est jouée dès la fin de son décodage, sans attendre la fin d'un long paragraphe.
         </p>
       </section>
 
@@ -273,15 +316,31 @@
       <section class="card">
         <div class="metrics-grid">
           <div class="metric-box">
-            <span class="metric-label">Temps de génération</span>
+            <span class="metric-label">Temps de 1re initialisation</span>
+            <span id="pocket-init-time" class="metric-val">—</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Temps de génération de la phrase</span>
             <span id="pocket-gen-time" class="metric-val">—</span>
           </div>
           <div class="metric-box">
             <span class="metric-label">Durée audio produite</span>
             <span id="pocket-audio-duration" class="metric-val">—</span>
           </div>
+          <div class="metric-box">
+            <span class="metric-label">Temps moyen par frame</span>
+            <span id="pocket-frame-time" class="metric-val">—</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">État des sessions ONNX</span>
+            <span id="pocket-sessions-state" class="metric-val">Non chargées</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">État du profil vocal chargé</span>
+            <span id="pocket-voice-state" class="metric-val">Aucun en mémoire</span>
+          </div>
           <div class="metric-box" style="grid-column: 1 / -1;">
-            <span class="metric-label">État de la mémoire</span>
+            <span class="metric-label">État de la mémoire &amp; moteur WASM</span>
             <span id="pocket-memory-info" class="metric-val">—</span>
           </div>
         </div>
