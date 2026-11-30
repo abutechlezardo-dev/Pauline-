@@ -1,5 +1,6 @@
-const CACHE_NAME = 'pauline-pwa-v16';
+const CACHE_NAME = 'pauline-pwa-v17';
 const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';
+const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';
 const NAVIGATION_TIMEOUT_MS = 2500;
 
 const APP_SHELL_ASSETS = [
@@ -36,6 +37,27 @@ const VENDOR_ASSETS = [
   './vendor/piper-wasm/piper_phonemize.data',
 ];
 
+const POCKET_SHELL_ASSETS = [
+  './pocket-test.html',
+  './pocket-test.js',
+  './pocket-worker.js',
+  './pocket-assets/bundle.json',
+  './pocket-assets/tokenizer.json',
+];
+
+function isPocketDocumentPath(pathname) {
+  return pathname.endsWith('/pocket-test.html') || pathname === '/pocket-test.html';
+}
+
+function isPocketAssetPath(pathname) {
+  return (
+    isPocketDocumentPath(pathname) ||
+    pathname.endsWith('/pocket-test.js') ||
+    pathname.endsWith('/pocket-worker.js') ||
+    pathname.includes('/pocket-assets/')
+  );
+}
+
 async function cacheAssetSafely(cache, assetUrl, options = {}) {
   const skipIfCached = Boolean(options.skipIfCached);
   try {
@@ -58,14 +80,16 @@ async function cacheAssetSafely(cache, assetUrl, options = {}) {
 }
 
 async function precacheAppAndVendor() {
-  const [appCache, vendorCache] = await Promise.all([
+  const [appCache, vendorCache, pocketCache] = await Promise.all([
     caches.open(CACHE_NAME),
     caches.open(VENDOR_CACHE_NAME),
+    caches.open(POCKET_CACHE_NAME),
   ]);
 
   await Promise.allSettled([
     ...APP_SHELL_ASSETS.map((asset) => cacheAssetSafely(appCache, asset, { skipIfCached: false })),
     ...VENDOR_ASSETS.map((asset) => cacheAssetSafely(vendorCache, asset, { skipIfCached: true })),
+    ...POCKET_SHELL_ASSETS.map((asset) => cacheAssetSafely(pocketCache, asset, { skipIfCached: false })),
   ]);
 }
 
@@ -103,10 +127,18 @@ async function fetchNavigationWithTimeout(url, timeoutMs) {
 }
 
 async function matchOfflineShellFallback() {
-  const indexMatch = await caches.match('./index.html', { ignoreSearch: true });
+  const appCache = await caches.open(CACHE_NAME);
+  const indexMatch = await appCache.match('./index.html', { ignoreSearch: true });
   if (indexMatch) return indexMatch;
-  const rootMatch = await caches.match('./', { ignoreSearch: true });
+  const rootMatch = await appCache.match('./', { ignoreSearch: true });
   if (rootMatch) return rootMatch;
+  return Response.error();
+}
+
+async function matchOfflinePocketFallback() {
+  const pocketCache = await caches.open(POCKET_CACHE_NAME);
+  const pocketMatch = await pocketCache.match('./pocket-test.html', { ignoreSearch: true });
+  if (pocketMatch) return pocketMatch;
   return Response.error();
 }
 
@@ -117,7 +149,7 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
-  const activeCaches = new Set([CACHE_NAME, VENDOR_CACHE_NAME]);
+  const activeCaches = new Set([CACHE_NAME, VENDOR_CACHE_NAME, POCKET_CACHE_NAME]);
   event.waitUntil(
     caches
       .keys()
@@ -142,6 +174,22 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (request.mode === 'navigate' || request.destination === 'document') {
+    if (isPocketDocumentPath(url.pathname)) {
+      event.respondWith(
+        fetchNavigationWithTimeout(request.url, NAVIGATION_TIMEOUT_MS)
+          .then((networkResponse) => {
+            if (networkResponse && networkResponse.ok) {
+              const copy = networkResponse.clone();
+              caches.open(POCKET_CACHE_NAME).then((cache) => cache.put('./pocket-test.html', copy));
+              return networkResponse;
+            }
+            return matchOfflinePocketFallback();
+          })
+          .catch(() => matchOfflinePocketFallback())
+      );
+      return;
+    }
+
     event.respondWith(
       fetchNavigationWithTimeout(request.url, NAVIGATION_TIMEOUT_MS)
         .then((networkResponse) => {
@@ -177,33 +225,67 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  event.respondWith(
-    caches.match(request, { ignoreSearch: true }).then((cachedResponse) => {
-      if (cachedResponse) {
-        event.waitUntil(
-          fetch(request, { credentials: 'same-origin' })
+  if (isPocketAssetPath(url.pathname)) {
+    const isVoiceBinary = url.pathname.endsWith('.voice.bin') || url.pathname.endsWith('.voice.json');
+    event.respondWith(
+      caches.open(POCKET_CACHE_NAME).then((pocketCache) =>
+        pocketCache.match(request, { ignoreSearch: true }).then((cachedPocket) => {
+          if (cachedPocket) {
+            if (!isVoiceBinary) {
+              event.waitUntil(
+                fetch(request, { credentials: 'same-origin' })
+                  .then((networkResponse) => {
+                    if (networkResponse && networkResponse.ok) {
+                      return pocketCache.put(request, networkResponse.clone());
+                    }
+                    return undefined;
+                  })
+                  .catch(() => undefined)
+              );
+            }
+            return cachedPocket;
+          }
+
+          return fetch(request, { credentials: 'same-origin' })
             .then((networkResponse) => {
               if (networkResponse && networkResponse.ok) {
-                return caches
-                  .open(CACHE_NAME)
-                  .then((cache) => cache.put(request, networkResponse.clone()));
+                pocketCache.put(request, networkResponse.clone());
               }
-              return undefined;
+              return networkResponse;
             })
-            .catch(() => undefined)
-        );
-        return cachedResponse;
-      }
-
-      return fetch(request, { credentials: 'same-origin' })
-        .then((networkResponse) => {
-          if (networkResponse && networkResponse.ok) {
-            const copy = networkResponse.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
-          }
-          return networkResponse;
+            .catch(() => Response.error());
         })
-        .catch(() => Response.error());
-    })
+      )
+    );
+    return;
+  }
+
+  event.respondWith(
+    caches.open(CACHE_NAME).then((appCache) =>
+      appCache.match(request, { ignoreSearch: true }).then((cachedResponse) => {
+        if (cachedResponse) {
+          event.waitUntil(
+            fetch(request, { credentials: 'same-origin' })
+              .then((networkResponse) => {
+                if (networkResponse && networkResponse.ok) {
+                  return appCache.put(request, networkResponse.clone());
+                }
+                return undefined;
+              })
+              .catch(() => undefined)
+          );
+          return cachedResponse;
+        }
+
+        return fetch(request, { credentials: 'same-origin' })
+          .then((networkResponse) => {
+            if (networkResponse && networkResponse.ok) {
+              appCache.put(request, networkResponse.clone());
+            }
+            return networkResponse;
+          })
+          .catch(() => Response.error());
+      })
+    )
   );
 });

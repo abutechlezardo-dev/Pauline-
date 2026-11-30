@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <title>Banc d'essai Pocket TTS français (Fantine &amp; Estelle)</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #121016;
+        --surface: #1b1822;
+        --card: #241f2d;
+        --border: rgba(255, 255, 255, 0.14);
+        --primary: #e87a5d;
+        --primary-strong: #f28e73;
+        --on-primary: #1a0d0a;
+        --text: #f7f4f9;
+        --muted: #c2b8ce;
+        --ok: #5cd69a;
+        --warn: #f7c96e;
+        --danger: #ff6b78;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 16px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        line-height: 1.5;
+      }
+      .container {
+        max-width: 720px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 16px;
+      }
+      .header-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      h1 {
+        margin: 0;
+        font-size: 1.2rem;
+      }
+      .subtitle {
+        margin: 4px 0 0;
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+      .pill {
+        padding: 5px 11px;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        background: var(--card);
+        border: 1px solid var(--border);
+      }
+      .pill[data-tone="ready"] {
+        color: var(--ok);
+        border-color: rgba(92, 214, 154, 0.45);
+      }
+      .pill[data-tone="busy"] {
+        color: var(--warn);
+        border-color: rgba(247, 201, 110, 0.45);
+      }
+      .pill[data-tone="error"] {
+        color: var(--danger);
+        border-color: rgba(255, 107, 120, 0.5);
+      }
+      .btn-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 12px;
+      }
+      button {
+        min-height: 48px;
+        padding: 10px 16px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        font-size: 0.95rem;
+        font-weight: 600;
+        cursor: pointer;
+        background: var(--card);
+        color: var(--text);
+      }
+      button.primary {
+        background: var(--primary);
+        color: var(--on-primary);
+        border-color: transparent;
+      }
+      button.danger {
+        color: var(--danger);
+        border-color: rgba(255, 107, 120, 0.45);
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .progress-wrap {
+        margin-top: 12px;
+      }
+      .progress-track {
+        width: 100%;
+        height: 10px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+        overflow: hidden;
+      }
+      .progress-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--primary);
+        transition: width 0.15s ease;
+      }
+      .hint {
+        margin: 8px 0 0;
+        color: var(--muted);
+        font-size: 0.84rem;
+      }
+      label {
+        display: block;
+        font-weight: 600;
+        margin-bottom: 6px;
+        font-size: 0.92rem;
+      }
+      textarea {
+        width: 100%;
+        min-height: 92px;
+        padding: 12px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font: inherit;
+        resize: vertical;
+      }
+      .metrics-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 10px;
+      }
+      .metric-box {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 10px 12px;
+      }
+      .metric-label {
+        font-size: 0.78rem;
+        color: var(--muted);
+        display: block;
+      }
+      .metric-val {
+        font-size: 0.94rem;
+        font-weight: 600;
+        margin-top: 2px;
+        display: block;
+        word-break: break-word;
+      }
+      .banner {
+        border-radius: 12px;
+        padding: 12px 14px;
+        font-size: 0.9rem;
+      }
+      .banner-error {
+        background: rgba(217, 76, 87, 0.16);
+        border: 1px solid rgba(255, 107, 120, 0.5);
+        color: #ffd3d7;
+      }
+      .banner-warn {
+        background: rgba(247, 201, 110, 0.14);
+        border: 1px solid rgba(247, 201, 110, 0.45);
+        color: #ffe9b8;
+      }
+      .hidden {
+        display: none !important;
+      }
+      audio {
+        width: 100%;
+        margin-top: 8px;
+      }
+      .log-line {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.8rem;
+        color: var(--muted);
+        margin-top: 8px;
+        word-break: break-word;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <section class="card">
+        <div class="header-row">
+          <div>
+            <h1>Banc d'essai Pocket TTS français</h1>
+            <p class="subtitle">
+              Modèle <code>french_24l</code> (int4) · ONNX Runtime Web 1.20.1 WASM mono-thread · Piper Siwis intact
+            </p>
+          </div>
+          <span id="pocket-status-pill" class="pill" data-tone="idle">Vérification…</span>
+        </div>
+
+        <div id="pocket-sw-warning" class="banner banner-warn hidden" style="margin-top: 12px;">
+          Service Worker principal actif : ne pas tester le mode hors ligne de cette page avant l'autorisation et la mise à jour de <code>pwa/sw.js</code> (afin d'éviter qu'une navigation mette en cache cette page à la place de <code>index.html</code>).
+        </div>
+
+        <div class="btn-row">
+          <button type="button" id="pocket-download-btn" class="primary">
+            Télécharger le moteur
+          </button>
+          <button type="button" id="pocket-release-btn">
+            Libérer mémoire
+          </button>
+          <button type="button" id="pocket-delete-btn" class="danger" disabled>
+            Supprimer OPFS
+          </button>
+        </div>
+
+        <div id="pocket-progress-wrap" class="progress-wrap hidden" aria-live="polite">
+          <div class="progress-track">
+            <div id="pocket-progress-fill" class="progress-fill"></div>
+          </div>
+          <p id="pocket-progress-text" class="hint">Préparation…</p>
+        </div>
+
+        <p class="hint">
+          Téléchargement à la demande (~202 Mo dans OPFS, sans <code>mimi_encoder_int8.onnx</code>). Aucune API distante payante.
+        </p>
+      </section>
+
+      <section class="card">
+        <label for="pocket-text-input">Phrase de test en français</label>
+        <textarea id="pocket-text-input" rows="3"></textarea>
+        <div class="btn-row">
+          <button type="button" id="pocket-fantine-btn" class="primary" disabled>
+            Tester Fantine
+          </button>
+          <button type="button" id="pocket-estelle-btn" class="primary" disabled>
+            Tester Estelle
+          </button>
+          <button type="button" id="pocket-stop-btn" class="danger" disabled>
+            Arrêter
+          </button>
+          <button type="button" id="pocket-reset-text-btn">
+            Phrase par défaut
+          </button>
+        </div>
+        <p class="hint">
+          États vocaux complets (BOS + KV-cache 24 couches) précalculés : Fantine (<code>p244_023_enhanced.wav</code>, CC-BY-4.0) et Estelle (<code>developpeuse-3.wav</code>, CC0).
+        </p>
+      </section>
+
+      <div id="pocket-error-box" class="banner banner-error hidden" role="alert"></div>
+
+      <section class="card">
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <span class="metric-label">Temps de génération</span>
+            <span id="pocket-gen-time" class="metric-val">—</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-label">Durée audio produite</span>
+            <span id="pocket-audio-duration" class="metric-val">—</span>
+          </div>
+          <div class="metric-box" style="grid-column: 1 / -1;">
+            <span class="metric-label">État de la mémoire</span>
+            <span id="pocket-memory-info" class="metric-val">—</span>
+          </div>
+        </div>
+
+        <div id="pocket-audio-wrap" class="hidden" style="margin-top: 12px;">
+          <span id="pocket-audio-meta" class="hint" style="display: block;"></span>
+          <audio id="pocket-audio-player" controls></audio>
+        </div>
+
+        <div id="pocket-stage-log" class="log-line">Prêt.</div>
+      </section>
+
+      <section class="card">
+        <p class="hint" style="margin-top: 0;">
+          Crédits &amp; licences : modèle <strong>Kyutai Pocket TTS</strong> (CC-BY-4.0), voix <strong>Fantine</strong> issue du CSTR VCTK Corpus (CC-BY-4.0), voix <strong>Estelle</strong> (CC0), quantisation ONNX int4 par Prasad Vittaldev (CC-BY-4.0).
+        </p>
+      </section>
+    </main>
+
+    <script src="./pocket-test.js" defer></script>
+  </body>
+</html>
