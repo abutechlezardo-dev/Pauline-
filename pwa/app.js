@@ -2166,7 +2166,36 @@
       .join('\n');
   }
 
-  async function callGemini(promptText, jsonMode = false) {
+  function buildPaulineChatPayload(userMessage, timeContext = {}) {
+    const priorMessages = Array.isArray(timeContext.messages)
+      ? timeContext.messages
+      : state.messages;
+    const previousExchangeAt =
+      timeContext.previousExchangeAt !== undefined
+        ? timeContext.previousExchangeAt
+        : state.lastExchangeAt;
+    const exchangeNowMs = Number.isFinite(Number(timeContext.nowMs))
+      ? Number(timeContext.nowMs)
+      : Date.now();
+
+    if (window.PaulineContext && typeof window.PaulineContext.buildPaulineGeminiPayload === 'function') {
+      return window.PaulineContext.buildPaulineGeminiPayload({
+        userMessage,
+        userName: state.settings.userName,
+        messages: priorMessages,
+        previousExchangeAt,
+        memories: state.memories,
+        events: state.events,
+        weather: state.weather,
+        memoryUsage: state.memoryUsage,
+        now: new Date(exchangeNowMs),
+      });
+    }
+
+    return buildPaulinePrompt(userMessage, timeContext);
+  }
+
+  async function callGemini(promptOrPayload, jsonMode = false) {
     const apiKey = state.settings.apiKey.trim();
     const model =
       !state.settings.model || OBSOLETE_MODELS.has(state.settings.model)
@@ -2179,15 +2208,37 @@
 
     const generationConfig =
       jsonMode === 'chat'
-        ? { responseMimeType: 'application/json', temperature: 0.85, maxOutputTokens: 760 }
+        ? { responseMimeType: 'application/json', temperature: 0.88, maxOutputTokens: 1500 }
         : jsonMode
-          ? { responseMimeType: 'application/json', temperature: 0.2, maxOutputTokens: 640 }
-          : { temperature: 0.85, maxOutputTokens: 600 };
+          ? { responseMimeType: 'application/json', temperature: 0.2, maxOutputTokens: 760 }
+          : { temperature: 0.88, maxOutputTokens: 1000 };
+
+    const isStructuredPayload =
+      promptOrPayload &&
+      typeof promptOrPayload === 'object' &&
+      Array.isArray(promptOrPayload.contents);
 
     const body = {
-      contents: [{ role: 'user', parts: [{ text: promptText }] }],
+      contents: isStructuredPayload
+        ? promptOrPayload.contents
+        : [{ role: 'user', parts: [{ text: String(promptOrPayload || '') }] }],
       generationConfig,
     };
+
+    if (isStructuredPayload && promptOrPayload.systemInstruction) {
+      body.systemInstruction = {
+        parts: [{ text: String(promptOrPayload.systemInstruction) }],
+      };
+    }
+
+    if (jsonMode === 'chat') {
+      body.safetySettings = [
+        { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_ONLY_HIGH' },
+        { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_ONLY_HIGH' },
+        { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_ONLY_HIGH' },
+        { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_ONLY_HIGH' },
+      ];
+    }
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 30000);
@@ -2211,13 +2262,24 @@
         throw new Error(msg);
       }
 
+      const candidate = data.candidates && data.candidates[0];
       const text =
-        data.candidates &&
-        data.candidates[0] &&
-        data.candidates[0].content &&
-        Array.isArray(data.candidates[0].content.parts)
-          ? data.candidates[0].content.parts.map((p) => p.text || '').join('').trim()
+        candidate &&
+        candidate.content &&
+        Array.isArray(candidate.content.parts)
+          ? candidate.content.parts.map((p) => p.text || '').join('').trim()
           : '';
+
+      if (!text) {
+        const blockReason =
+          (data.promptFeedback && data.promptFeedback.blockReason) ||
+          (candidate && candidate.finishReason);
+        if (blockReason && blockReason !== 'STOP') {
+          throw new Error(
+            "Pauline n'a pas pu répondre sur cette formulation précise (" + blockReason + '). Reformule plus doucement.'
+          );
+        }
+      }
 
       return text;
     } finally {
@@ -2344,14 +2406,14 @@
     renderMessages();
 
     await refreshWeatherIfNeeded({ timeoutMs: 3000 });
-    const promptText = buildPaulinePrompt(cleanText, {
+    const chatPayload = buildPaulineChatPayload(cleanText, {
       messages: priorMessages,
       previousExchangeAt,
       nowMs: exchangeNow,
     });
 
     try {
-      const rawReply = await callGemini(promptText, window.PaulineContext ? 'chat' : false);
+      const rawReply = await callGemini(chatPayload, window.PaulineContext ? 'chat' : false);
       const parsedReply = window.PaulineContext
         ? window.PaulineContext.parsePaulineChatResponse(rawReply)
         : { reply: String(rawReply || '').trim(), emotion: 'neutre' };
