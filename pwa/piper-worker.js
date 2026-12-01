@@ -471,48 +471,213 @@ function enqueuePhonemizeWork(taskFn) {
   return next;
 }
 
-function mapPhonemesArrayToIds(phonemes, phonemeIdMap) {
-  if (!Array.isArray(phonemes) || !phonemeIdMap || typeof phonemeIdMap !== 'object') {
-    return [];
+function formatUnmappedSymbolLabel(symbol) {
+  const str = String(symbol || '');
+  const codes = Array.from(str)
+    .map((ch) => 'U+' + ch.codePointAt(0).toString(16).toUpperCase().padStart(4, '0'))
+    .join(',');
+  return JSON.stringify(str) + ' (' + codes + ')';
+}
+
+function resolveModelNumSymbols(modelConfig) {
+  const n = Number(modelConfig && modelConfig.num_symbols);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+function validateAndPushPhonemeIds(targetIds, rawIds, numSymbols, outOfRangeSet) {
+  if (!Array.isArray(rawIds)) return;
+  for (let i = 0; i < rawIds.length; i += 1) {
+    const id = Number(rawIds[i]);
+    if (!Number.isInteger(id) || id < 0 || (numSymbols !== null && id >= numSymbols)) {
+      if (outOfRangeSet) outOfRangeSet.add(id);
+      continue;
+    }
+    targetIds.push(id);
   }
-  const ids = [];
+}
+
+const PHONEME_SENTENCE_TERMINATORS = new Set(['.', '!', '?']);
+
+function mapPhonemesArrayWithDiag(phonemes, phonemeIdMap, modelConfig = null) {
+  const diag = {
+    ids: [],
+    mappedSymbolCount: 0,
+    unmappedCounts: Object.create(null),
+    outOfRangeIds: [],
+    maxPhonemeId: -1,
+    numSymbols: resolveModelNumSymbols(modelConfig),
+    sentenceCount: 0,
+  };
+  if (!Array.isArray(phonemes) || !phonemeIdMap || typeof phonemeIdMap !== 'object') {
+    return diag;
+  }
+
+  const outOfRangeSet = new Set();
   const bos = phonemeIdMap['^'];
   const pad = phonemeIdMap['_'];
   const eos = phonemeIdMap['$'];
-  if (Array.isArray(bos)) ids.push(...bos);
-  if (Array.isArray(pad)) ids.push(...pad);
+  const phonemeMap =
+    modelConfig && modelConfig.phoneme_map && typeof modelConfig.phoneme_map === 'object'
+      ? modelConfig.phoneme_map
+      : null;
+
+  if (phonemes.length > 0) {
+    diag.sentenceCount = 1;
+    validateAndPushPhonemeIds(diag.ids, bos, diag.numSymbols, outOfRangeSet);
+    validateAndPushPhonemeIds(diag.ids, pad, diag.numSymbols, outOfRangeSet);
+  }
+
   for (let i = 0; i < phonemes.length; i += 1) {
-    const mapped = phonemeIdMap[phonemes[i]];
-    if (Array.isArray(mapped)) {
-      ids.push(...mapped);
-      if (Array.isArray(pad)) ids.push(...pad);
+    const rawSymbol = phonemes[i];
+    const expanded =
+      phonemeMap && Array.isArray(phonemeMap[rawSymbol]) ? phonemeMap[rawSymbol] : [rawSymbol];
+
+    for (let k = 0; k < expanded.length; k += 1) {
+      const symbol = expanded[k];
+      const mapped = phonemeIdMap[symbol];
+      if (Array.isArray(mapped) && mapped.length > 0) {
+        const beforeLen = diag.ids.length;
+        validateAndPushPhonemeIds(diag.ids, mapped, diag.numSymbols, outOfRangeSet);
+        if (diag.ids.length > beforeLen) {
+          diag.mappedSymbolCount += 1;
+          validateAndPushPhonemeIds(diag.ids, pad, diag.numSymbols, outOfRangeSet);
+        }
+      } else {
+        const key = String(symbol || '');
+        diag.unmappedCounts[key] = (diag.unmappedCounts[key] || 0) + 1;
+      }
+    }
+
+    if (PHONEME_SENTENCE_TERMINATORS.has(rawSymbol) && i < phonemes.length - 1) {
+      const nextSymbol = phonemes[i + 1];
+      if (nextSymbol !== ' ' && !PHONEME_SENTENCE_TERMINATORS.has(nextSymbol)) {
+        validateAndPushPhonemeIds(diag.ids, eos, diag.numSymbols, outOfRangeSet);
+        validateAndPushPhonemeIds(diag.ids, bos, diag.numSymbols, outOfRangeSet);
+        validateAndPushPhonemeIds(diag.ids, pad, diag.numSymbols, outOfRangeSet);
+        diag.sentenceCount += 1;
+      }
     }
   }
-  if (Array.isArray(eos)) ids.push(...eos);
-  return ids;
+
+  if (phonemes.length > 0) {
+    validateAndPushPhonemeIds(diag.ids, eos, diag.numSymbols, outOfRangeSet);
+  }
+
+  diag.outOfRangeIds = Array.from(outOfRangeSet);
+  for (let i = 0; i < diag.ids.length; i += 1) {
+    if (diag.ids[i] > diag.maxPhonemeId) {
+      diag.maxPhonemeId = diag.ids[i];
+    }
+  }
+  return diag;
 }
 
-function parsePhonemeLines(lines, modelConfig) {
+function mapPhonemesArrayToIds(phonemes, phonemeIdMap, modelConfig = null) {
+  return mapPhonemesArrayWithDiag(phonemes, phonemeIdMap, modelConfig).ids;
+}
+
+function parsePhonemeLines(lines, modelConfig, diagnosticsOut = null) {
   const parsedIdsList = [];
+  const hasModelMap = Boolean(
+    modelConfig && modelConfig.phoneme_id_map && typeof modelConfig.phoneme_id_map === 'object'
+  );
+  const numSymbols = resolveModelNumSymbols(modelConfig);
+  const voiceId = workerState.loadedVoiceId || workerState.activeVoiceId;
+  const aggUnmapped = Object.create(null);
+  const aggOutOfRange = new Set();
+  let maxIdSeen = -1;
+  let usedModelMapCount = 0;
+  let usedFallbackIdsCount = 0;
+
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     if (!line || !line.startsWith('{')) continue;
     const parsed = JSON.parse(line);
-    const ids = [];
-    if (Array.isArray(parsed.phoneme_ids) && parsed.phoneme_ids.length > 0) {
+    let ids = [];
+
+    if (Array.isArray(parsed.phonemes) && hasModelMap) {
+      usedModelMapCount += 1;
+      const diag = mapPhonemesArrayWithDiag(
+        parsed.phonemes,
+        modelConfig.phoneme_id_map,
+        modelConfig
+      );
+      ids = diag.ids;
+      if (diag.maxPhonemeId > maxIdSeen) {
+        maxIdSeen = diag.maxPhonemeId;
+      }
+      for (let j = 0; j < diag.outOfRangeIds.length; j += 1) {
+        aggOutOfRange.add(diag.outOfRangeIds[j]);
+      }
+      const missingKeys = Object.keys(diag.unmappedCounts);
+      for (let j = 0; j < missingKeys.length; j += 1) {
+        const sym = missingKeys[j];
+        aggUnmapped[sym] = (aggUnmapped[sym] || 0) + diag.unmappedCounts[sym];
+      }
+      if (diag.mappedSymbolCount === 0 && parsed.phonemes.length > 0) {
+        throw new Error(
+          'Aucun phonème de la phrase ne figure dans phoneme_id_map (' + voiceId + ').'
+        );
+      }
+    } else if (!hasModelMap && Array.isArray(parsed.phoneme_ids) && parsed.phoneme_ids.length > 0) {
+      usedFallbackIdsCount += 1;
       for (let j = 0; j < parsed.phoneme_ids.length; j += 1) {
-        ids.push(Number(parsed.phoneme_ids[j]));
+        const id = Number(parsed.phoneme_ids[j]);
+        if (!Number.isInteger(id) || id < 0 || (numSymbols !== null && id >= numSymbols)) {
+          aggOutOfRange.add(id);
+          continue;
+        }
+        if (id > maxIdSeen) maxIdSeen = id;
+        ids.push(id);
       }
-    } else if (Array.isArray(parsed.phonemes) && modelConfig && modelConfig.phoneme_id_map) {
-      const mapped = mapPhonemesArrayToIds(parsed.phonemes, modelConfig.phoneme_id_map);
-      for (let j = 0; j < mapped.length; j += 1) {
-        ids.push(Number(mapped[j]));
-      }
+    } else if (hasModelMap) {
+      throw new Error(
+        'Sortie piper_phonemize dépourvue du tableau phonemes requis pour ' + voiceId + '.'
+      );
     }
+
+    if (aggOutOfRange.size > 0) {
+      throw new Error(
+        'Identifiant phonétique hors limites pour ' +
+          voiceId +
+          ' (num_symbols=' +
+          numSymbols +
+          ') : [' +
+          Array.from(aggOutOfRange).join(', ') +
+          '].'
+      );
+    }
+
     if (ids.length > 0) {
       parsedIdsList.push(ids);
     }
   }
+
+  const unmappedEntries = Object.keys(aggUnmapped).map(
+    (sym) => formatUnmappedSymbolLabel(sym) + ' x' + aggUnmapped[sym]
+  );
+  if (unmappedEntries.length > 0) {
+    console.warn(
+      '[Piper Worker] Phonème(s) absent(s) du phoneme_id_map de ' +
+        voiceId +
+        ' (num_symbols=' +
+        (numSymbols !== null ? numSymbols : 'inconnu') +
+        ') — symbole(s) omis sans inventer d’identifiant : ' +
+        unmappedEntries.join(', ')
+    );
+  }
+
+  if (diagnosticsOut && typeof diagnosticsOut === 'object') {
+    diagnosticsOut.voiceId = voiceId;
+    diagnosticsOut.numSymbols = numSymbols;
+    diagnosticsOut.maxPhonemeId = maxIdSeen;
+    diagnosticsOut.mappingSource =
+      usedModelMapCount > 0 ? 'modelConfig.phoneme_id_map' : 'piper_phonemize_fallback';
+    diagnosticsOut.usedFallbackIdsCount = usedFallbackIdsCount;
+    diagnosticsOut.unmappedPhonemes = unmappedEntries;
+    diagnosticsOut.unmappedCounts = aggUnmapped;
+  }
+
   return parsedIdsList;
 }
 
@@ -528,9 +693,11 @@ function invokePhonemizerCallMain(slot, textArray, espeakVoice, modelConfig) {
     '--espeak_data',
     '/espeak-ng-data',
   ]);
-  const perLineIds = parsePhonemeLines(slot.collector.lines, modelConfig);
+  const mappingDiag = {};
+  const perLineIds = parsePhonemeLines(slot.collector.lines, modelConfig, mappingDiag);
   return {
     perLineIds,
+    mappingDiag,
     errors: slot.collector.errors.slice(),
   };
 }
@@ -553,7 +720,10 @@ async function runBatchWithPersistentFallback(textArray, espeakVoice, modelConfi
         callMainMs,
       };
     }
-  } catch {
+  } catch (err) {
+    if (err && /phoneme_id_map|hors limites|dépourvue/i.test(err.message || '')) {
+      throw err;
+    }
     // Persistent instance failed: recreate cleanly below
   }
 
@@ -602,8 +772,14 @@ async function phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId) {
           throw createCancelledError(runId);
         }
         const chunkStartMs = performance.now();
-        const { perLineIds, errors, phonemizerCold, ensurePhonemizerMs, callMainMs } =
-          await runBatchWithPersistentFallback([cleanChunks[i]], espeakVoice, modelConfig);
+        const {
+          perLineIds,
+          mappingDiag,
+          errors,
+          phonemizerCold,
+          ensurePhonemizerMs,
+          callMainMs,
+        } = await runBatchWithPersistentFallback([cleanChunks[i]], espeakVoice, modelConfig);
         if (isRunCancelled(runId)) {
           throw createCancelledError(runId);
         }
@@ -623,6 +799,10 @@ async function phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId) {
           ensurePhonemizerMs: Number(ensurePhonemizerMs.toFixed(2)),
           phonemizerCold: Boolean(phonemizerCold),
           phonemeCount: merged.length,
+          mappingSource: mappingDiag ? mappingDiag.mappingSource : 'unknown',
+          maxPhonemeId: mappingDiag ? mappingDiag.maxPhonemeId : -1,
+          numSymbols: mappingDiag ? mappingDiag.numSymbols : null,
+          unmappedPhonemes: mappingDiag ? mappingDiag.unmappedPhonemes : [],
         });
       }
 
@@ -764,6 +944,23 @@ async function runOnnxForPhonemeIds(phonemeIds, runId, customScales = null, diag
       let onnxInferenceMs = 0;
       try {
         const tensorStartPerfMs = performance.now();
+        const numSymbols = resolveModelNumSymbols(modelConfig);
+        if (numSymbols !== null && Array.isArray(phonemeIds)) {
+          for (let i = 0; i < phonemeIds.length; i += 1) {
+            const id = Number(phonemeIds[i]);
+            if (!Number.isInteger(id) || id < 0 || id >= numSymbols) {
+              throw new Error(
+                'Identifiant phonétique hors limites pour ' +
+                  (workerState.loadedVoiceId || workerState.activeVoiceId) +
+                  ' : idx=' +
+                  id +
+                  ' (attendu dans [0, ' +
+                  (numSymbols - 1) +
+                  ']).'
+              );
+            }
+          }
+        }
         const phonemeBigInts = BigInt64Array.from(phonemeIds, (id) => BigInt(id));
         inputTensor = new ort.Tensor('int64', phonemeBigInts, [1, phonemeBigInts.length]);
         lengthsTensor = new ort.Tensor(
