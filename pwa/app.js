@@ -350,6 +350,137 @@
     modal.classList.add('hidden');
   }
 
+  function resolveMsgEpochMs(msgOrTs) {
+    if (window.PaulineContext && typeof window.PaulineContext.resolveMessageEpochMs === 'function') {
+      return window.PaulineContext.resolveMessageEpochMs(msgOrTs);
+    }
+    if (msgOrTs === null || msgOrTs === undefined || msgOrTs === '') return null;
+    if (typeof msgOrTs === 'number') {
+      return Number.isFinite(msgOrTs) && msgOrTs > 0 ? msgOrTs : null;
+    }
+    if (typeof msgOrTs === 'string') {
+      const n = Number(msgOrTs);
+      if (Number.isFinite(n) && n > 0) return n;
+      const d = Date.parse(msgOrTs);
+      return Number.isFinite(d) && d > 0 ? d : null;
+    }
+    if (typeof msgOrTs === 'object') {
+      return (
+        resolveMsgEpochMs(msgOrTs.createdAt) ??
+        resolveMsgEpochMs(msgOrTs.sentAtMs) ??
+        resolveMsgEpochMs(msgOrTs.timestamp) ??
+        resolveMsgEpochMs(msgOrTs.sentAt) ??
+        resolveMsgEpochMs(msgOrTs.sentAtIso)
+      );
+    }
+    return null;
+  }
+
+  function buildMsgTimestampFields(epochMs) {
+    if (window.PaulineContext && typeof window.PaulineContext.buildMessageTimestampFields === 'function') {
+      return window.PaulineContext.buildMessageTimestampFields(epochMs);
+    }
+    const safeMs = resolveMsgEpochMs(epochMs) ?? Date.now();
+    return {
+      createdAt: safeMs,
+      timeZone: 'Europe/Paris',
+    };
+  }
+
+  function formatMsgClockParis(msgOrTs) {
+    if (window.PaulineContext && typeof window.PaulineContext.formatMessageClockParis === 'function') {
+      return window.PaulineContext.formatMessageClockParis(msgOrTs);
+    }
+    const ms = resolveMsgEpochMs(msgOrTs);
+    if (ms === null) return '';
+    return new Intl.DateTimeFormat('fr-FR', {
+      timeZone: 'Europe/Paris',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).format(new Date(ms));
+  }
+
+  function getMsgParisIsoDate(msgOrTs) {
+    const ms = resolveMsgEpochMs(msgOrTs);
+    if (ms === null) return '';
+    if (window.PaulineContext && typeof window.PaulineContext.getParisParts === 'function') {
+      return window.PaulineContext.getParisParts(new Date(ms)).isoDate;
+    }
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Europe/Paris',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(new Date(ms));
+  }
+
+  function formatDateSeparatorLabel(msgOrTs) {
+    if (window.PaulineContext && typeof window.PaulineContext.formatFrenchDateSeparatorParis === 'function') {
+      return window.PaulineContext.formatFrenchDateSeparatorParis(msgOrTs, new Date());
+    }
+    const ms = resolveMsgEpochMs(msgOrTs);
+    if (ms === null) return '';
+    const d = new Date(ms);
+    const weekday = new Intl.DateTimeFormat('fr-FR', {
+      weekday: 'long',
+      timeZone: 'Europe/Paris',
+    }).format(d);
+    const dayNum = Number(
+      new Intl.DateTimeFormat('fr-FR', {
+        day: 'numeric',
+        timeZone: 'Europe/Paris',
+      }).format(d)
+    );
+    const monthLong = new Intl.DateTimeFormat('fr-FR', {
+      month: 'long',
+      timeZone: 'Europe/Paris',
+    }).format(d);
+    const capWeekday = weekday ? weekday.charAt(0).toUpperCase() + weekday.slice(1) : '';
+    const dayLabel = dayNum === 1 ? '1er' : String(dayNum);
+    return [capWeekday, dayLabel, monthLong].filter(Boolean).join(' ');
+  }
+
+  function normalizeStoredMessages() {
+    if (!Array.isArray(state.messages)) {
+      state.messages = [];
+      return;
+    }
+    let changed = false;
+    state.messages = state.messages
+      .filter((msg) => msg && typeof msg === 'object')
+      .map((msg) => {
+        const ms = resolveMsgEpochMs(msg);
+        if (ms === null) {
+          // Ancien message sans horodatage : on ne lui invente jamais de date/heure
+          if (msg.createdAt !== undefined && msg.createdAt !== null) {
+            const cleaned = { ...msg };
+            delete cleaned.createdAt;
+            delete cleaned.parisDate;
+            delete cleaned.parisTime;
+            delete cleaned.timeZone;
+            changed = true;
+            return cleaned;
+          }
+          return msg;
+        }
+        const fields = buildMsgTimestampFields(ms);
+        if (
+          msg.createdAt !== fields.createdAt ||
+          msg.parisDate !== fields.parisDate ||
+          msg.parisTime !== fields.parisTime ||
+          msg.timeZone !== fields.timeZone
+        ) {
+          changed = true;
+          return { ...msg, ...fields };
+        }
+        return msg;
+      });
+    if (changed) {
+      saveJson(STORAGE_KEYS.messages, state.messages);
+    }
+  }
+
   function renderMessages() {
     els.chatMessages.innerHTML = '';
 
@@ -394,9 +525,34 @@
       return;
     }
 
+    let lastRenderedParisDate = null;
+
     state.messages.forEach((msg) => {
+      const msgMs = resolveMsgEpochMs(msg);
+      if (msgMs !== null) {
+        const msgParisDate = getMsgParisIsoDate(msgMs);
+        if (msgParisDate && msgParisDate !== lastRenderedParisDate) {
+          const sepLabel = formatDateSeparatorLabel(msgMs);
+          if (sepLabel) {
+            const sepEl = document.createElement('div');
+            sepEl.className = 'chat-date-separator';
+            sepEl.setAttribute('role', 'separator');
+            sepEl.setAttribute('aria-label', sepLabel);
+            const pill = document.createElement('span');
+            pill.className = 'chat-date-pill';
+            pill.textContent = sepLabel;
+            sepEl.appendChild(pill);
+            els.chatMessages.appendChild(sepEl);
+          }
+          lastRenderedParisDate = msgParisDate;
+        }
+      }
+
       els.chatMessages.appendChild(
-        createMessageRow(msg.sender, msg.text, { emotion: msg.emotion })
+        createMessageRow(msg.sender, msg.text, {
+          emotion: msg.emotion,
+          createdAt: msgMs,
+        })
       );
     });
 
@@ -412,7 +568,8 @@
   function createMessageRow(sender, text, options = {}) {
     const isPauline = sender === 'pauline';
     const row = document.createElement('div');
-    row.className = 'msg-row ' + (isPauline ? 'pauline' : 'user');
+    const timeLabel = !options.isTypingPlaceholder ? formatMsgClockParis(options.createdAt) : '';
+    row.className = 'msg-row ' + (isPauline ? 'pauline' : 'user') + (timeLabel ? ' has-msg-time' : '');
 
     if (isPauline) {
       const avatarWrap = document.createElement('div');
@@ -424,6 +581,9 @@
       avatarWrap.appendChild(img);
       row.appendChild(avatarWrap);
     }
+
+    const col = document.createElement('div');
+    col.className = 'msg-col';
 
     const bubble = document.createElement('div');
 
@@ -476,7 +636,20 @@
       bubble.appendChild(bodyText);
     }
 
-    row.appendChild(bubble);
+    col.appendChild(bubble);
+
+    if (timeLabel) {
+      const timeEl = document.createElement('time');
+      timeEl.className = 'msg-time';
+      const msgMs = resolveMsgEpochMs(options.createdAt);
+      if (msgMs !== null) {
+        timeEl.dateTime = new Date(msgMs).toISOString();
+      }
+      timeEl.textContent = timeLabel;
+      col.appendChild(timeEl);
+    }
+
+    row.appendChild(col);
     return row;
   }
 
@@ -2381,16 +2554,24 @@
 
     const exchangeNow = Date.now();
     const priorMessages = state.messages.slice();
-    const previousExchangeAt =
-      priorMessages.length > 0
-        ? priorMessages[priorMessages.length - 1].createdAt
-        : state.lastExchangeAt;
+    let previousExchangeAt = null;
+    if (priorMessages.length > 0) {
+      for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
+        const candidateMs = resolveMsgEpochMs(priorMessages[i]);
+        if (candidateMs !== null) {
+          previousExchangeAt = candidateMs;
+          break;
+        }
+      }
+    } else {
+      previousExchangeAt = resolveMsgEpochMs(state.lastExchangeAt);
+    }
 
     const userMsg = {
       id: createId(),
       sender: 'user',
       text: cleanText,
-      createdAt: exchangeNow,
+      ...buildMsgTimestampFields(exchangeNow),
     };
 
     state.messages.push(userMsg);
@@ -2428,7 +2609,7 @@
         sender: 'pauline',
         text: parsedReply.reply,
         emotion: parsedReply.emotion,
-        createdAt: replyNow,
+        ...buildMsgTimestampFields(replyNow),
       };
       state.messages.push(botMsg);
       saveJson(STORAGE_KEYS.messages, state.messages);
@@ -2614,7 +2795,9 @@
       if (window.confirm('Effacer les messages de la discussion ? Pauline gardera tous tes souvenirs.')) {
         stopSpeaking();
         state.messages = [];
+        state.lastExchangeAt = null;
         saveJson(STORAGE_KEYS.messages, state.messages);
+        saveJson(STORAGE_KEYS.lastExchangeAt, null);
         renderMessages();
       }
     });
@@ -2741,6 +2924,7 @@
 
   function init() {
     migrateSettings();
+    normalizeStoredMessages();
     updateInstallButtons();
     updateConnectivityBanner();
     updateApiKeyBanner();

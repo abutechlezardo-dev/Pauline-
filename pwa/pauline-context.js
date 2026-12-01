@@ -158,6 +158,7 @@
       minute: '2-digit',
       second: '2-digit',
       hour12: false,
+      hourCycle: 'h23',
     }).formatToParts(date);
 
     const getNum = (type, fallback) => {
@@ -185,6 +186,10 @@
       weekday: 'short',
       timeZone: PARIS_TIME_ZONE,
     }).format(date);
+    const monthLong = new Intl.DateTimeFormat('fr-FR', {
+      month: 'long',
+      timeZone: PARIS_TIME_ZONE,
+    }).format(date);
     const fullDate = new Intl.DateTimeFormat('fr-FR', {
       weekday: 'long',
       day: 'numeric',
@@ -204,6 +209,7 @@
       timeStr,
       weekday,
       weekdayShort,
+      monthLong,
       fullDate,
     };
   }
@@ -312,9 +318,74 @@
     );
   }
 
+  function resolveMessageEpochMs(msgOrTs) {
+    if (msgOrTs === null || msgOrTs === undefined || msgOrTs === '') return null;
+    if (typeof msgOrTs === 'number') {
+      return Number.isFinite(msgOrTs) && msgOrTs > 0 ? msgOrTs : null;
+    }
+    if (msgOrTs instanceof Date) {
+      const ms = msgOrTs.getTime();
+      return Number.isFinite(ms) && ms > 0 ? ms : null;
+    }
+    if (typeof msgOrTs === 'string') {
+      const asNum = Number(msgOrTs);
+      if (Number.isFinite(asNum) && asNum > 0) return asNum;
+      const parsed = Date.parse(msgOrTs);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    }
+    if (typeof msgOrTs === 'object') {
+      const candidates = [
+        msgOrTs.createdAt,
+        msgOrTs.sentAtMs,
+        msgOrTs.timestamp,
+        msgOrTs.sentAt,
+        msgOrTs.sentAtIso,
+      ];
+      for (let i = 0; i < candidates.length; i += 1) {
+        const resolved = resolveMessageEpochMs(candidates[i]);
+        if (resolved !== null) return resolved;
+      }
+      if (msgOrTs.parisDate && msgOrTs.parisTime) {
+        return parisDateTimeToEpochMs(msgOrTs.parisDate, msgOrTs.parisTime);
+      }
+    }
+    return null;
+  }
+
+  function buildMessageTimestampFields(epochMsInput) {
+    const ms = resolveMessageEpochMs(epochMsInput);
+    const safeMs = ms !== null ? ms : Date.now();
+    const p = getParisParts(new Date(safeMs));
+    return {
+      createdAt: safeMs,
+      parisDate: p.isoDate,
+      parisTime: p.timeStr,
+      timeZone: PARIS_TIME_ZONE,
+    };
+  }
+
+  function formatMessageClockParis(msgOrTs) {
+    const num = resolveMessageEpochMs(msgOrTs);
+    if (num === null) return '';
+    return getParisParts(new Date(num)).timeStr;
+  }
+
+  function formatFrenchDateSeparatorParis(msgOrTs, nowInput) {
+    const num = resolveMessageEpochMs(msgOrTs);
+    if (num === null) return '';
+    const p = getParisParts(new Date(num));
+    const refParts = getParisParts(nowInput instanceof Date ? nowInput : new Date(nowInput || Date.now()));
+    const capitalizedWeekday = p.weekday
+      ? p.weekday.charAt(0).toUpperCase() + p.weekday.slice(1)
+      : '';
+    const dayLabel = p.day === 1 ? '1er' : String(p.day);
+    const base = [capitalizedWeekday, dayLabel, p.monthLong].filter(Boolean).join(' ');
+    return p.year !== refParts.year ? base + ' ' + p.year : base;
+  }
+
   function formatMessageTimestampParis(createdAt, currentIsoDate) {
-    const num = Number(createdAt);
-    if (!Number.isFinite(num) || num <= 0) return '';
+    const num = resolveMessageEpochMs(createdAt);
+    if (num === null) return '';
     const p = getParisParts(new Date(num));
     if (!currentIsoDate || p.isoDate === currentIsoDate) {
       return p.timeStr;
@@ -895,6 +966,78 @@
     ].join('\n');
   }
 
+  function formatChronologicalTimelineForPrompt(messages, userMessage, clock) {
+    const recent = Array.isArray(messages) ? messages.slice(-24) : [];
+    const lines = [];
+    let prevValidMs = null;
+
+    for (let i = 0; i < recent.length; i += 1) {
+      const m = recent[i];
+      if (!m || !m.text) continue;
+      const roleLabel = m.sender === 'pauline' ? 'Pauline' : 'Compagnon';
+      const msgMs = resolveMessageEpochMs(m);
+      const preview = String(m.text).replace(/\s+/g, ' ').trim();
+      const clipped = preview.length > 220 ? preview.slice(0, 217) + '…' : preview;
+
+      if (msgMs !== null) {
+        const msgParts = getParisParts(new Date(msgMs));
+        const stamp = formatRelativeParisStamp(msgMs, clock);
+        let intervalNote = '';
+        if (prevValidMs !== null && msgMs >= prevValidMs) {
+          const deltaMs = msgMs - prevValidMs;
+          intervalNote =
+            deltaMs < 60000
+              ? ' (+moins d’1 min)'
+              : ' (+' + formatExactDurationFrench(deltaMs) + ')';
+        }
+        prevValidMs = msgMs;
+        lines.push(
+          '- [' +
+            msgParts.isoDate +
+            ' · ' +
+            stamp +
+            intervalNote +
+            '] ' +
+            roleLabel +
+            ' : ' +
+            JSON.stringify(clipped)
+        );
+      } else {
+        lines.push(
+          '- [Horodatage inconnu — ancien message] ' +
+            roleLabel +
+            ' : ' +
+            JSON.stringify(clipped)
+        );
+      }
+    }
+
+    const cleanCurrent = String(userMessage || '').replace(/\s+/g, ' ').trim();
+    const clippedCurrent =
+      cleanCurrent.length > 240 ? cleanCurrent.slice(0, 237) + '…' : cleanCurrent;
+    let currentInterval = '';
+    if (prevValidMs !== null && clock.nowMs >= prevValidMs) {
+      const deltaNow = clock.nowMs - prevValidMs;
+      currentInterval =
+        deltaNow < 60000
+          ? ' (+moins d’1 min depuis le message précédent)'
+          : ' (+' + formatExactDurationFrench(deltaNow) + ' depuis le message précédent)';
+    }
+    lines.push(
+      '- [MAINTENANT · ' +
+        clock.isoDate +
+        ' · ' +
+        clock.timeStr +
+        ' ' +
+        clock.timeZone +
+        currentInterval +
+        '] Compagnon (nouveau message) : ' +
+        JSON.stringify(clippedCurrent)
+    );
+
+    return lines.join('\n');
+  }
+
   function buildPaulineSystemInstruction(params) {
     const {
       userMessage,
@@ -909,12 +1052,16 @@
     } = params;
 
     const firstName = String(userName || '').trim();
-    const lastMessageAt =
-      previousExchangeAt !== undefined && previousExchangeAt !== null
-        ? previousExchangeAt
-        : messages && messages.length > 0
-          ? messages[messages.length - 1].createdAt
-          : null;
+    let lastMessageAt = resolveMessageEpochMs(previousExchangeAt);
+    if (lastMessageAt === null && Array.isArray(messages)) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const candidateMs = resolveMessageEpochMs(messages[i]);
+        if (candidateMs !== null) {
+          lastMessageAt = candidateMs;
+          break;
+        }
+      }
+    }
     const clock = getRealtimeClockContext(lastMessageAt, now);
 
     const { associative, recentGeneral } = selectRelevantMemories(
@@ -955,30 +1102,36 @@
     const weatherBlock = formatWeatherForPrompt(weather, clock.nowMs);
     const lastEmotion = getLastPaulineEmotion(messages);
     const timeMoodGuidance = buildTimeOfDayMoodGuidance(clock);
+    const timelineBlock = formatChronologicalTimelineForPrompt(messages, userMessage, clock);
 
     const lastExchangeLine = clock.lastExchangeTimeStr
-      ? clock.lastExchangeTimeStr + ' (temps exact écoulé : ' + clock.elapsedExactLabel + ')'
-      : 'aucun échange précédent enregistré';
+      ? clock.lastExchangeTimeStr + ' (temps exact écoulé jusqu’à maintenant : ' + clock.elapsedExactLabel + ')'
+      : 'aucun horodatage précédent connu';
 
     return [
       buildPersonaCoreBlock(firstName),
       '',
       '=== CONTEXTE TEMPOREL RÉEL (HORLOGE EUROPE/PARIS) ===',
-      '- Date réelle : ' + clock.fullDate + ' (' + clock.isoDate + ')',
+      '- Date réelle actuelle : ' + clock.fullDate + ' (' + clock.isoDate + ')',
       '- Jour de la semaine : ' + clock.weekday,
-      '- Heure locale exacte : ' + clock.timeStr + ' (' + clock.timeZone + ' — ' + clock.dstLabel + ')',
+      '- Heure locale exacte actuelle : ' + clock.timeStr + ' (' + clock.timeZone + ' — ' + clock.dstLabel + ')',
       '- Moment de la journée : ' + clock.period,
-      '- Dernier échange : ' + lastExchangeLine,
+      '- Dernier échange horodaté : ' + lastExchangeLine,
       timeMoodGuidance,
-      '- RÈGLE ANTI-RÉPÉTITION HORAIRE : Ne répète JAMAIS systématiquement l’heure qu’il est (évite « Il est 14 h 05… » à chaque message). Utilise l’heure silencieusement pour ajuster ton humeur, ton moment de journée et ton raisonnement chronologique.',
+      '- RÈGLE ANTI-CONFUSION TEMPORELLE : L’heure actuelle (' + clock.timeStr + ') vaut UNIQUEMENT pour la réponse présente. N’attribue JAMAIS l’heure actuelle à un ancien message, et n’invente aucune heure pour un ancien message marqué « Horodatage inconnu ».',
+      '- RÈGLE ANTI-RÉPÉTITION HORAIRE : Ne répète JAMAIS mécaniquement l’heure qu’il est (évite « Il est 14 h 05… » à chaque message). Utilise les heures et les durées écoulées silencieusement ou naturellement.',
+      '',
+      '=== FIL CHRONOLOGIQUE DES MESSAGES RÉCENTS (EUROPE/PARIS) ===',
+      timelineBlock,
       '',
       '=== CHRONOLOGIE FINE & 5 ÉTATS TEMPORELS (RÈGLE CRITIQUE) ===',
-      '- Compare TOUJOURS les horodatages [HH:MM] de la conversation à l’heure réelle actuelle (' + clock.timeStr + ') et à la durée écoulée.',
+      '- Compare TOUJOURS les horodatages réels (date + HH:MM Europe/Paris) des messages et événements ci-dessus à l’heure réelle actuelle (' + clock.timeStr + ') et aux intervalles exacts calculés.',
+      '- Adapte ta réaction aux vraies pauses entre échanges : après quelques heures (ex. 9 h 00 → 11 h 30 = 2 h 30) ou après une journée entière, retrouve-le naturellement en tenant compte du temps réellement écoulé.',
       '- Distingue strictement 5 états :',
       '  1. INTENTION (envie vague, hésitation : « j’aimerais bien », « je vais peut-être ») : pas encore décidé ni planifié.',
       '  2. ACTION PRÉVUE (trajet/départ/rendez-vous annoncé à un horaire ou délai relatif) : pas encore faite ! Ex. : s’il dit à 14 h 00 « Je pars dans dix minutes », son départ est prévu à 14 h 10. Si tu lui réponds à 14 h 02, il lui reste environ 8 minutes : ne suppose jamais qu’il est déjà parti.',
       '  3. HEURE ATTEINTE / ACTION EN COURS : à 14 h 10 pile, l’heure prévue est arrivée, mais sans confirmation de sa part ne considère pas automatiquement qu’il est parti. Si une action est confirmée en cours, parle-en au présent.',
-      '  4. HORAIRE DÉPASSÉ NON CONFIRMÉ vs ACTION TERMINÉE ET CONFIRMÉE : à 14 h 15 (sans nouvelle confirmation), tu peux lui demander naturellement s’il est bien parti ou s’il a pris du retard, sans jamais affirmer comme acquis ce qu’il n’a pas confirmé.',
+      '  4. HORAIRE DÉPASSÉ NON CONFIRMÉ vs ACTION TERMINÉE ET CONFIRMÉE : à 14 h 25 (15 min après l’heure prévue, sans confirmation), constate qu’un quart d’heure s’est écoulé depuis l’heure prévue et demande-lui naturellement s’il est bien parti ou s’il a été retenu, sans jamais affirmer comme acquis ce qu’il n’a pas confirmé.',
       '  5. RETARD, REPORT OU ANNULATION : intègre immédiatement tout changement d’horaire, retard ou annulation annoncé dans la suite de l’échange.',
       '',
       '=== MÉTÉO RÉELLE À SAINT-PIERRE-DES-CORPS ===',
@@ -1017,6 +1170,7 @@
     const { userMessage, messages, now } = params;
     const clock = getRealtimeClockContext(null, now);
     const turns = [];
+    let lastValidHistoryMs = null;
 
     const pushMergedTurn = (role, text) => {
       const clean = String(text || '').trim();
@@ -1046,7 +1200,11 @@
     for (let i = 0; i < recentHistory.length; i += 1) {
       const m = recentHistory[i];
       if (!m || !m.text) continue;
-      const ts = formatMessageTimestampParis(m.createdAt, clock.isoDate);
+      const msgMs = resolveMessageEpochMs(m);
+      if (msgMs !== null) {
+        lastValidHistoryMs = msgMs;
+      }
+
       if (m.sender === 'pauline') {
         if (turns.length === 0) continue; // Commence proprement par un tour utilisateur
         const payloadObj = {
@@ -1054,12 +1212,37 @@
           reply: String(m.text).trim(),
         };
         pushMergedTurn('model', JSON.stringify(payloadObj));
+      } else if (msgMs !== null) {
+        const mp = getParisParts(new Date(msgMs));
+        const stamp = '[' + mp.isoDate + ' (' + mp.weekday + ') · ' + mp.timeStr + ' ' + PARIS_TIME_ZONE + '] ';
+        pushMergedTurn('user', stamp + String(m.text).trim());
       } else {
-        pushMergedTurn('user', (ts ? '[' + ts + '] ' : '') + String(m.text).trim());
+        pushMergedTurn('user', '[Ancien message sans horodatage] ' + String(m.text).trim());
       }
     }
 
-    pushMergedTurn('user', '[' + clock.timeStr + '] ' + String(userMessage || '').trim());
+    let elapsedNote = '';
+    if (lastValidHistoryMs !== null && clock.nowMs >= lastValidHistoryMs) {
+      const deltaMs = clock.nowMs - lastValidHistoryMs;
+      elapsedNote =
+        deltaMs < 60000
+          ? ' · +moins d’1 min depuis le dernier message'
+          : ' · +' + formatExactDurationFrench(deltaMs) + ' depuis le dernier message';
+    }
+
+    const currentHeader =
+      '[' +
+      clock.isoDate +
+      ' (' +
+      clock.weekday +
+      ') · ' +
+      clock.timeStr +
+      ' ' +
+      clock.timeZone +
+      ' — MAINTENANT' +
+      elapsedNote +
+      '] ';
+    pushMergedTurn('user', currentHeader + String(userMessage || '').trim());
     return turns;
   }
 
@@ -1072,20 +1255,24 @@
 
   function buildPaulinePrompt(params) {
     const { userMessage, messages, previousExchangeAt, now } = params;
-    const lastMessageAt =
-      previousExchangeAt !== undefined && previousExchangeAt !== null
-        ? previousExchangeAt
-        : messages && messages.length > 0
-          ? messages[messages.length - 1].createdAt
-          : null;
+    let lastMessageAt = resolveMessageEpochMs(previousExchangeAt);
+    if (lastMessageAt === null && Array.isArray(messages)) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const candidateMs = resolveMessageEpochMs(messages[i]);
+        if (candidateMs !== null) {
+          lastMessageAt = candidateMs;
+          break;
+        }
+      }
+    }
     const clock = getRealtimeClockContext(lastMessageAt, now);
 
     const historyBlock = (messages || [])
       .slice(-24)
       .map((m) => {
-        const ts = formatMessageTimestampParis(m.createdAt, clock.isoDate);
+        const ts = formatMessageTimestampParis(m, clock.isoDate);
         const speaker = m.sender === 'pauline' ? 'Pauline' : 'Lui';
-        return (ts ? '[' + ts + '] ' : '') + speaker + ': ' + m.text;
+        return (ts ? '[' + ts + '] ' : '[Horodatage inconnu] ') + speaker + ': ' + m.text;
       })
       .join('\n');
 
@@ -1485,7 +1672,12 @@
     parisDateTimeToEpochMs,
     formatExactDurationFrench,
     formatDurationFrench,
+    resolveMessageEpochMs,
+    buildMessageTimestampFields,
+    formatMessageClockParis,
+    formatFrenchDateSeparatorParis,
     formatMessageTimestampParis,
+    formatChronologicalTimelineForPrompt,
     getRealtimeClockContext,
     fetchWeatherForSaintPierre,
     ensureFreshWeather,
