@@ -355,6 +355,25 @@
                 Supprimer
               </button>
             </div>
+
+            <details id="piper-diag-details" class="piper-diag-details">
+              <summary class="piper-diag-summary-row">
+                <span>Diagnostic vocal Piper (temporaire)</span>
+                <span id="piper-diag-cause-pill" class="piper-diag-pill">Aucune mesure</span>
+              </summary>
+              <p class="field-hint">
+                Mesures techniques anonymisées (aucun texte ni donnée personnelle). Lance une réponse vocale puis ouvre ce panneau.
+              </p>
+              <div class="piper-diag-actions">
+                <button type="button" id="piper-diag-copy-btn" class="ghost-btn mini-btn">
+                  Copier le diagnostic
+                </button>
+                <button type="button" id="piper-diag-clear-btn" class="ghost-btn mini-btn">
+                  Effacer
+                </button>
+              </div>
+              <pre id="piper-diag-box" class="piper-diag-box" aria-live="polite">Aucune mesure Piper enregistrée pour le moment.</pre>
+            </details>
           </div>
 
           <div class="voices-section">

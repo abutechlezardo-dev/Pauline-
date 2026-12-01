@@ -20,6 +20,24 @@ const PIPER_PHONEMIZE_ESM_URLS = [PIPER_WASM_BASE + 'piper_phonemize.mjs'];
 const PIPER_PHONEMIZE_WASM = PIPER_WASM_BASE + 'piper_phonemize.wasm';
 const PIPER_PHONEMIZE_DATA = PIPER_WASM_BASE + 'piper_phonemize.data';
 
+const workerBootEpochBaseMs =
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? typeof performance.timeOrigin === 'number'
+      ? performance.timeOrigin
+      : Date.now() - performance.now()
+    : Date.now();
+
+function nowEpochMs() {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return typeof performance.timeOrigin === 'number'
+      ? performance.timeOrigin + performance.now()
+      : workerBootEpochBaseMs + performance.now();
+  }
+  return Date.now();
+}
+
+const WORKER_STARTED_AT_EPOCH_MS = nowEpochMs();
+
 const workerState = {
   ortModule: null,
   ortPromise: null,
@@ -36,6 +54,7 @@ const workerState = {
   phonemizeQueue: Promise.resolve(),
   onnxQueue: Promise.resolve(),
   cancelledRunIds: new Set(),
+  workerMsgSeq: 0,
 };
 
 function wrapStageError(stageLabel, err) {
@@ -475,96 +494,115 @@ function invokePhonemizerCallMain(slot, textArray, espeakVoice, modelConfig) {
 }
 
 async function runBatchWithPersistentFallback(textArray, espeakVoice, modelConfig) {
+  let phonemizerCold = !workerState.persistentPhonemizer;
+  const ensureStartMs = performance.now();
   let slot = await ensurePersistentPhonemizer();
+  let ensurePhonemizerMs = performance.now() - ensureStartMs;
+
   try {
+    const callStartMs = performance.now();
     const res = invokePhonemizerCallMain(slot, textArray, espeakVoice, modelConfig);
+    const callMainMs = performance.now() - callStartMs;
     if (res.perLineIds.length > 0) {
-      return res;
+      return {
+        ...res,
+        phonemizerCold,
+        ensurePhonemizerMs,
+        callMainMs,
+      };
     }
   } catch {
     // Persistent instance failed: recreate cleanly below
   }
 
+  phonemizerCold = true;
   invalidatePersistentPhonemizer();
+  const retryEnsureStartMs = performance.now();
   slot = await ensurePersistentPhonemizer();
+  ensurePhonemizerMs += performance.now() - retryEnsureStartMs;
+  const retryCallStartMs = performance.now();
   const retryRes = invokePhonemizerCallMain(slot, textArray, espeakVoice, modelConfig);
+  const callMainMs = performance.now() - retryCallStartMs;
   if (retryRes.perLineIds.length === 0) {
     throw new Error(retryRes.errors.join(' | ') || 'Aucun phoneme_id généré.');
   }
-  return retryRes;
+  return {
+    ...retryRes,
+    phonemizerCold,
+    ensurePhonemizerMs,
+    callMainMs,
+  };
 }
 
-async function runSinglePhonemize(text, espeakVoice, modelConfig) {
-  const cleanText = String(text || '').trim();
-  const { perLineIds, errors } = await runBatchWithPersistentFallback(
-    [cleanText],
-    espeakVoice,
-    modelConfig
-  );
-  const merged = [];
-  for (let i = 0; i < perLineIds.length; i += 1) {
-    merged.push(...perLineIds[i]);
-  }
-  if (merged.length === 0) {
-    throw new Error(errors.join(' | ') || 'Aucun phoneme_id généré.');
-  }
-  return merged;
-}
-
-async function phonemizeChunksBatch(chunks, modelConfig, runId) {
+async function phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId) {
   const cleanChunks = Array.isArray(chunks)
     ? chunks.map((c) => String(c || '').trim()).filter(Boolean)
     : [];
-  if (cleanChunks.length === 0) return [];
+  if (cleanChunks.length === 0) {
+    return {
+      phonemeIdsPerChunk: [],
+      phonemizeStats: [],
+      phonemizeBatchTotalMs: 0,
+    };
+  }
 
   const espeakVoice =
     (modelConfig && modelConfig.espeak && modelConfig.espeak.voice) || 'fr';
 
   return enqueuePhonemizeWork(async () => {
     try {
-      if (isRunCancelled(runId)) {
-        throw createCancelledError(runId);
-      }
+      const batchStartMs = performance.now();
+      const phonemeIdsPerChunk = [];
+      const phonemizeStats = [];
 
-      const { perLineIds } = await runBatchWithPersistentFallback(
-        cleanChunks,
-        espeakVoice,
-        modelConfig
-      );
-
-      if (isRunCancelled(runId)) {
-        throw createCancelledError(runId);
-      }
-
-      if (cleanChunks.length === 1) {
-        if (perLineIds.length === 1) {
-          return perLineIds;
-        }
-        const mergedSingle = [];
-        for (let i = 0; i < perLineIds.length; i += 1) {
-          mergedSingle.push(...perLineIds[i]);
-        }
-        return [mergedSingle];
-      }
-
-      if (perLineIds.length === cleanChunks.length) {
-        return perLineIds;
-      }
-
-      // Reliable fallback if eSpeak splits an internal punctuation boundary into extra JSON lines
-      const perChunkResults = [];
       for (let i = 0; i < cleanChunks.length; i += 1) {
         if (isRunCancelled(runId)) {
           throw createCancelledError(runId);
         }
-        perChunkResults.push(await runSinglePhonemize(cleanChunks[i], espeakVoice, modelConfig));
+        const chunkStartMs = performance.now();
+        const { perLineIds, errors, phonemizerCold, ensurePhonemizerMs, callMainMs } =
+          await runBatchWithPersistentFallback([cleanChunks[i]], espeakVoice, modelConfig);
+        if (isRunCancelled(runId)) {
+          throw createCancelledError(runId);
+        }
+        const merged = [];
+        for (let j = 0; j < perLineIds.length; j += 1) {
+          merged.push(...perLineIds[j]);
+        }
+        if (merged.length === 0) {
+          throw new Error(errors.join(' | ') || 'Aucun phoneme_id généré.');
+        }
+        const phonemizeMs = performance.now() - chunkStartMs;
+        phonemeIdsPerChunk.push(merged);
+        phonemizeStats.push({
+          idx: i,
+          phonemizeMs: Number(phonemizeMs.toFixed(2)),
+          callMainMs: Number(callMainMs.toFixed(2)),
+          ensurePhonemizerMs: Number(ensurePhonemizerMs.toFixed(2)),
+          phonemizerCold: Boolean(phonemizerCold),
+          phonemeCount: merged.length,
+        });
       }
-      return perChunkResults;
+
+      return {
+        phonemeIdsPerChunk,
+        phonemizeStats,
+        phonemizeBatchTotalMs: Number((performance.now() - batchStartMs).toFixed(2)),
+      };
     } catch (err) {
       if (err && err.cancelled) throw err;
       throw wrapStageError('Phonémisation WASM', err);
     }
   });
+}
+
+async function phonemizeChunksBatch(chunks, modelConfig, runId) {
+  const { phonemeIdsPerChunk } = await phonemizeChunksBatchWithMetrics(
+    chunks,
+    modelConfig,
+    runId
+  );
+  return phonemeIdsPerChunk;
 }
 
 function enqueueOnnxWork(taskFn) {
@@ -647,13 +685,27 @@ function resolveSafeInferenceScales(modelConfig, customScales) {
   return { noiseScale, lengthScale, noiseW };
 }
 
-async function runOnnxForPhonemeIds(phonemeIds, runId, customScales = null) {
+async function runOnnxForPhonemeIds(phonemeIds, runId, customScales = null, diagMeta = null) {
+  const enqueuedPerfMs = performance.now();
+  const workerRecvEpochMs =
+    diagMeta && Number(diagMeta.workerRecvEpochMs) > 0
+      ? Number(diagMeta.workerRecvEpochMs)
+      : nowEpochMs();
+  const mainSentEpochMs =
+    diagMeta && Number(diagMeta.mainSentEpochMs) > 0 ? Number(diagMeta.mainSentEpochMs) : 0;
+
   return enqueueOnnxWork(async () => {
     if (isRunCancelled(runId)) {
       throw createCancelledError(runId);
     }
 
+    const queueStartPerfMs = performance.now();
+    const onnxQueueWaitMs = queueStartPerfMs - enqueuedPerfMs;
+    const sessionCold = !(workerState.ortSession && workerState.modelConfig);
+
+    const ensureStartPerfMs = performance.now();
     const { ort, ortSession, modelConfig } = await ensureOnnxSessionReady();
+    const ensureSessionMs = performance.now() - ensureStartPerfMs;
     if (isRunCancelled(runId)) {
       throw createCancelledError(runId);
     }
@@ -666,7 +718,10 @@ async function runOnnxForPhonemeIds(phonemeIds, runId, customScales = null) {
 
     try {
       let results;
+      let tensorPrepMs = 0;
+      let onnxInferenceMs = 0;
       try {
+        const tensorStartPerfMs = performance.now();
         const phonemeBigInts = BigInt64Array.from(phonemeIds, (id) => BigInt(id));
         inputTensor = new ort.Tensor('int64', phonemeBigInts, [1, phonemeBigInts.length]);
         lengthsTensor = new ort.Tensor(
@@ -698,8 +753,11 @@ async function runOnnxForPhonemeIds(phonemeIds, runId, customScales = null) {
           sidTensor = new ort.Tensor('int64', BigInt64Array.from([BigInt(defaultSid)]), [1]);
           feeds.sid = sidTensor;
         }
+        const runStartPerfMs = performance.now();
+        tensorPrepMs = runStartPerfMs - tensorStartPerfMs;
 
         results = await ortSession.run(feeds);
+        onnxInferenceMs = performance.now() - runStartPerfMs;
       } catch (inferErr) {
         throw wrapStageError('Inférence Tensor', inferErr);
       }
@@ -714,16 +772,37 @@ async function runOnnxForPhonemeIds(phonemeIds, runId, customScales = null) {
         (results && results[outKey]) || (results && Object.values(results)[0]) || null;
 
       let floatSamples;
+      let extractPcmMs = 0;
       try {
+        const extractStartPerfMs = performance.now();
         floatSamples = await extractNormalizedFloatSamples(outputTensor);
+        extractPcmMs = performance.now() - extractStartPerfMs;
       } catch (extractErr) {
         throw wrapStageError('Encodage Audio', extractErr);
       }
 
       const sampleRate = Number(modelConfig?.audio?.sample_rate || 22050);
+      const endPerfMs = performance.now();
+      const rawPcmMs = (floatSamples.length / sampleRate) * 1000;
       return {
         samples: floatSamples,
         sampleRate,
+        metrics: {
+          phonemeCount: Array.isArray(phonemeIds) ? phonemeIds.length : 0,
+          mainToWorkerMs:
+            mainSentEpochMs > 0 ? Number(Math.max(0, workerRecvEpochMs - mainSentEpochMs).toFixed(2)) : 0,
+          onnxQueueWaitMs: Number(onnxQueueWaitMs.toFixed(2)),
+          sessionCold,
+          ensureSessionMs: Number(ensureSessionMs.toFixed(2)),
+          tensorPrepMs: Number(tensorPrepMs.toFixed(2)),
+          onnxInferenceMs: Number(onnxInferenceMs.toFixed(2)),
+          extractPcmMs: Number(extractPcmMs.toFixed(2)),
+          workerTotalMs: Number((endPerfMs - enqueuedPerfMs).toFixed(2)),
+          rawPcmMs: Number(rawPcmMs.toFixed(2)),
+          workerSentEpochMs: nowEpochMs(),
+          workerUptimeMs: Number(Math.max(0, nowEpochMs() - WORKER_STARTED_AT_EPOCH_MS).toFixed(1)),
+          workerMsgSeq: diagMeta && diagMeta.workerMsgSeq ? diagMeta.workerMsgSeq : workerState.workerMsgSeq,
+        },
       };
     } finally {
       [inputTensor, lengthsTensor, scalesTensor, sidTensor, outputTensor].forEach((tensor) => {
@@ -786,6 +865,9 @@ self.addEventListener('message', async (event) => {
   const id = data.id;
   const type = data.type;
   const payload = data.payload || {};
+  const workerRecvEpochMs = nowEpochMs();
+  workerState.workerMsgSeq += 1;
+  const currentMsgSeq = workerState.workerMsgSeq;
 
   if (type === 'cancel') {
     markRunCancelled(payload.runId);
@@ -803,6 +885,8 @@ self.addEventListener('message', async (event) => {
           hasSession: Boolean(workerState.ortSession && workerState.modelConfig),
           hasPhonemizer: Boolean(workerState.persistentPhonemizer),
           sampleRate,
+          workerUptimeMs: Number(Math.max(0, nowEpochMs() - WORKER_STARTED_AT_EPOCH_MS).toFixed(1)),
+          workerMsgSeq: currentMsgSeq,
         },
       });
       return;
@@ -823,13 +907,32 @@ self.addEventListener('message', async (event) => {
     if (type === 'phonemizeBatch') {
       const runId = payload.runId;
       const chunks = payload.chunks || [];
+      const mainSentEpochMs = Number(payload.mainSentEpochMs || 0);
+      const sessionColdBeforeBatch = !(workerState.ortSession && workerState.modelConfig);
+      const ensureStartMs = performance.now();
       const { modelConfig } = await ensureOnnxSessionReady();
-      const phonemeIdsPerChunk = await phonemizeChunksBatch(chunks, modelConfig, runId);
+      const ensureSessionBeforePhonemizeMs = Number((performance.now() - ensureStartMs).toFixed(2));
+      const { phonemeIdsPerChunk, phonemizeStats, phonemizeBatchTotalMs } =
+        await phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId);
       const sampleRate = Number(modelConfig?.audio?.sample_rate || 22050);
       self.postMessage({
         id,
         ok: true,
-        result: { phonemeIdsPerChunk, sampleRate },
+        result: {
+          phonemeIdsPerChunk,
+          sampleRate,
+          phonemizeStats,
+          phonemizeBatchTotalMs,
+          sessionColdBeforeBatch,
+          ensureSessionBeforePhonemizeMs,
+          mainToWorkerPhonemizeMs:
+            mainSentEpochMs > 0
+              ? Number(Math.max(0, workerRecvEpochMs - mainSentEpochMs).toFixed(2))
+              : 0,
+          workerSentEpochMs: nowEpochMs(),
+          workerUptimeMs: Number(Math.max(0, nowEpochMs() - WORKER_STARTED_AT_EPOCH_MS).toFixed(1)),
+          workerMsgSeq: currentMsgSeq,
+        },
       });
       return;
     }
@@ -838,14 +941,19 @@ self.addEventListener('message', async (event) => {
       const runId = payload.runId;
       const phonemeIds = payload.phonemeIds || [];
       const customScales = payload.scales || null;
-      const { samples, sampleRate } = await runOnnxForPhonemeIds(
+      const { samples, sampleRate, metrics } = await runOnnxForPhonemeIds(
         phonemeIds,
         runId,
-        customScales
+        customScales,
+        {
+          mainSentEpochMs: payload.mainSentEpochMs,
+          workerRecvEpochMs,
+          workerMsgSeq: currentMsgSeq,
+        }
       );
       const samplesBuffer = samples.buffer;
       self.postMessage(
-        { id, ok: true, result: { samplesBuffer, sampleRate } },
+        { id, ok: true, result: { samplesBuffer, sampleRate, metrics } },
         [samplesBuffer]
       );
       return;

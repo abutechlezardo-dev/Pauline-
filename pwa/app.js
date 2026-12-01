@@ -124,6 +124,7 @@
       workerReady: false,
       verified: false,
       sampleRate: 22050,
+      diagRuns: [],
     },
   };
 
@@ -178,6 +179,11 @@
     piperDownloadBtn: document.getElementById('piper-download-btn'),
     piperTestBtn: document.getElementById('piper-test-btn'),
     piperDeleteBtn: document.getElementById('piper-delete-btn'),
+    piperDiagDetails: document.getElementById('piper-diag-details'),
+    piperDiagCausePill: document.getElementById('piper-diag-cause-pill'),
+    piperDiagCopyBtn: document.getElementById('piper-diag-copy-btn'),
+    piperDiagClearBtn: document.getElementById('piper-diag-clear-btn'),
+    piperDiagBox: document.getElementById('piper-diag-box'),
     voicesCount: document.getElementById('voices-count'),
     voicesListBox: document.getElementById('voices-list-box'),
     refreshVoicesBtn: document.getElementById('refresh-voices-btn'),
@@ -1724,6 +1730,7 @@
   function createPiperAudioQueue(audioCtx, runId) {
     let stopped = false;
     let nextStartTime = 0;
+    let latestAudioEndAt = 0;
     const activeEntries = new Set();
     const scheduledPromises = [];
 
@@ -1759,7 +1766,14 @@
       }
     };
 
-    const scheduleChunk = (floatSamples, sampleRate, audioProfile = null, pauseAfterMs = 0, onEndedCb = null) => {
+    const scheduleChunk = (
+      floatSamples,
+      sampleRate,
+      audioProfile = null,
+      pauseAfterMs = 0,
+      onEndedCb = null,
+      onScheduledCb = null
+    ) => {
       if (stopped || runId !== state.speechRunId) {
         return Promise.resolve();
       }
@@ -1768,7 +1782,9 @@
       }
 
       const rate = Number(sampleRate) > 0 ? Number(sampleRate) : 22050;
+      const rawPcmMs = (floatSamples.length / rate) * 1000;
       const trimmedSamples = trimPcmSilence(floatSamples, rate);
+      const trimmedPcmMs = (trimmedSamples.length / rate) * 1000;
       const profile = audioProfile || {};
       const baseRate = Math.max(0.97, Math.min(1.03, Number(profile.baseRate) || 1.0));
       const terminalRateDelta = Math.max(
@@ -1805,10 +1821,16 @@
       }
 
       const now = audioCtx.currentTime;
+      const hadPrevScheduled = nextStartTime > 0;
+      const targetStartAt = hadPrevScheduled ? nextStartTime : now + 0.035;
+      const queueBufferedBeforeSec = hadPrevScheduled ? Math.max(0, latestAudioEndAt - now) : 0;
       const startAt = nextStartTime <= 0 ? now + 0.035 : Math.max(nextStartTime, now + 0.012);
+      const underrunMs = hadPrevScheduled ? Math.max(0, (startAt - targetStartAt) * 1000) : 0;
       const endAt = startAt + effectiveDur;
       const pauseSec = Math.max(0, Number(pauseAfterMs) || 0) / 1000;
       nextStartTime = endAt + pauseSec;
+      latestAudioEndAt = endAt;
+      const queueBufferedAfterSec = Math.max(0, endAt - now);
 
       if (source.playbackRate && typeof source.playbackRate.setValueAtTime === 'function') {
         source.playbackRate.setValueAtTime(baseRate, startAt);
@@ -1848,6 +1870,28 @@
 
       lastNode.connect(audioCtx.destination);
 
+      const scheduledPerfMs = performance.now();
+      if (typeof onScheduledCb === 'function') {
+        try {
+          onScheduledCb({
+            scheduledPerfMs,
+            nowCtx: now,
+            startAtCtx: startAt,
+            endAtCtx: endAt,
+            targetStartAtCtx: targetStartAt,
+            underrunMs: Number(underrunMs.toFixed(2)),
+            rawPcmMs: Number(rawPcmMs.toFixed(2)),
+            trimmedPcmMs: Number(trimmedPcmMs.toFixed(2)),
+            scheduledAudioMs: Number((effectiveDur * 1000).toFixed(2)),
+            queueBufferedBeforeSec: Number(queueBufferedBeforeSec.toFixed(3)),
+            queueBufferedAfterSec: Number(queueBufferedAfterSec.toFixed(3)),
+            audioCtxState: audioCtx.state,
+          });
+        } catch {
+          // Ignore diagnostic hook errors
+        }
+      }
+
       const p = new Promise((resolve) => {
         let settled = false;
         const resolveEnd = () => {
@@ -1871,7 +1915,14 @@
           }
           if (typeof onEndedCb === 'function') {
             try {
-              onEndedCb();
+              const endedCtx = audioCtx.currentTime;
+              onEndedCb({
+                endedPerfMs: performance.now(),
+                endedCtxTime: endedCtx,
+                queueRemainingSecAtEnd: Number(Math.max(0, latestAudioEndAt - endedCtx).toFixed(3)),
+                audioCtxState: audioCtx.state,
+                stoppedByCancel: stopped,
+              });
             } catch {
               // Ignore
             }
@@ -2088,15 +2139,173 @@
     speakNext();
   }
 
+  const mainEpochBaseMs =
+    typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? typeof performance.timeOrigin === 'number'
+        ? performance.timeOrigin
+        : Date.now() - performance.now()
+      : Date.now();
+
+  function nowEpochMs() {
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+      return typeof performance.timeOrigin === 'number'
+        ? performance.timeOrigin + performance.now()
+        : mainEpochBaseMs + performance.now();
+    }
+    return Date.now();
+  }
+
+  function classifyPiperDiagCause(diagRun) {
+    const segs = Array.isArray(diagRun.segments) ? diagRun.segments : [];
+    const maxUnderrunMs = Number(diagRun.maxUnderrunMs || 0);
+    const hasSessionCold = segs.some((s) => s.sessionCold) || Boolean(diagRun.sessionColdBeforeBatch);
+    const hasPhonemizerCold = segs.some((s) => s.phonemizerCold);
+    const maxEnsureMs = Math.max(
+      Number(diagRun.workerEnsureMs || 0),
+      Number(diagRun.ensureSessionBeforePhonemizeMs || 0),
+      ...segs.map((s) => Number(s.ensureSessionMs || 0))
+    );
+    const maxTransitMs = Math.max(
+      Number(diagRun.mainToWorkerPhonemizeMs || 0),
+      ...segs.map((s) => Math.max(Number(s.mainToWorkerMs || 0), Number(s.workerToMainMs || 0)))
+    );
+    const underrunSegs = segs.filter((s) => Number(s.audioUnderrunMs || 0) > 40);
+    const hadReadyBeforePrevEndUnderrun = underrunSegs.some(
+      (s) => s.readyBeforePrevEnd && Number(s.audioUnderrunMs || 0) > 40
+    );
+    const maxClockDriftMs = Math.max(
+      0,
+      ...segs.map((s) => Math.abs(Number(s.webAudioClockDriftMs || 0)))
+    );
+    const hadSuspendedAudioCtx =
+      diagRun.audioCtxStateStart === 'suspended' ||
+      segs.some((s) => s.audioCtxState && s.audioCtxState !== 'running');
+    const anySlowCompute = segs.some((s) => s.slowerThanAudio);
+
+    if (hasSessionCold || hasPhonemizerCold || maxEnsureMs > 150 || maxTransitMs > 250) {
+      return maxUnderrunMs > 40 ? 'REVEIL_WORKER' : 'REVEIL_WORKER_ABSORBE';
+    }
+    if (maxUnderrunMs <= 40) {
+      return anySlowCompute ? 'FLUIDE_TENDU' : 'FLUIDE';
+    }
+    if (hadReadyBeforePrevEndUnderrun || (hadSuspendedAudioCtx && maxClockDriftMs > 150)) {
+      return 'PLANIFICATION_WEBAUDIO';
+    }
+    if (Number(diagRun.phonemizeBatchTotalMs || 0) > 700 && underrunSegs.length === 0) {
+      return 'PHONEMISATION';
+    }
+    return anySlowCompute ? 'ATTENTE_ONNX' : 'MIXTE';
+  }
+
+  function formatSinglePiperDiagRun(run) {
+    const header =
+      `[Run #${run.runId} · ${run.timeLabel} · ${run.segments.length} seg · ${run.emotion || 'neutre'}]\n` +
+      `Cause probable : ${run.likelyCause}\n` +
+      `Trou audio max : ${run.maxUnderrunMs.toFixed(0)} ms (total ${run.totalUnderrunMs.toFixed(0)} ms) | ` +
+      `Audio total : ${(run.totalAudioMs / 1000).toFixed(2)} s | ` +
+      `ONNX total : ${(run.totalOnnxMs / 1000).toFixed(2)} s | ` +
+      `Phoném. lot : ${Number(run.phonemizeBatchTotalMs || 0).toFixed(1)} ms\n` +
+      `Worker : ensure=${Number(run.workerEnsureMs || 0).toFixed(1)} ms, ` +
+      `uptime=${((run.workerUptimeMs || 0) / 1000).toFixed(1)} s, ` +
+      `sessionCold=${run.sessionColdBeforeBatch ? 'oui' : 'non'} | ` +
+      `AudioCtx=${run.audioCtxStateStart} (baseLat=${run.audioBaseLatencyMs}ms)\n` +
+      `Segments plus lents que temps réel (RTF>1) : ${run.slowSegmentCount}/${run.segments.length}`;
+
+    const lines = run.segments.map((s) => {
+      const slowFlag = s.slowerThanAudio ? ' [LENT>AUDIO]' : '';
+      const gapFlag = s.audioUnderrunMs > 40 ? ` [TROU ${s.audioUnderrunMs.toFixed(0)}ms]` : '';
+      const coldFlag = s.sessionCold || s.phonemizerCold ? ' [COLD]' : '';
+      return (
+        `  #${s.idx} (${s.kind}, ${s.chars} car, ${s.phonemeCount} ids)${slowFlag}${gapFlag}${coldFlag}\n` +
+        `     phon=${s.phonemizeMs.toFixed(1)}ms | qWait=${s.onnxQueueWaitMs.toFixed(0)}ms | ` +
+        `onnx=${s.onnxInferenceMs.toFixed(0)}ms | pcm=${s.scheduledAudioMs.toFixed(0)}ms | ` +
+        `RTF=${s.rtf.toFixed(2)}\n` +
+        `     fileAvant=${s.queueBufferedBeforeSec.toFixed(2)}s -> fileApres=${s.queueBufferedAfterSec.toFixed(2)}s | ` +
+        `resteFinPrev=${s.queueRemainingSecAtPrevEnd.toFixed(2)}s | ` +
+        `retardDispoApresFin=${s.readyDelayAfterPrevEndMs.toFixed(0)}ms | ` +
+        `trouWebAudio=${s.audioUnderrunMs.toFixed(0)}ms | transitW=${(s.mainToWorkerMs + s.workerToMainMs).toFixed(1)}ms`
+      );
+    });
+
+    return header + '\n' + lines.join('\n');
+  }
+
+  function formatPiperDiagReport() {
+    const runs = state.piper.diagRuns;
+    if (!runs || runs.length === 0) {
+      return 'Aucune mesure Piper enregistrée pour le moment.';
+    }
+    const meta =
+      `Diagnostic Piper (anonymisé — aucun texte ni donnée personnelle)\n` +
+      `Appareil/UA : ${navigator.userAgent}\n` +
+      `Moteur : fr_FR-siwis-medium | ORT 1.20.1 mono-thread | Lookahead=${PIPER_LOOKAHEAD_CHUNKS}\n` +
+      `----------------------------------------\n`;
+    return meta + runs.slice().reverse().map(formatSinglePiperDiagRun).join('\n\n');
+  }
+
+  function renderPiperDiagUI() {
+    if (!els.piperDiagBox || !els.piperDiagCausePill) return;
+    const runs = state.piper.diagRuns;
+    if (!runs || runs.length === 0) {
+      els.piperDiagCausePill.textContent = 'Aucune mesure';
+      els.piperDiagCausePill.classList.remove('warn', 'ok');
+      els.piperDiagBox.textContent = 'Aucune mesure Piper enregistrée pour le moment.';
+      return;
+    }
+    const latest = runs[runs.length - 1];
+    els.piperDiagCausePill.textContent =
+      latest.maxUnderrunMs > 40
+        ? `${latest.likelyCause} (${latest.maxUnderrunMs.toFixed(0)} ms)`
+        : `${latest.likelyCause}`;
+    els.piperDiagCausePill.classList.toggle('warn', latest.maxUnderrunMs > 40);
+    els.piperDiagCausePill.classList.toggle('ok', latest.maxUnderrunMs <= 40);
+    els.piperDiagBox.textContent = formatPiperDiagReport();
+  }
+
+  function recordPiperDiagRun(diagRun) {
+    const segs = diagRun.segments;
+    diagRun.totalAudioMs = segs.reduce((acc, s) => acc + Number(s.scheduledAudioMs || 0), 0);
+    diagRun.totalOnnxMs = segs.reduce((acc, s) => acc + Number(s.onnxInferenceMs || 0), 0);
+    diagRun.totalUnderrunMs = segs.reduce((acc, s) => acc + Number(s.audioUnderrunMs || 0), 0);
+    diagRun.maxUnderrunMs = segs.reduce((mx, s) => Math.max(mx, Number(s.audioUnderrunMs || 0)), 0);
+    diagRun.slowSegmentCount = segs.filter((s) => s.slowerThanAudio).length;
+    diagRun.likelyCause = classifyPiperDiagCause(diagRun);
+
+    state.piper.diagRuns.push(diagRun);
+    if (state.piper.diagRuns.length > 6) {
+      state.piper.diagRuns.shift();
+    }
+    console.info('[Pauline Piper Diag]\n' + formatSinglePiperDiagRun(diagRun));
+    renderPiperDiagUI();
+  }
+
   function startPiperChunkSynthesis(runId, phonemeIds, scales = null) {
+    const enqueuedPerfMs = performance.now();
+    const mainSentEpochMs = nowEpochMs();
     const promise = callPiperWorker(
       'synthesizeFromPhonemeIds',
-      { runId, phonemeIds, scales },
+      { runId, phonemeIds, scales, mainSentEpochMs },
       { runId }
-    ).then((res) => ({
-      samples: new Float32Array(res.samplesBuffer),
-      sampleRate: Number(res.sampleRate || state.piper.sampleRate || 22050),
-    }));
+    ).then((res) => {
+      const resolvedPerfMs = performance.now();
+      const resolvedEpochMs = nowEpochMs();
+      const metrics = (res && res.metrics) || {};
+      const workerSentEpochMs = Number(metrics.workerSentEpochMs || 0);
+      return {
+        samples: new Float32Array(res.samplesBuffer),
+        sampleRate: Number(res.sampleRate || state.piper.sampleRate || 22050),
+        diag: {
+          enqueuedPerfMs,
+          resolvedPerfMs,
+          mainRoundTripMs: Number((resolvedPerfMs - enqueuedPerfMs).toFixed(2)),
+          workerToMainMs:
+            workerSentEpochMs > 0
+              ? Number(Math.max(0, resolvedEpochMs - workerSentEpochMs).toFixed(2))
+              : 0,
+          metrics,
+        },
+      };
+    });
     // Prevent unhandled rejections if cancelled while playing the preceding chunk
     promise.catch(() => undefined);
     return promise;
@@ -2105,8 +2314,10 @@
   const PIPER_LOOKAHEAD_CHUNKS = 4;
 
   async function runPiperPhonemizeWithRecovery(chunksText, runId) {
+    const ensureStartPerfMs = performance.now();
     try {
       const initRes = await ensurePiperWorkerReady();
+      const workerEnsureMs = performance.now() - ensureStartPerfMs;
       if (runId !== state.speechRunId) return null;
       if (!initRes || !initRes.stored) {
         throw wrapPiperStageError(
@@ -2114,7 +2325,15 @@
           new Error('Modèle fr_FR-siwis-medium introuvable dans OPFS.')
         );
       }
-      return await callPiperWorker('phonemizeBatch', { runId, chunks: chunksText }, { runId });
+      const batchRes = await callPiperWorker(
+        'phonemizeBatch',
+        { runId, chunks: chunksText, mainSentEpochMs: nowEpochMs() },
+        { runId }
+      );
+      if (batchRes && typeof batchRes === 'object') {
+        batchRes.workerEnsureMs = Number(workerEnsureMs.toFixed(2));
+      }
+      return batchRes;
     } catch (err) {
       if ((err && err.cancelled) || runId !== state.speechRunId) {
         throw err;
@@ -2125,12 +2344,23 @@
       }
       // Transparently recover once if Android Chrome terminated the idle Worker in background
       terminatePiperWorker('[Web Worker] Reprise du Worker Piper…');
+      const retryEnsureStartPerfMs = performance.now();
       const retryInit = await ensurePiperWorkerReady({ forceReload: true });
+      const workerEnsureMs = performance.now() - retryEnsureStartPerfMs;
       if (runId !== state.speechRunId) return null;
       if (!retryInit || !retryInit.stored) {
         throw err;
       }
-      return callPiperWorker('phonemizeBatch', { runId, chunks: chunksText }, { runId });
+      const retryBatchRes = await callPiperWorker(
+        'phonemizeBatch',
+        { runId, chunks: chunksText, mainSentEpochMs: nowEpochMs() },
+        { runId }
+      );
+      if (retryBatchRes && typeof retryBatchRes === 'object') {
+        retryBatchRes.workerEnsureMs = Number(workerEnsureMs.toFixed(2));
+        retryBatchRes.workerRecovered = true;
+      }
+      return retryBatchRes;
     }
   }
 
@@ -2153,11 +2383,56 @@
 
     let playedAnyChunk = false;
     let audioQueue = null;
+    const workerWasReadyBeforeRun = Boolean(state.piper.workerReady && state.piper.worker);
+    let diagRecorded = false;
+    const nowDate = new Date();
+    const diagRun = {
+      runId,
+      timeLabel:
+        String(nowDate.getHours()).padStart(2, '0') +
+        ':' +
+        String(nowDate.getMinutes()).padStart(2, '0') +
+        ':' +
+        String(nowDate.getSeconds()).padStart(2, '0'),
+      emotion: String(options.emotion || 'neutre'),
+      workerWasReadyBeforeRun,
+      workerEnsureMs: 0,
+      phonemizeBatchTotalMs: 0,
+      ensureSessionBeforePhonemizeMs: 0,
+      sessionColdBeforeBatch: false,
+      mainToWorkerPhonemizeMs: 0,
+      workerUptimeMs: 0,
+      audioCtxStateStart: state.audioCtx ? state.audioCtx.state : 'none',
+      audioBaseLatencyMs:
+        state.audioCtx && typeof state.audioCtx.baseLatency === 'number'
+          ? Number((state.audioCtx.baseLatency * 1000).toFixed(1))
+          : -1,
+      audioOutputLatencyMs:
+        state.audioCtx && typeof state.audioCtx.outputLatency === 'number'
+          ? Number((state.audioCtx.outputLatency * 1000).toFixed(1))
+          : -1,
+      segments: [],
+      totalAudioMs: 0,
+      totalOnnxMs: 0,
+      totalUnderrunMs: 0,
+      maxUnderrunMs: 0,
+      slowSegmentCount: 0,
+      likelyCause: 'FLUIDE',
+    };
+
     try {
       const chunksText = segments.map((s) => s.text);
       const batch = await runPiperPhonemizeWithRecovery(chunksText, runId);
       if (!batch || runId !== state.speechRunId) return;
 
+      diagRun.workerEnsureMs = Number(batch.workerEnsureMs || 0);
+      diagRun.phonemizeBatchTotalMs = Number(batch.phonemizeBatchTotalMs || 0);
+      diagRun.ensureSessionBeforePhonemizeMs = Number(batch.ensureSessionBeforePhonemizeMs || 0);
+      diagRun.sessionColdBeforeBatch = Boolean(batch.sessionColdBeforeBatch || batch.workerRecovered);
+      diagRun.mainToWorkerPhonemizeMs = Number(batch.mainToWorkerPhonemizeMs || 0);
+      diagRun.workerUptimeMs = Number(batch.workerUptimeMs || 0);
+
+      const phonemeStats = Array.isArray(batch.phonemizeStats) ? batch.phonemizeStats : [];
       const phonemeIdsPerChunk = Array.isArray(batch.phonemeIdsPerChunk)
         ? batch.phonemeIdsPerChunk
         : [];
@@ -2170,6 +2445,7 @@
 
       const total = phonemeIdsPerChunk.length;
       const synthPromises = new Array(total);
+      const segDiagByIdx = new Array(total);
       let nextToEnqueue = 0;
       let completedCount = 0;
 
@@ -2188,6 +2464,17 @@
       };
 
       const audioCtx = ensureAudioContextInstance();
+      if (audioCtx) {
+        diagRun.audioCtxStateStart = audioCtx.state;
+        diagRun.audioBaseLatencyMs =
+          typeof audioCtx.baseLatency === 'number'
+            ? Number((audioCtx.baseLatency * 1000).toFixed(1))
+            : -1;
+        diagRun.audioOutputLatencyMs =
+          typeof audioCtx.outputLatency === 'number'
+            ? Number((audioCtx.outputLatency * 1000).toFixed(1))
+            : -1;
+      }
       if (audioCtx && typeof audioCtx.createBuffer === 'function') {
         audioQueue = createPiperAudioQueue(audioCtx, runId);
         state.activeStopAudio = () => {
@@ -2198,14 +2485,61 @@
       // Immediately pipeline the first window of segments into the Worker queue
       pumpSynthesisQueue(0);
 
+      let prevEndDiag = null;
       for (let i = 0; i < total; i += 1) {
         if (runId !== state.speechRunId) return;
         pumpSynthesisQueue(completedCount);
+        const beforeAwaitPerfMs = performance.now();
         const audioData = await synthPromises[i];
+        const awaitedWaitMs = performance.now() - beforeAwaitPerfMs;
         synthPromises[i] = null;
         if (runId !== state.speechRunId) return;
 
         const currentSeg = segments[i] || {};
+        const pStat = phonemeStats[i] || {};
+        const wMetrics = (audioData.diag && audioData.diag.metrics) || {};
+        const resolvedPerfMs = (audioData.diag && audioData.diag.resolvedPerfMs) || performance.now();
+
+        const segEntry = {
+          idx: i,
+          kind: currentSeg.kind || 'statement',
+          chars: currentSeg.text ? currentSeg.text.length : 0,
+          phonemeCount:
+            Number(pStat.phonemeCount || wMetrics.phonemeCount || phonemeIdsPerChunk[i].length),
+          pauseAfterMs: i < total - 1 ? Number(currentSeg.pauseAfterMs || 0) : 0,
+          phonemizeMs: Number(pStat.phonemizeMs || 0),
+          phonemizerCold: Boolean(pStat.phonemizerCold),
+          mainToWorkerMs: Number(wMetrics.mainToWorkerMs || 0),
+          workerToMainMs: Number((audioData.diag && audioData.diag.workerToMainMs) || 0),
+          onnxQueueWaitMs: Number(wMetrics.onnxQueueWaitMs || 0),
+          sessionCold: Boolean(wMetrics.sessionCold),
+          ensureSessionMs: Number(wMetrics.ensureSessionMs || 0),
+          tensorPrepMs: Number(wMetrics.tensorPrepMs || 0),
+          onnxInferenceMs: Number(wMetrics.onnxInferenceMs || 0),
+          extractPcmMs: Number(wMetrics.extractPcmMs || 0),
+          workerTotalMs: Number(wMetrics.workerTotalMs || 0),
+          awaitedWaitMs: Number(awaitedWaitMs.toFixed(2)),
+          rawPcmMs: Number(wMetrics.rawPcmMs || 0),
+          trimmedPcmMs: 0,
+          scheduledAudioMs: 0,
+          computeMs: 0,
+          rtf: 0,
+          slowerThanAudio: false,
+          queueBufferedBeforeSec: 0,
+          queueBufferedAfterSec: 0,
+          queueRemainingSecAtPrevEnd: prevEndDiag ? Number(prevEndDiag.queueRemainingSecAtEnd || 0) : 0,
+          readyDelayAfterPrevEndMs:
+            prevEndDiag && prevEndDiag.endedPerfMs > 0
+              ? Number(Math.max(0, resolvedPerfMs - prevEndDiag.endedPerfMs).toFixed(2))
+              : 0,
+          readyBeforePrevEnd: Boolean(prevEndDiag && resolvedPerfMs < prevEndDiag.endedPerfMs),
+          audioUnderrunMs: 0,
+          webAudioClockDriftMs: 0,
+          audioCtxState: audioCtx ? audioCtx.state : 'fallback',
+        };
+        segDiagByIdx[i] = segEntry;
+        diagRun.segments.push(segEntry);
+
         if (audioQueue) {
           try {
             audioQueue.scheduleChunk(
@@ -2213,11 +2547,40 @@
               audioData.sampleRate,
               currentSeg.audioProfile || null,
               i < total - 1 ? currentSeg.pauseAfterMs : 0,
-              () => {
+              (endInfo) => {
                 completedCount += 1;
+                if (endInfo && segEntry._scheduledInfo) {
+                  const expectedWallMs =
+                    segEntry.scheduledAudioMs +
+                    (segEntry._scheduledInfo.startAtCtx - segEntry._scheduledInfo.nowCtx) * 1000;
+                  const wallPlayMs = endInfo.endedPerfMs - segEntry._scheduledInfo.scheduledPerfMs;
+                  segEntry.webAudioClockDriftMs = Number((wallPlayMs - expectedWallMs).toFixed(1));
+                }
+                if (endInfo && !endInfo.stoppedByCancel) {
+                  prevEndDiag = endInfo;
+                }
                 if (runId === state.speechRunId) {
                   pumpSynthesisQueue(completedCount);
                 }
+              },
+              (schedInfo) => {
+                segEntry._scheduledInfo = schedInfo;
+                segEntry.rawPcmMs = schedInfo.rawPcmMs;
+                segEntry.trimmedPcmMs = schedInfo.trimmedPcmMs;
+                segEntry.scheduledAudioMs = schedInfo.scheduledAudioMs;
+                segEntry.queueBufferedBeforeSec = schedInfo.queueBufferedBeforeSec;
+                segEntry.queueBufferedAfterSec = schedInfo.queueBufferedAfterSec;
+                segEntry.audioUnderrunMs = schedInfo.underrunMs;
+                segEntry.audioCtxState = schedInfo.audioCtxState;
+                const computeMs =
+                  segEntry.phonemizeMs + segEntry.onnxInferenceMs + segEntry.extractPcmMs;
+                segEntry.computeMs = Number(computeMs.toFixed(2));
+                segEntry.rtf =
+                  segEntry.scheduledAudioMs > 0
+                    ? Number((computeMs / segEntry.scheduledAudioMs).toFixed(2))
+                    : 0;
+                segEntry.slowerThanAudio =
+                  segEntry.scheduledAudioMs > 0 && computeMs > segEntry.scheduledAudioMs;
               }
             );
           } catch (playErr) {
@@ -2254,6 +2617,11 @@
         }
       }
 
+      if (diagRun.segments.length > 0 && !diagRecorded) {
+        diagRecorded = true;
+        recordPiperDiagRun(diagRun);
+      }
+
       if (runId === state.speechRunId) {
         state.piper.status = 'ready';
         state.piper.verified = true;
@@ -2268,6 +2636,10 @@
         updatePiperUI();
       }
     } catch (err) {
+      if (diagRun.segments.length > 0 && !diagRecorded) {
+        diagRecorded = true;
+        recordPiperDiagRun(diagRun);
+      }
       if (audioQueue) {
         audioQueue.stopAll();
       }
@@ -2874,6 +3246,7 @@
         ? 'gemini-3.5-flash-lite'
         : state.settings.model;
     updatePiperUI();
+    renderPiperDiagUI();
     refreshPiperStoredStatus();
     logAndRenderVoices();
     openModal(els.settingsModal);
@@ -3014,6 +3387,30 @@
     els.piperDeleteBtn.addEventListener('click', () => {
       deletePiperModel();
     });
+
+    if (els.piperDiagCopyBtn) {
+      els.piperDiagCopyBtn.addEventListener('click', async () => {
+        const text = formatPiperDiagReport();
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          const oldLabel = els.piperDiagCopyBtn.textContent;
+          els.piperDiagCopyBtn.textContent = 'Copié !';
+          setTimeout(() => {
+            els.piperDiagCopyBtn.textContent = oldLabel;
+          }, 1500);
+        } catch {
+          window.prompt('Copie le diagnostic ci-dessous :', text);
+        }
+      });
+    }
+
+    if (els.piperDiagClearBtn) {
+      els.piperDiagClearBtn.addEventListener('click', () => {
+        state.piper.diagRuns = [];
+        renderPiperDiagUI();
+      });
+    }
 
     els.voiceToggleBtn.addEventListener('click', () => {
       unlockAudioForSpeech();

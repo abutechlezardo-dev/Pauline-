@@ -1040,3 +1040,68 @@ body {
   font-weight: 500;
 }
 
+/* Temporary Piper Diagnostic Panel */
+.piper-diag-details {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(0, 0, 0, 0.22);
+}
+
+.piper-diag-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text);
+  user-select: none;
+}
+
+.piper-diag-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.piper-diag-pill.warn {
+  background: rgba(229, 83, 83, 0.2);
+  color: #ffb4b4;
+  border-color: rgba(229, 83, 83, 0.45);
+}
+
+.piper-diag-pill.ok {
+  background: rgba(72, 187, 120, 0.18);
+  color: #9ae6b4;
+  border-color: rgba(72, 187, 120, 0.45);
+}
+
+.piper-diag-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 6px;
+}
+
+.piper-diag-box {
+  margin: 0;
+  padding: 8px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.38);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.68rem;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
