@@ -321,7 +321,7 @@
               <div>
                 <span class="field-label">Synthèse vocale de Pauline</span>
                 <p class="field-hint">
-                  Voix française locale Piper (fr_FR-siwis-medium) ou voix du navigateur en secours.
+                  Voix française locale Piper (Siwis) ou voix du navigateur en secours.
                 </p>
               </div>
               <span id="piper-status-pill" class="piper-status-pill">Non téléchargé</span>
@@ -331,6 +331,12 @@
             <select id="voice-engine-select" class="field-input">
               <option value="browser">Voix du navigateur (speechSynthesis)</option>
               <option value="piper" disabled>Piper locale (fr_FR-siwis-medium — à télécharger)</option>
+            </select>
+
+            <label class="field-label" for="piper-voice-select">Modèle Piper (test comparatif)</label>
+            <select id="piper-voice-select" class="field-input">
+              <option value="fr_FR-siwis-medium">fr_FR-siwis-medium (~63 Mo, 22 kHz — défaut)</option>
+              <option value="fr_FR-siwis-low">fr_FR-siwis-low (~28 Mo, 16 kHz — test léger)</option>
             </select>
 
             <div id="piper-progress-wrap" class="piper-progress-wrap hidden" aria-live="polite">
@@ -364,7 +370,18 @@
               <p class="field-hint">
                 Mesures techniques anonymisées (aucun texte ni donnée personnelle). Lance une réponse vocale puis ouvre ce panneau.
               </p>
+              <label class="field-label" for="piper-ab-phrase-select">Protocole de comparaison A/B (5 phrases identiques)</label>
+              <select id="piper-ab-phrase-select" class="field-input">
+                <option value="short">1. Phrase courte (bonjour)</option>
+                <option value="long">2. Phrase longue (souvenir)</option>
+                <option value="question">3. Question expressive</option>
+                <option value="numbers">4. Ponctuation et nombres</option>
+                <option value="paragraph">5. Paragraphe conversationnel</option>
+              </select>
               <div class="piper-diag-actions">
+                <button type="button" id="piper-ab-test-btn" class="ghost-btn mini-btn">
+                  Lire la phrase A/B
+                </button>
                 <button type="button" id="piper-diag-copy-btn" class="ghost-btn mini-btn">
                   Copier le diagnostic
                 </button>

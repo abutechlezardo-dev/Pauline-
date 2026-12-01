@@ -3,10 +3,22 @@
  * and zero-copy Float32Array PCM transfer back to the main thread. No SharedArrayBuffer required.
  */
 
-const PIPER_VOICE_ID = 'fr_FR-siwis-medium';
+const DEFAULT_PIPER_VOICE_ID = 'fr_FR-siwis-medium';
+const ALLOWED_PIPER_VOICE_IDS = ['fr_FR-siwis-medium', 'fr_FR-siwis-low'];
 const PIPER_OPFS_DIR = 'piper';
-const PIPER_MODEL_FILENAME = PIPER_VOICE_ID + '.onnx';
-const PIPER_CONFIG_FILENAME = PIPER_VOICE_ID + '.onnx.json';
+
+function normalizePiperVoiceId(candidate) {
+  return ALLOWED_PIPER_VOICE_IDS.includes(candidate) ? candidate : DEFAULT_PIPER_VOICE_ID;
+}
+
+function getPiperFilenames(voiceId) {
+  const safeId = normalizePiperVoiceId(voiceId);
+  return {
+    voiceId: safeId,
+    modelFilename: safeId + '.onnx',
+    configFilename: safeId + '.onnx.json',
+  };
+}
 
 const ORT_VERSION = '1.20.1';
 const ORT_DIST_BASE = new URL('./vendor/ort/', import.meta.url).href;
@@ -39,6 +51,8 @@ function nowEpochMs() {
 const WORKER_STARTED_AT_EPOCH_MS = nowEpochMs();
 
 const workerState = {
+  activeVoiceId: DEFAULT_PIPER_VOICE_ID,
+  loadedVoiceId: null,
   ortModule: null,
   ortPromise: null,
   ortSession: null,
@@ -248,32 +262,33 @@ async function findOpfsFileHandle(dirHandle, targetName, maxDepth = 3) {
   return null;
 }
 
-async function findOpfsVoiceHandles() {
+async function findOpfsVoiceHandles(voiceId = workerState.activeVoiceId) {
   if (!navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
     return { modelHandle: null, configHandle: null };
   }
+  const { modelFilename, configFilename } = getPiperFilenames(voiceId);
   const root = await navigator.storage.getDirectory();
   let modelHandle = null;
   let configHandle = null;
   try {
     const piperDir = await root.getDirectoryHandle(PIPER_OPFS_DIR);
-    modelHandle = await findOpfsFileHandle(piperDir, PIPER_MODEL_FILENAME, 1);
-    configHandle = await findOpfsFileHandle(piperDir, PIPER_CONFIG_FILENAME, 1);
+    modelHandle = await findOpfsFileHandle(piperDir, modelFilename, 1);
+    configHandle = await findOpfsFileHandle(piperDir, configFilename, 1);
   } catch {
     // Directory not created yet
   }
   if (!modelHandle) {
-    modelHandle = await findOpfsFileHandle(root, PIPER_MODEL_FILENAME, 3);
+    modelHandle = await findOpfsFileHandle(root, modelFilename, 3);
   }
   if (!configHandle) {
-    configHandle = await findOpfsFileHandle(root, PIPER_CONFIG_FILENAME, 3);
+    configHandle = await findOpfsFileHandle(root, configFilename, 3);
   }
   return { modelHandle, configHandle };
 }
 
-async function isPiperModelStoredInOpfs() {
+async function isPiperModelStoredInOpfs(voiceId = workerState.activeVoiceId) {
   try {
-    const { modelHandle, configHandle } = await findOpfsVoiceHandles();
+    const { modelHandle, configHandle } = await findOpfsVoiceHandles(voiceId);
     if (!modelHandle || !configHandle) return false;
     const [modelFile, configFile] = await Promise.all([
       modelHandle.getFile(),
@@ -285,11 +300,23 @@ async function isPiperModelStoredInOpfs() {
   }
 }
 
-async function readPiperAssetsFromOpfs() {
+async function getStoredVoicesMap() {
+  const entries = await Promise.all(
+    ALLOWED_PIPER_VOICE_IDS.map(async (id) => [id, await isPiperModelStoredInOpfs(id)])
+  );
+  const map = {};
+  for (let i = 0; i < entries.length; i += 1) {
+    map[entries[i][0]] = entries[i][1];
+  }
+  return map;
+}
+
+async function readPiperAssetsFromOpfs(voiceId = workerState.activeVoiceId) {
+  const safeId = normalizePiperVoiceId(voiceId);
   try {
-    const { modelHandle, configHandle } = await findOpfsVoiceHandles();
+    const { modelHandle, configHandle } = await findOpfsVoiceHandles(safeId);
     if (!modelHandle || !configHandle) {
-      throw new Error('Modèle ou configuration introuvable dans OPFS.');
+      throw new Error('Modèle ou configuration introuvable dans OPFS (' + safeId + ').');
     }
     const [modelFile, configFile] = await Promise.all([
       modelHandle.getFile(),
@@ -297,7 +324,7 @@ async function readPiperAssetsFromOpfs() {
     ]);
     if (!modelFile || modelFile.size < 1024 * 1024) {
       throw new Error(
-        'Fichier ONNX incomplet dans OPFS (' + (modelFile ? modelFile.size : 0) + ' o).'
+        'Fichier ONNX incomplet dans OPFS (' + safeId + ', ' + (modelFile ? modelFile.size : 0) + ' o).'
       );
     }
     const [modelBuffer, configText] = await Promise.all([
@@ -306,9 +333,10 @@ async function readPiperAssetsFromOpfs() {
     ]);
     const modelConfig = JSON.parse(configText);
     if (!modelConfig || typeof modelConfig !== 'object') {
-      throw new Error('Fichier .onnx.json invalide.');
+      throw new Error('Fichier .onnx.json invalide (' + safeId + ').');
     }
     return {
+      voiceId: safeId,
       modelBytes: new Uint8Array(modelBuffer),
       modelConfig,
     };
@@ -319,19 +347,31 @@ async function readPiperAssetsFromOpfs() {
 
 async function ensureOnnxSessionReady() {
   const ort = await ensureOnnxRuntimeConfigured();
-  if (workerState.ortSession && workerState.modelConfig) {
+  const targetVoiceId = normalizePiperVoiceId(workerState.activeVoiceId);
+  if (
+    workerState.ortSession &&
+    workerState.modelConfig &&
+    workerState.loadedVoiceId === targetVoiceId
+  ) {
     return {
       ort,
       ortSession: workerState.ortSession,
       modelConfig: workerState.modelConfig,
+      voiceId: workerState.loadedVoiceId,
     };
   }
-  if (workerState.ortSessionPromise) return workerState.ortSessionPromise;
+  if (workerState.ortSessionPromise && workerState.loadedVoiceId === targetVoiceId) {
+    return workerState.ortSessionPromise;
+  }
+  if (workerState.loadedVoiceId && workerState.loadedVoiceId !== targetVoiceId) {
+    await resetSessionInternal();
+  }
 
+  workerState.loadedVoiceId = targetVoiceId;
   workerState.ortSessionPromise = (async () => {
     try {
-      const [{ modelBytes, modelConfig }] = await Promise.all([
-        readPiperAssetsFromOpfs(),
+      const [{ modelBytes, modelConfig, voiceId }] = await Promise.all([
+        readPiperAssetsFromOpfs(targetVoiceId),
         ensureRuntimeAssetsPreloaded(),
       ]);
       applyOnnxSingleThreadConfig(ort);
@@ -345,10 +385,12 @@ async function ensureOnnxSessionReady() {
       }
       workerState.ortSession = ortSession;
       workerState.modelConfig = modelConfig;
-      return { ort, ortSession, modelConfig };
+      workerState.loadedVoiceId = voiceId;
+      return { ort, ortSession, modelConfig, voiceId };
     } catch (err) {
       workerState.ortSession = null;
       workerState.ortSessionPromise = null;
+      workerState.loadedVoiceId = null;
       throw err;
     }
   })();
@@ -821,14 +863,20 @@ async function runOnnxForPhonemeIds(phonemeIds, runId, customScales = null, diag
 async function handleWorkerInit(payload) {
   const forceReload = Boolean(payload && payload.forceReload);
   const verifyInference = Boolean(payload && payload.verifyInference);
+  const requestedVoiceId = normalizePiperVoiceId(
+    (payload && payload.voiceId) || workerState.activeVoiceId
+  );
+  const voiceChanged = requestedVoiceId !== workerState.loadedVoiceId;
+  workerState.activeVoiceId = requestedVoiceId;
 
-  if (forceReload) {
+  if (forceReload || voiceChanged) {
     await resetSessionInternal();
   }
 
-  const stored = await isPiperModelStoredInOpfs();
+  const storedVoices = await getStoredVoicesMap();
+  const stored = Boolean(storedVoices[requestedVoiceId]);
   if (!stored) {
-    return { stored: false };
+    return { stored: false, voiceId: requestedVoiceId, storedVoices };
   }
 
   const { modelConfig } = await ensureOnnxSessionReady();
@@ -843,7 +891,7 @@ async function handleWorkerInit(payload) {
   }
 
   const sampleRate = Number(modelConfig?.audio?.sample_rate || 22050);
-  return { stored: true, sampleRate };
+  return { stored: true, voiceId: requestedVoiceId, storedVoices, sampleRate };
 }
 
 async function resetSessionInternal() {
@@ -857,6 +905,7 @@ async function resetSessionInternal() {
   workerState.ortSession = null;
   workerState.ortSessionPromise = null;
   workerState.modelConfig = null;
+  workerState.loadedVoiceId = null;
   invalidatePersistentPhonemizer();
 }
 
@@ -882,6 +931,7 @@ self.addEventListener('message', async (event) => {
         ok: true,
         result: {
           alive: true,
+          voiceId: workerState.loadedVoiceId || workerState.activeVoiceId,
           hasSession: Boolean(workerState.ortSession && workerState.modelConfig),
           hasPhonemizer: Boolean(workerState.persistentPhonemizer),
           sampleRate,

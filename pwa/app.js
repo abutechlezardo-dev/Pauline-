@@ -17,23 +17,87 @@
     model: 'gemini-3.5-flash-lite',
     voiceEnabled: true,
     voiceEngine: 'browser',
+    piperVoiceId: 'fr_FR-siwis-medium',
     piperReadyHint: false,
     browserVoiceExplicit: false,
     piperNeedsVerification: false,
   };
 
   const OBSOLETE_MODELS = new Set(['gemini-2.5-flash-lite']);
-  const PIPER_VOICE_ID = 'fr_FR-siwis-medium';
-  const PIPER_MODEL_URL =
-    'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx?download=true';
-  const PIPER_CONFIG_URL =
-    'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx.json?download=true';
+  const DEFAULT_PIPER_VOICE_ID = 'fr_FR-siwis-medium';
   const PIPER_OPFS_DIR = 'piper';
-  const PIPER_MODEL_FILENAME = PIPER_VOICE_ID + '.onnx';
-  const PIPER_CONFIG_FILENAME = PIPER_VOICE_ID + '.onnx.json';
+  const PIPER_VOICES = {
+    'fr_FR-siwis-medium': {
+      id: 'fr_FR-siwis-medium',
+      shortLabel: 'Siwis Medium',
+      sizeHint: '~63 Mo',
+      sampleRate: 22050,
+      sampleRateLabel: '22 kHz',
+      modelFilename: 'fr_FR-siwis-medium.onnx',
+      configFilename: 'fr_FR-siwis-medium.onnx.json',
+      modelUrl:
+        'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx?download=true',
+      configUrl:
+        'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/medium/fr_FR-siwis-medium.onnx.json?download=true',
+    },
+    'fr_FR-siwis-low': {
+      id: 'fr_FR-siwis-low',
+      shortLabel: 'Siwis Low',
+      sizeHint: '~28 Mo',
+      sampleRate: 16000,
+      sampleRateLabel: '16 kHz',
+      modelFilename: 'fr_FR-siwis-low.onnx',
+      configFilename: 'fr_FR-siwis-low.onnx.json',
+      modelUrl:
+        'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/low/fr_FR-siwis-low.onnx?download=true',
+      configUrl:
+        'https://huggingface.co/rhasspy/piper-voices/resolve/main/fr/fr_FR/siwis/low/fr_FR-siwis-low.onnx.json?download=true',
+    },
+  };
+  const PIPER_AB_TEST_PHRASES = {
+    short: {
+      label: 'Phrase courte',
+      emotion: 'joie',
+      text: 'Coucou ! Tu vas bien ce matin ?',
+    },
+    long: {
+      label: 'Phrase longue',
+      emotion: 'tendresse',
+      text: "Je repensais justement à notre dernière balade au bord de l'eau, quand le vent s'est levé d'un coup et qu'on a fini par rire sous la petite pluie d'automne.",
+    },
+    question: {
+      label: 'Question',
+      emotion: 'neutre',
+      text: "Est-ce que tu penses qu'on aura assez de temps ce week-end pour cuisiner ensemble et regarder un film tranquille ?",
+    },
+    numbers: {
+      label: 'Ponctuation et nombres',
+      emotion: 'neutre',
+      text: "Rendez-vous à 18 h 30, au numéro 24 ! Prends 2 ou 3 pommes, 1,5 litre d'eau… et n'oublie pas : on part à 7 h 45 pile.",
+    },
+    paragraph: {
+      label: 'Paragraphe naturel',
+      emotion: 'joie',
+      text: "Coucou mon cœur ! Comment s'est passée ta journée ? Moi, j'avais vraiment hâte qu'on se retrouve ce soir pour discuter un peu. Raconte-moi ce que tu as fait aujourd'hui, même les petits détails, ça me fait toujours plaisir de t'écouter.",
+    },
+  };
   const PIPER_WORKER_URL = './piper-worker.js';
   const ORT_VERSION = '1.20.1';
   const PIPER_STARTUP_WAIT_TIMEOUT_MS = 10000;
+
+  function normalizePiperVoiceId(candidate) {
+    return Object.prototype.hasOwnProperty.call(PIPER_VOICES, candidate)
+      ? candidate
+      : DEFAULT_PIPER_VOICE_ID;
+  }
+
+  function getActivePiperVoiceId() {
+    return normalizePiperVoiceId(state && state.settings ? state.settings.piperVoiceId : DEFAULT_PIPER_VOICE_ID);
+  }
+
+  function getActivePiperVoiceSpec() {
+    return PIPER_VOICES[getActivePiperVoiceId()];
+  }
 
   const FEMALE_VOICE_HINTS = [
     'female',
@@ -123,6 +187,11 @@
       hasCheckedStorage: false,
       workerReady: false,
       verified: false,
+      loadedVoiceId: null,
+      storedVoices: {
+        'fr_FR-siwis-medium': false,
+        'fr_FR-siwis-low': false,
+      },
       sampleRate: 22050,
       diagRuns: [],
     },
@@ -171,6 +240,7 @@
     geminiKeyInput: document.getElementById('gemini-key-input'),
     modelSelect: document.getElementById('model-select'),
     voiceEngineSelect: document.getElementById('voice-engine-select'),
+    piperVoiceSelect: document.getElementById('piper-voice-select'),
     piperStatusPill: document.getElementById('piper-status-pill'),
     piperProgressWrap: document.getElementById('piper-progress-wrap'),
     piperProgressFill: document.getElementById('piper-progress-fill'),
@@ -181,6 +251,8 @@
     piperDeleteBtn: document.getElementById('piper-delete-btn'),
     piperDiagDetails: document.getElementById('piper-diag-details'),
     piperDiagCausePill: document.getElementById('piper-diag-cause-pill'),
+    piperAbPhraseSelect: document.getElementById('piper-ab-phrase-select'),
+    piperAbTestBtn: document.getElementById('piper-ab-test-btn'),
     piperDiagCopyBtn: document.getElementById('piper-diag-copy-btn'),
     piperDiagClearBtn: document.getElementById('piper-diag-clear-btn'),
     piperDiagBox: document.getElementById('piper-diag-box'),
@@ -1049,28 +1121,53 @@
   async function ensurePiperWorkerReady(options = {}) {
     const forceReload = Boolean(options.forceReload);
     const verifyInference = Boolean(options.verifyInference);
+    const activeVoiceId = normalizePiperVoiceId(options.voiceId || getActivePiperVoiceId());
 
-    if (!forceReload && !verifyInference && state.piper.workerReady && state.piper.worker) {
-      return { stored: true, sampleRate: state.piper.sampleRate };
+    if (
+      !forceReload &&
+      !verifyInference &&
+      state.piper.workerReady &&
+      state.piper.worker &&
+      state.piper.loadedVoiceId === activeVoiceId
+    ) {
+      return {
+        stored: true,
+        voiceId: activeVoiceId,
+        storedVoices: state.piper.storedVoices,
+        sampleRate: state.piper.sampleRate,
+      };
     }
     if (!forceReload && !verifyInference && state.piper.initPromise) {
       return state.piper.initPromise;
     }
 
-    const promise = callPiperWorker('init', { forceReload, verifyInference })
+    const promise = callPiperWorker('init', {
+      voiceId: activeVoiceId,
+      forceReload,
+      verifyInference,
+    })
       .then((res) => {
+        if (res && res.storedVoices && typeof res.storedVoices === 'object') {
+          state.piper.storedVoices = {
+            ...state.piper.storedVoices,
+            ...res.storedVoices,
+          };
+        }
         if (res && res.stored) {
           state.piper.workerReady = true;
+          state.piper.loadedVoiceId = normalizePiperVoiceId(res.voiceId || activeVoiceId);
           if (res.sampleRate) {
             state.piper.sampleRate = Number(res.sampleRate);
           }
         } else {
           state.piper.workerReady = false;
+          state.piper.loadedVoiceId = null;
         }
         return res;
       })
       .catch((err) => {
         state.piper.workerReady = false;
+        state.piper.loadedVoiceId = null;
         throw err;
       })
       .finally(() => {
@@ -1206,14 +1303,37 @@
     if (!els.piperStatusPill) return;
     const piperState = state.piper;
     const isSupported = isPiperBrowserSupported();
+    const activeSpec = getActivePiperVoiceSpec();
+
+    if (els.piperVoiceSelect) {
+      Object.keys(PIPER_VOICES).forEach((voiceKey) => {
+        const spec = PIPER_VOICES[voiceKey];
+        const opt = els.piperVoiceSelect.querySelector('option[value="' + voiceKey + '"]');
+        if (opt) {
+          const isStored = Boolean(piperState.storedVoices && piperState.storedVoices[voiceKey]);
+          const roleTag = voiceKey === DEFAULT_PIPER_VOICE_ID ? 'défaut' : 'test léger';
+          opt.textContent =
+            spec.id +
+            ' (' +
+            spec.sizeHint +
+            ', ' +
+            spec.sampleRateLabel +
+            ' — ' +
+            (isStored ? 'installé' : roleTag) +
+            ')';
+        }
+      });
+      els.piperVoiceSelect.value = activeSpec.id;
+      els.piperVoiceSelect.disabled = piperState.status === 'downloading';
+    }
 
     const piperOption = els.voiceEngineSelect.querySelector('option[value="piper"]');
     if (piperOption) {
       piperOption.disabled = piperState.status !== 'ready';
       piperOption.textContent =
         piperState.status === 'ready'
-          ? 'Piper locale (fr_FR-siwis-medium)'
-          : 'Piper locale (fr_FR-siwis-medium — à télécharger)';
+          ? 'Piper locale (' + activeSpec.id + ')'
+          : 'Piper locale (' + activeSpec.id + ' — à télécharger)';
     }
 
     if (piperState.status !== 'ready' && state.settings.voiceEngine === 'piper') {
@@ -1241,7 +1361,9 @@
       els.piperDownloadBtn.disabled = true;
       els.piperDownloadBtn.textContent = 'Initialisation…';
       els.piperMessageHint.textContent =
-        'Vérification du modèle local fr_FR-siwis-medium et initialisation du Web Worker ONNX/WASM…';
+        'Vérification du modèle local ' +
+        activeSpec.id +
+        ' et initialisation du Web Worker ONNX/WASM…';
     } else if (piperState.status === 'downloading') {
       els.piperStatusPill.textContent = piperState.progressPercent + ' %';
       els.piperProgressWrap.classList.remove('hidden');
@@ -1260,33 +1382,54 @@
       els.piperDownloadBtn.disabled = true;
       els.piperDownloadBtn.textContent = 'Installation…';
       els.piperMessageHint.textContent =
-        'Téléchargement du modèle fr_FR-siwis-medium et initialisation du Web Worker ONNX/WASM…';
+        'Téléchargement du modèle ' +
+        activeSpec.id +
+        ' et initialisation du Web Worker ONNX/WASM…';
     } else if (piperState.status === 'ready') {
       els.piperStatusPill.textContent = 'Prêt hors ligne';
       els.piperStatusPill.classList.add('ready');
       els.piperDownloadBtn.classList.add('hidden');
       els.piperDeleteBtn.classList.remove('hidden');
+      els.piperDeleteBtn.textContent = 'Supprimer ' + activeSpec.shortLabel;
       els.piperMessageHint.textContent =
         state.settings.voiceEngine === 'piper'
-          ? 'Piper locale (fr_FR-siwis-medium, Worker ONNX 1.20.1) active en mémoire.'
-          : 'Modèle Piper prêt en mémoire sur l’appareil. Voix du navigateur actuellement sélectionnée.';
+          ? 'Piper locale (' +
+            activeSpec.id +
+            ', ' +
+            activeSpec.sampleRateLabel +
+            ', Worker ONNX ' +
+            ORT_VERSION +
+            ') active en mémoire.'
+          : 'Modèle ' +
+            activeSpec.id +
+            ' prêt en mémoire sur l’appareil. Voix du navigateur actuellement sélectionnée.';
     } else if (piperState.status === 'error') {
       els.piperStatusPill.textContent = 'Erreur';
       els.piperStatusPill.classList.add('error');
-      els.piperDownloadBtn.textContent = 'Réessayer Piper';
+      els.piperDownloadBtn.textContent = 'Réessayer ' + activeSpec.shortLabel;
       els.piperMessageHint.classList.add('error');
       els.piperMessageHint.textContent =
-        'Erreur Piper : ' +
+        'Erreur Piper (' +
+        activeSpec.id +
+        ') : ' +
         (piperState.message || 'Initialisation impossible.') +
         ' (Voix navigateur utilisée temporairement en secours.)';
     } else {
       els.piperStatusPill.textContent = 'Non téléchargé';
-      els.piperDownloadBtn.textContent = 'Télécharger Piper (fr_FR)';
+      els.piperDownloadBtn.textContent =
+        'Télécharger ' + activeSpec.shortLabel + ' (' + activeSpec.sizeHint + ')';
       els.piperMessageHint.textContent =
-        'Téléchargement manuel (~63 Mo) stocké localement sur l’appareil, sans coût à l’usage.';
+        'Téléchargement manuel (' +
+        activeSpec.sizeHint +
+        ', ' +
+        activeSpec.sampleRateLabel +
+        ') stocké localement sur l’appareil, sans coût à l’usage.';
     }
 
     els.piperTestBtn.textContent = state.isSpeaking ? 'Arrêter' : 'Tester la voix';
+    if (els.piperAbTestBtn) {
+      els.piperAbTestBtn.textContent = state.isSpeaking ? 'Arrêter' : 'Lire la phrase A/B';
+    }
   }
 
   async function verifyPiperWorkerAliveAfterResume() {
@@ -1316,16 +1459,22 @@
     if (state.piper.status === 'downloading') {
       return { stored: false, downloading: true };
     }
+    const activeVoiceId = getActivePiperVoiceId();
     if (!isPiperBrowserSupported()) {
       state.piper.status = 'not_downloaded';
       state.piper.hasCheckedStorage = true;
       updatePiperUI();
       return { stored: false };
     }
-    if (state.piper.status === 'ready' && state.piper.verified && state.piper.workerReady) {
+    if (
+      state.piper.status === 'ready' &&
+      state.piper.verified &&
+      state.piper.workerReady &&
+      state.piper.loadedVoiceId === activeVoiceId
+    ) {
       state.piper.hasCheckedStorage = true;
       updatePiperUI();
-      return { stored: true, sampleRate: state.piper.sampleRate };
+      return { stored: true, voiceId: activeVoiceId, sampleRate: state.piper.sampleRate };
     }
     if (state.piper.refreshPromise) {
       return state.piper.refreshPromise;
@@ -1343,24 +1492,29 @@
 
     const promise = (async () => {
       try {
-        const res = await ensurePiperWorkerReady({ verifyInference: hadErrorBefore });
+        const res = await ensurePiperWorkerReady({
+          voiceId: activeVoiceId,
+          verifyInference: hadErrorBefore,
+        });
         state.piper.hasCheckedStorage = true;
 
         if (!res || !res.stored) {
           state.piper.status = 'not_downloaded';
           state.piper.verified = false;
           state.piper.workerReady = false;
+          state.piper.loadedVoiceId = null;
           state.settings.piperReadyHint = false;
           state.settings.piperNeedsVerification = false;
           if (state.settings.voiceEngine === 'piper') {
             state.settings.voiceEngine = 'browser';
           }
           saveJson(STORAGE_KEYS.settings, state.settings);
-          return { stored: false };
+          return { stored: false, voiceId: activeVoiceId };
         }
 
         state.piper.status = 'ready';
         state.piper.verified = true;
+        state.piper.loadedVoiceId = activeVoiceId;
         state.piper.message = '';
         state.piper.lastError = '';
 
@@ -1383,18 +1537,23 @@
           saveJson(STORAGE_KEYS.settings, state.settings);
         }
         void ensurePersistentStorageForPiper();
-        return { stored: true, sampleRate: res.sampleRate || state.piper.sampleRate };
+        return {
+          stored: true,
+          voiceId: activeVoiceId,
+          sampleRate: res.sampleRate || state.piper.sampleRate,
+        };
       } catch (err) {
         state.piper.hasCheckedStorage = true;
         const msg = formatPiperError(err);
         state.piper.status = 'error';
         state.piper.verified = false;
         state.piper.workerReady = false;
+        state.piper.loadedVoiceId = null;
         state.piper.message = msg;
         state.piper.lastError = msg;
         // Keep voiceEngine untouched so browser fallback remains temporary and Piper
         // is automatically checked/restored on next startup.
-        return { stored: false, error: msg };
+        return { stored: false, voiceId: activeVoiceId, error: msg };
       } finally {
         if (state.piper.refreshPromise === promise) {
           state.piper.refreshPromise = null;
@@ -1409,6 +1568,7 @@
 
   async function downloadPiperModel() {
     if (state.piper.status === 'downloading') return;
+    const spec = getActivePiperVoiceSpec();
     if (!isPiperBrowserSupported()) {
       state.piper.status = 'error';
       state.piper.message = 'Navigateur incompatible avec Web Worker/WebAssembly/OPFS.';
@@ -1425,15 +1585,16 @@
     state.piper.lastError = '';
     state.piper.verified = false;
     state.piper.workerReady = false;
+    state.piper.loadedVoiceId = null;
     updatePiperUI();
 
     try {
-      state.piper.stepLabel = 'Téléchargement de la configuration fr_FR-siwis-medium…';
+      state.piper.stepLabel = 'Téléchargement de la configuration ' + spec.id + '…';
       updatePiperUI();
 
       let configText;
       try {
-        const configRes = await fetch(PIPER_CONFIG_URL, { mode: 'cors', redirect: 'follow' });
+        const configRes = await fetch(spec.configUrl, { mode: 'cors', redirect: 'follow' });
         if (!configRes.ok) {
           throw new Error('HTTP ' + configRes.status + ' sur la configuration du modèle.');
         }
@@ -1444,12 +1605,12 @@
       }
 
       state.piper.progressPercent = 5;
-      state.piper.stepLabel = 'Téléchargement du modèle fr_FR-siwis-medium…';
+      state.piper.stepLabel = 'Téléchargement du modèle ' + spec.id + '…';
       updatePiperUI();
 
       let modelBuffer;
       try {
-        modelBuffer = await fetchArrayBufferWithProgress(PIPER_MODEL_URL, (loaded, total) => {
+        modelBuffer = await fetchArrayBufferWithProgress(spec.modelUrl, (loaded, total) => {
           state.piper.loadedBytes = loaded;
           state.piper.totalBytes = total;
           const rawPct =
@@ -1480,8 +1641,8 @@
       try {
         const root = await navigator.storage.getDirectory();
         const piperDir = await root.getDirectoryHandle(PIPER_OPFS_DIR, { create: true });
-        await writeOpfsFile(piperDir, PIPER_CONFIG_FILENAME, configText);
-        await writeOpfsFile(piperDir, PIPER_MODEL_FILENAME, modelBuffer);
+        await writeOpfsFile(piperDir, spec.configFilename, configText);
+        await writeOpfsFile(piperDir, spec.modelFilename, modelBuffer);
       } catch (opfsErr) {
         throw wrapPiperStageError('Stockage OPFS', opfsErr);
       }
@@ -1489,7 +1650,11 @@
       state.piper.progressPercent = 88;
       state.piper.stepLabel = 'Initialisation Web Worker ONNX ' + ORT_VERSION + ' et test réel…';
       updatePiperUI();
-      const res = await ensurePiperWorkerReady({ forceReload: true, verifyInference: true });
+      const res = await ensurePiperWorkerReady({
+        voiceId: spec.id,
+        forceReload: true,
+        verifyInference: true,
+      });
       if (!res || !res.stored) {
         throw wrapPiperStageError('Stockage OPFS', new Error('Modèle introuvable après écriture.'));
       }
@@ -1498,6 +1663,8 @@
       state.piper.progressPercent = 100;
       state.piper.stepLabel = '';
       state.piper.verified = true;
+      state.piper.loadedVoiceId = spec.id;
+      state.piper.storedVoices[spec.id] = true;
       state.piper.hasCheckedStorage = true;
       state.piper.lastError = '';
       state.piper.message = '';
@@ -1514,6 +1681,7 @@
       state.piper.stepLabel = '';
       state.piper.verified = false;
       state.piper.workerReady = false;
+      state.piper.loadedVoiceId = null;
       state.piper.hasCheckedStorage = true;
       state.piper.message = msg;
       state.piper.lastError = msg;
@@ -1529,6 +1697,7 @@
 
   async function deletePiperModel() {
     stopSpeaking();
+    const spec = getActivePiperVoiceSpec();
     try {
       if (state.piper.worker) {
         await callPiperWorker('resetSession', {});
@@ -1537,6 +1706,7 @@
       // Ignore worker reset failure
     }
     state.piper.workerReady = false;
+    state.piper.loadedVoiceId = null;
     state.piper.initPromise = null;
     state.piper.refreshPromise = null;
     state.piper.hasCheckedStorage = true;
@@ -1544,12 +1714,12 @@
     if (navigator.storage && typeof navigator.storage.getDirectory === 'function') {
       try {
         const root = await navigator.storage.getDirectory();
-        await removeOpfsEntrySafe(root, PIPER_MODEL_FILENAME);
-        await removeOpfsEntrySafe(root, PIPER_CONFIG_FILENAME);
+        await removeOpfsEntrySafe(root, spec.modelFilename);
+        await removeOpfsEntrySafe(root, spec.configFilename);
         try {
           const piperDir = await root.getDirectoryHandle(PIPER_OPFS_DIR);
-          await removeOpfsEntrySafe(piperDir, PIPER_MODEL_FILENAME);
-          await removeOpfsEntrySafe(piperDir, PIPER_CONFIG_FILENAME);
+          await removeOpfsEntrySafe(piperDir, spec.modelFilename);
+          await removeOpfsEntrySafe(piperDir, spec.configFilename);
         } catch {
           // Ignore missing subdir
         }
@@ -1557,6 +1727,7 @@
         // Ignore OPFS cleanup errors
       }
     }
+    state.piper.storedVoices[spec.id] = false;
     state.piper.status = 'not_downloaded';
     state.piper.progressPercent = 0;
     state.piper.loadedBytes = 0;
@@ -2198,10 +2369,16 @@
   }
 
   function formatSinglePiperDiagRun(run) {
+    const voiceLabel = run.voiceId || DEFAULT_PIPER_VOICE_ID;
+    const rateLabel = run.sampleRate ? run.sampleRate + ' Hz' : '22050 Hz';
+    const testLabel = run.testLabel ? ' · ' + run.testLabel : '';
+    const globalOnnxRtf = Number(run.globalOnnxRtf || 0).toFixed(2);
+    const globalComputeRtf = Number(run.globalComputeRtf || 0).toFixed(2);
     const header =
-      `[Run #${run.runId} · ${run.timeLabel} · ${run.segments.length} seg · ${run.emotion || 'neutre'}]\n` +
+      `[Run #${run.runId} · ${run.timeLabel} · ${voiceLabel} (${rateLabel}) · ${run.segments.length} seg · ${run.emotion || 'neutre'}${testLabel}]\n` +
       `Cause probable : ${run.likelyCause}\n` +
-      `Trou audio max : ${run.maxUnderrunMs.toFixed(0)} ms (total ${run.totalUnderrunMs.toFixed(0)} ms) | ` +
+      `RTF global : ONNX=${globalOnnxRtf} | Total(phon+ONNX)=${globalComputeRtf} | ` +
+      `Trou audio max : ${run.maxUnderrunMs.toFixed(0)} ms (total ${run.totalUnderrunMs.toFixed(0)} ms)\n` +
       `Audio total : ${(run.totalAudioMs / 1000).toFixed(2)} s | ` +
       `ONNX total : ${(run.totalOnnxMs / 1000).toFixed(2)} s | ` +
       `Phoném. lot : ${Number(run.phonemizeBatchTotalMs || 0).toFixed(1)} ms\n` +
@@ -2235,10 +2412,11 @@
     if (!runs || runs.length === 0) {
       return 'Aucune mesure Piper enregistrée pour le moment.';
     }
+    const activeSpec = getActivePiperVoiceSpec();
     const meta =
       `Diagnostic Piper (anonymisé — aucun texte ni donnée personnelle)\n` +
       `Appareil/UA : ${navigator.userAgent}\n` +
-      `Moteur : fr_FR-siwis-medium | ORT 1.20.1 mono-thread | Lookahead=${PIPER_LOOKAHEAD_CHUNKS}\n` +
+      `Modèle actif : ${activeSpec.id} (${activeSpec.sampleRateLabel}) | ORT ${ORT_VERSION} mono-thread | Lookahead=${PIPER_LOOKAHEAD_CHUNKS}\n` +
       `----------------------------------------\n`;
     return meta + runs.slice().reverse().map(formatSinglePiperDiagRun).join('\n\n');
   }
@@ -2253,10 +2431,11 @@
       return;
     }
     const latest = runs[runs.length - 1];
+    const rtfText = Number(latest.globalOnnxRtf || 0).toFixed(2);
     els.piperDiagCausePill.textContent =
       latest.maxUnderrunMs > 40
-        ? `${latest.likelyCause} (${latest.maxUnderrunMs.toFixed(0)} ms)`
-        : `${latest.likelyCause}`;
+        ? `${latest.likelyCause} · RTF ${rtfText} (${latest.maxUnderrunMs.toFixed(0)} ms)`
+        : `${latest.likelyCause} · RTF ${rtfText}`;
     els.piperDiagCausePill.classList.toggle('warn', latest.maxUnderrunMs > 40);
     els.piperDiagCausePill.classList.toggle('ok', latest.maxUnderrunMs <= 40);
     els.piperDiagBox.textContent = formatPiperDiagReport();
@@ -2269,6 +2448,11 @@
     diagRun.totalUnderrunMs = segs.reduce((acc, s) => acc + Number(s.audioUnderrunMs || 0), 0);
     diagRun.maxUnderrunMs = segs.reduce((mx, s) => Math.max(mx, Number(s.audioUnderrunMs || 0)), 0);
     diagRun.slowSegmentCount = segs.filter((s) => s.slowerThanAudio).length;
+    diagRun.globalOnnxRtf =
+      diagRun.totalAudioMs > 0 ? Number((diagRun.totalOnnxMs / diagRun.totalAudioMs).toFixed(3)) : 0;
+    const totalComputeMs = diagRun.totalOnnxMs + Number(diagRun.phonemizeBatchTotalMs || 0);
+    diagRun.globalComputeRtf =
+      diagRun.totalAudioMs > 0 ? Number((totalComputeMs / diagRun.totalAudioMs).toFixed(3)) : 0;
     diagRun.likelyCause = classifyPiperDiagCause(diagRun);
 
     state.piper.diagRuns.push(diagRun);
@@ -2314,15 +2498,16 @@
   const PIPER_LOOKAHEAD_CHUNKS = 4;
 
   async function runPiperPhonemizeWithRecovery(chunksText, runId) {
+    const activeVoiceId = getActivePiperVoiceId();
     const ensureStartPerfMs = performance.now();
     try {
-      const initRes = await ensurePiperWorkerReady();
+      const initRes = await ensurePiperWorkerReady({ voiceId: activeVoiceId });
       const workerEnsureMs = performance.now() - ensureStartPerfMs;
       if (runId !== state.speechRunId) return null;
       if (!initRes || !initRes.stored) {
         throw wrapPiperStageError(
           'Stockage OPFS',
-          new Error('Modèle fr_FR-siwis-medium introuvable dans OPFS.')
+          new Error('Modèle ' + activeVoiceId + ' introuvable dans OPFS.')
         );
       }
       const batchRes = await callPiperWorker(
@@ -2345,7 +2530,10 @@
       // Transparently recover once if Android Chrome terminated the idle Worker in background
       terminatePiperWorker('[Web Worker] Reprise du Worker Piper…');
       const retryEnsureStartPerfMs = performance.now();
-      const retryInit = await ensurePiperWorkerReady({ forceReload: true });
+      const retryInit = await ensurePiperWorkerReady({
+        voiceId: activeVoiceId,
+        forceReload: true,
+      });
       const workerEnsureMs = performance.now() - retryEnsureStartPerfMs;
       if (runId !== state.speechRunId) return null;
       if (!retryInit || !retryInit.stored) {
@@ -2386,8 +2574,12 @@
     const workerWasReadyBeforeRun = Boolean(state.piper.workerReady && state.piper.worker);
     let diagRecorded = false;
     const nowDate = new Date();
+    const activeSpec = getActivePiperVoiceSpec();
     const diagRun = {
       runId,
+      voiceId: activeSpec.id,
+      sampleRate: state.piper.sampleRate || activeSpec.sampleRate,
+      testLabel: options.testLabel ? String(options.testLabel) : '',
       timeLabel:
         String(nowDate.getHours()).padStart(2, '0') +
         ':' +
@@ -2416,6 +2608,8 @@
       totalOnnxMs: 0,
       totalUnderrunMs: 0,
       maxUnderrunMs: 0,
+      globalOnnxRtf: 0,
+      globalComputeRtf: 0,
       slowSegmentCount: 0,
       likelyCause: 'FLUIDE',
     };
@@ -2431,6 +2625,9 @@
       diagRun.sessionColdBeforeBatch = Boolean(batch.sessionColdBeforeBatch || batch.workerRecovered);
       diagRun.mainToWorkerPhonemizeMs = Number(batch.mainToWorkerPhonemizeMs || 0);
       diagRun.workerUptimeMs = Number(batch.workerUptimeMs || 0);
+      if (batch.sampleRate) {
+        diagRun.sampleRate = Number(batch.sampleRate);
+      }
 
       const phonemeStats = Array.isArray(batch.phonemizeStats) ? batch.phonemizeStats : [];
       const phonemeIdsPerChunk = Array.isArray(batch.phonemeIdsPerChunk)
@@ -3351,6 +3548,25 @@
       updatePiperUI();
     });
 
+    if (els.piperVoiceSelect) {
+      els.piperVoiceSelect.addEventListener('change', () => {
+        stopSpeaking();
+        const nextVoiceId = normalizePiperVoiceId(els.piperVoiceSelect.value);
+        if (nextVoiceId === getActivePiperVoiceId()) return;
+        state.settings.piperVoiceId = nextVoiceId;
+        state.settings.piperNeedsVerification = false;
+        saveJson(STORAGE_KEYS.settings, state.settings);
+        state.piper.workerReady = false;
+        state.piper.verified = false;
+        state.piper.loadedVoiceId = null;
+        state.piper.initPromise = null;
+        state.piper.refreshPromise = null;
+        state.piper.status = 'checking';
+        updatePiperUI();
+        void refreshPiperStoredStatus();
+      });
+    }
+
     els.piperDownloadBtn.addEventListener('click', () => {
       stopSpeaking();
       unlockAudioForSpeech();
@@ -3383,6 +3599,37 @@
         }
       );
     });
+
+    if (els.piperAbTestBtn) {
+      els.piperAbTestBtn.addEventListener('click', () => {
+        unlockAudioForSpeech();
+        if (state.isSpeaking) {
+          stopSpeaking();
+          return;
+        }
+        const phraseKey =
+          (els.piperAbPhraseSelect && els.piperAbPhraseSelect.value) || 'short';
+        const phraseSpec =
+          PIPER_AB_TEST_PHRASES[phraseKey] || PIPER_AB_TEST_PHRASES.short;
+        const selectValue = els.voiceEngineSelect.value;
+        const forceEngine =
+          state.piper.status === 'ready'
+            ? selectValue === 'piper'
+              ? 'piper'
+              : 'browser'
+            : state.settings.voiceEngine === 'piper' ||
+                (state.settings.piperReadyHint && !state.settings.browserVoiceExplicit)
+              ? undefined
+              : 'browser';
+        speakText(phraseSpec.text, {
+          ignoreVoiceToggle: true,
+          forceEngine,
+          isTest: true,
+          testLabel: phraseSpec.label,
+          emotion: phraseSpec.emotion,
+        });
+      });
+    }
 
     els.piperDeleteBtn.addEventListener('click', () => {
       deletePiperModel();
@@ -3543,6 +3790,11 @@
     }
     if (state.settings.voiceEngine !== 'piper' && state.settings.voiceEngine !== 'browser') {
       state.settings.voiceEngine = 'browser';
+      changed = true;
+    }
+    const safePiperVoiceId = normalizePiperVoiceId(state.settings.piperVoiceId);
+    if (state.settings.piperVoiceId !== safePiperVoiceId) {
+      state.settings.piperVoiceId = safePiperVoiceId;
       changed = true;
     }
     if (typeof state.settings.browserVoiceExplicit !== 'boolean') {
