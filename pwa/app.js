@@ -183,7 +183,9 @@
       workerMsgId: 0,
       workerPending: new Map(),
       initPromise: null,
+      initVoiceId: null,
       refreshPromise: null,
+      refreshSeq: 0,
       hasCheckedStorage: false,
       workerReady: false,
       verified: false,
@@ -1137,13 +1139,22 @@
         sampleRate: state.piper.sampleRate,
       };
     }
-    if (!forceReload && !verifyInference && state.piper.initPromise) {
+    if (
+      !forceReload &&
+      !verifyInference &&
+      state.piper.initPromise &&
+      state.piper.initVoiceId === activeVoiceId
+    ) {
       return state.piper.initPromise;
     }
 
+    const shouldForceReload =
+      forceReload ||
+      (Boolean(state.piper.loadedVoiceId) && state.piper.loadedVoiceId !== activeVoiceId);
+
     const promise = callPiperWorker('init', {
       voiceId: activeVoiceId,
-      forceReload,
+      forceReload: shouldForceReload,
       verifyInference,
     })
       .then((res) => {
@@ -1153,9 +1164,13 @@
             ...res.storedVoices,
           };
         }
+        const resolvedVoiceId = normalizePiperVoiceId((res && res.voiceId) || activeVoiceId);
+        if (resolvedVoiceId !== getActivePiperVoiceId()) {
+          return res;
+        }
         if (res && res.stored) {
           state.piper.workerReady = true;
-          state.piper.loadedVoiceId = normalizePiperVoiceId(res.voiceId || activeVoiceId);
+          state.piper.loadedVoiceId = resolvedVoiceId;
           if (res.sampleRate) {
             state.piper.sampleRate = Number(res.sampleRate);
           }
@@ -1166,17 +1181,21 @@
         return res;
       })
       .catch((err) => {
-        state.piper.workerReady = false;
-        state.piper.loadedVoiceId = null;
+        if (activeVoiceId === getActivePiperVoiceId()) {
+          state.piper.workerReady = false;
+          state.piper.loadedVoiceId = null;
+        }
         throw err;
       })
       .finally(() => {
         if (state.piper.initPromise === promise) {
           state.piper.initPromise = null;
+          state.piper.initVoiceId = null;
         }
       });
 
     state.piper.initPromise = promise;
+    state.piper.initVoiceId = activeVoiceId;
     return promise;
   }
 
@@ -1312,7 +1331,7 @@
         if (opt) {
           const isStored = Boolean(piperState.storedVoices && piperState.storedVoices[voiceKey]);
           const roleTag = voiceKey === DEFAULT_PIPER_VOICE_ID ? 'défaut' : 'test léger';
-          opt.textContent =
+          const nextLabel =
             spec.id +
             ' (' +
             spec.sizeHint +
@@ -1321,25 +1340,35 @@
             ' — ' +
             (isStored ? 'installé' : roleTag) +
             ')';
+          if (opt.textContent !== nextLabel) {
+            opt.textContent = nextLabel;
+          }
         }
       });
-      els.piperVoiceSelect.value = activeSpec.id;
+      if (els.piperVoiceSelect.value !== activeSpec.id) {
+        els.piperVoiceSelect.value = activeSpec.id;
+      }
       els.piperVoiceSelect.disabled = piperState.status === 'downloading';
     }
 
     const piperOption = els.voiceEngineSelect.querySelector('option[value="piper"]');
     if (piperOption) {
       piperOption.disabled = piperState.status !== 'ready';
-      piperOption.textContent =
+      const nextEngineLabel =
         piperState.status === 'ready'
           ? 'Piper locale (' + activeSpec.id + ')'
           : 'Piper locale (' + activeSpec.id + ' — à télécharger)';
+      if (piperOption.textContent !== nextEngineLabel) {
+        piperOption.textContent = nextEngineLabel;
+      }
     }
 
-    if (piperState.status !== 'ready' && state.settings.voiceEngine === 'piper') {
-      els.voiceEngineSelect.value = 'browser';
-    } else {
-      els.voiceEngineSelect.value = state.settings.voiceEngine || 'browser';
+    const targetEngineValue =
+      piperState.status !== 'ready' && state.settings.voiceEngine === 'piper'
+        ? 'browser'
+        : state.settings.voiceEngine || 'browser';
+    if (els.voiceEngineSelect.value !== targetEngineValue) {
+      els.voiceEngineSelect.value = targetEngineValue;
     }
 
     els.piperStatusPill.classList.remove('ready', 'error');
@@ -1455,11 +1484,12 @@
     }
   }
 
-  async function refreshPiperStoredStatus() {
+  async function refreshPiperStoredStatus(options = {}) {
     if (state.piper.status === 'downloading') {
       return { stored: false, downloading: true };
     }
     const activeVoiceId = getActivePiperVoiceId();
+    const forceReload = Boolean(options && options.forceReload);
     if (!isPiperBrowserSupported()) {
       state.piper.status = 'not_downloaded';
       state.piper.hasCheckedStorage = true;
@@ -1467,6 +1497,7 @@
       return { stored: false };
     }
     if (
+      !forceReload &&
       state.piper.status === 'ready' &&
       state.piper.verified &&
       state.piper.workerReady &&
@@ -1476,10 +1507,11 @@
       updatePiperUI();
       return { stored: true, voiceId: activeVoiceId, sampleRate: state.piper.sampleRate };
     }
-    if (state.piper.refreshPromise) {
+    if (!forceReload && state.piper.refreshPromise) {
       return state.piper.refreshPromise;
     }
 
+    const mySeq = (state.piper.refreshSeq = (state.piper.refreshSeq || 0) + 1);
     const hadErrorBefore =
       state.piper.status === 'error' || Boolean(state.settings.piperNeedsVerification);
     if (
@@ -1494,8 +1526,12 @@
       try {
         const res = await ensurePiperWorkerReady({
           voiceId: activeVoiceId,
+          forceReload,
           verifyInference: hadErrorBefore,
         });
+        if (mySeq !== state.piper.refreshSeq || activeVoiceId !== getActivePiperVoiceId()) {
+          return { stored: false, stale: true, voiceId: activeVoiceId };
+        }
         state.piper.hasCheckedStorage = true;
 
         if (!res || !res.stored) {
@@ -1543,6 +1579,9 @@
           sampleRate: res.sampleRate || state.piper.sampleRate,
         };
       } catch (err) {
+        if (mySeq !== state.piper.refreshSeq || activeVoiceId !== getActivePiperVoiceId()) {
+          return { stored: false, stale: true, voiceId: activeVoiceId };
+        }
         state.piper.hasCheckedStorage = true;
         const msg = formatPiperError(err);
         state.piper.status = 'error';
@@ -1558,7 +1597,9 @@
         if (state.piper.refreshPromise === promise) {
           state.piper.refreshPromise = null;
         }
-        updatePiperUI();
+        if (mySeq === state.piper.refreshSeq && activeVoiceId === getActivePiperVoiceId()) {
+          updatePiperUI();
+        }
       }
     })();
 
@@ -3532,7 +3573,6 @@
     els.headerAvatarBtn.addEventListener('click', () => switchTab('profile'));
 
     els.voiceEngineSelect.addEventListener('change', () => {
-      stopSpeaking();
       const chosen = els.voiceEngineSelect.value;
       if (chosen === 'piper' && state.piper.status === 'ready') {
         state.settings.voiceEngine = 'piper';
@@ -3545,25 +3585,26 @@
         els.voiceEngineSelect.value = 'browser';
       }
       saveJson(STORAGE_KEYS.settings, state.settings);
-      updatePiperUI();
+      stopSpeaking();
     });
 
     if (els.piperVoiceSelect) {
       els.piperVoiceSelect.addEventListener('change', () => {
-        stopSpeaking();
         const nextVoiceId = normalizePiperVoiceId(els.piperVoiceSelect.value);
         if (nextVoiceId === getActivePiperVoiceId()) return;
         state.settings.piperVoiceId = nextVoiceId;
         state.settings.piperNeedsVerification = false;
         saveJson(STORAGE_KEYS.settings, state.settings);
+        state.piper.refreshSeq = (state.piper.refreshSeq || 0) + 1;
         state.piper.workerReady = false;
         state.piper.verified = false;
         state.piper.loadedVoiceId = null;
         state.piper.initPromise = null;
+        state.piper.initVoiceId = null;
         state.piper.refreshPromise = null;
         state.piper.status = 'checking';
-        updatePiperUI();
-        void refreshPiperStoredStatus();
+        stopSpeaking();
+        void refreshPiperStoredStatus({ forceReload: true });
       });
     }
 
@@ -3723,12 +3764,26 @@
 
     els.addMemoryBtn.addEventListener('click', () => openMemoryDialog(null));
 
+    els.settingsForm.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && event.target && event.target.tagName === 'SELECT') {
+        event.preventDefault();
+      }
+    });
+
     els.settingsForm.addEventListener('submit', (event) => {
       event.preventDefault();
       const prevEngine = state.settings.voiceEngine;
+      const prevVoiceId = getActivePiperVoiceId();
       state.settings.userName = els.prenomInput.value.trim();
       state.settings.apiKey = els.geminiKeyInput.value.trim();
       state.settings.model = els.modelSelect.value;
+      if (els.piperVoiceSelect) {
+        const selectedVoiceId = normalizePiperVoiceId(els.piperVoiceSelect.value);
+        if (selectedVoiceId !== prevVoiceId) {
+          state.settings.piperVoiceId = selectedVoiceId;
+          state.settings.piperNeedsVerification = false;
+        }
+      }
       if (state.piper.status === 'ready') {
         if (els.voiceEngineSelect.value === 'piper') {
           state.settings.voiceEngine = 'piper';
@@ -3738,10 +3793,21 @@
           state.settings.browserVoiceExplicit = true;
         }
       }
-      if (state.settings.voiceEngine !== prevEngine) {
+      if (state.settings.voiceEngine !== prevEngine || state.settings.piperVoiceId !== prevVoiceId) {
         stopSpeaking();
       }
       saveJson(STORAGE_KEYS.settings, state.settings);
+      if (state.settings.piperVoiceId !== prevVoiceId) {
+        state.piper.refreshSeq = (state.piper.refreshSeq || 0) + 1;
+        state.piper.workerReady = false;
+        state.piper.verified = false;
+        state.piper.loadedVoiceId = null;
+        state.piper.initPromise = null;
+        state.piper.initVoiceId = null;
+        state.piper.refreshPromise = null;
+        state.piper.status = 'checking';
+        void refreshPiperStoredStatus({ forceReload: true });
+      }
       updateApiKeyBanner();
       updatePiperUI();
       closeModal(els.settingsModal);
