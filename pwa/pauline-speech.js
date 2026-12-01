@@ -429,85 +429,85 @@
       pauseFactor: 1.0,
     },
     tendresse: {
-      lengthScale: 1.08,
-      noiseScale: 0.61,
-      noiseW: 0.86,
-      rate: 0.985,
-      highShelfDb: -1.5,
-      gain: 0.96,
-      pauseFactor: 1.25,
+      lengthScale: 1.05,
+      noiseScale: 0.62,
+      noiseW: 0.85,
+      rate: 0.992,
+      highShelfDb: -1.1,
+      gain: 0.97,
+      pauseFactor: 1.12,
     },
     amour: {
-      lengthScale: 1.09,
-      noiseScale: 0.62,
-      noiseW: 0.87,
-      rate: 0.985,
-      highShelfDb: -1.3,
-      gain: 0.97,
-      pauseFactor: 1.25,
+      lengthScale: 1.05,
+      noiseScale: 0.63,
+      noiseW: 0.85,
+      rate: 0.992,
+      highShelfDb: -0.9,
+      gain: 0.98,
+      pauseFactor: 1.12,
     },
     joie: {
-      lengthScale: 0.93,
-      noiseScale: 0.72,
-      noiseW: 0.90,
-      rate: 1.015,
-      highShelfDb: 1.5,
-      gain: 1.02,
-      pauseFactor: 0.85,
-    },
-    rire: {
-      lengthScale: 0.91,
-      noiseScale: 0.74,
-      noiseW: 0.92,
-      rate: 1.02,
-      highShelfDb: 1.8,
-      gain: 1.03,
-      pauseFactor: 0.80,
-    },
-    surprise: {
-      lengthScale: 0.92,
-      noiseScale: 0.75,
-      noiseW: 0.92,
-      rate: 1.018,
-      highShelfDb: 1.6,
-      gain: 1.04,
-      pauseFactor: 0.88,
-    },
-    tristesse: {
-      lengthScale: 1.15,
-      noiseScale: 0.56,
-      noiseW: 0.80,
-      rate: 0.978,
-      highShelfDb: -2.2,
-      gain: 0.92,
-      pauseFactor: 1.4,
-    },
-    inquietude: {
-      lengthScale: 1.07,
-      noiseScale: 0.64,
-      noiseW: 0.88,
-      rate: 0.988,
-      highShelfDb: -1.0,
-      gain: 0.95,
-      pauseFactor: 1.2,
-    },
-    contrariete: {
       lengthScale: 0.95,
       noiseScale: 0.70,
-      noiseW: 0.76,
-      rate: 1.008,
+      noiseW: 0.86,
+      rate: 1.01,
       highShelfDb: 1.2,
+      gain: 1.02,
+      pauseFactor: 0.90,
+    },
+    rire: {
+      lengthScale: 0.94,
+      noiseScale: 0.71,
+      noiseW: 0.88,
+      rate: 1.012,
+      highShelfDb: 1.4,
       gain: 1.03,
-      pauseFactor: 0.82,
+      pauseFactor: 0.86,
+    },
+    surprise: {
+      lengthScale: 0.95,
+      noiseScale: 0.72,
+      noiseW: 0.88,
+      rate: 1.01,
+      highShelfDb: 1.3,
+      gain: 1.03,
+      pauseFactor: 0.92,
+    },
+    tristesse: {
+      lengthScale: 1.09,
+      noiseScale: 0.58,
+      noiseW: 0.80,
+      rate: 0.985,
+      highShelfDb: -1.8,
+      gain: 0.94,
+      pauseFactor: 1.18,
+    },
+    inquietude: {
+      lengthScale: 1.04,
+      noiseScale: 0.64,
+      noiseW: 0.85,
+      rate: 0.992,
+      highShelfDb: -0.8,
+      gain: 0.96,
+      pauseFactor: 1.12,
+    },
+    contrariete: {
+      lengthScale: 0.96,
+      noiseScale: 0.69,
+      noiseW: 0.78,
+      rate: 1.005,
+      highShelfDb: 1.0,
+      gain: 1.02,
+      pauseFactor: 0.90,
     },
     colere: {
-      lengthScale: 0.90,
-      noiseScale: 0.76,
-      noiseW: 0.74,
-      rate: 1.015,
-      highShelfDb: 2.2,
-      gain: 1.08,
-      pauseFactor: 0.72,
+      lengthScale: 0.93,
+      noiseScale: 0.73,
+      noiseW: 0.76,
+      rate: 1.01,
+      highShelfDb: 1.8,
+      gain: 1.06,
+      pauseFactor: 0.85,
     },
   };
 
@@ -590,53 +590,54 @@
     let terminalRateDelta = 0;
     let gainMul = 1.0;
     let shelfDelta = 0;
-    let basePauseMs = 240;
+    let basePauseMs = 155;
 
     if (kind === 'question') {
-      lengthMul = 0.96;
-      noiseScaleMul = 1.04;
-      noiseWMul = 1.07;
-      rateDelta = 0.008;
-      terminalRateDelta = 0.036;
-      basePauseMs = 250;
-    } else if (kind === 'exclamation') {
-      lengthMul = 0.94;
-      noiseScaleMul = 1.08;
-      noiseWMul = 1.06;
-      rateDelta = 0.012;
-      terminalRateDelta = 0.01;
-      gainMul = 1.04;
-      shelfDelta = 0.8;
-      basePauseMs = 230;
-    } else if (kind === 'ellipsis') {
-      lengthMul = 1.07;
-      noiseScaleMul = 0.95;
+      lengthMul = 0.98;
+      noiseScaleMul = 1.03;
       noiseWMul = 1.04;
-      rateDelta = -0.01;
-      terminalRateDelta = -0.03;
-      gainMul = 0.94;
-      basePauseMs = 360;
+      rateDelta = 0.004;
+      terminalRateDelta = 0.048;
+      shelfDelta = 0.45;
+      basePauseMs = 175;
+    } else if (kind === 'exclamation') {
+      lengthMul = 0.96;
+      noiseScaleMul = 1.05;
+      noiseWMul = 1.04;
+      rateDelta = 0.008;
+      terminalRateDelta = 0.015;
+      gainMul = 1.04;
+      shelfDelta = 0.7;
+      basePauseMs = 145;
+    } else if (kind === 'ellipsis') {
+      lengthMul = 1.04;
+      noiseScaleMul = 0.96;
+      noiseWMul = 1.02;
+      rateDelta = -0.008;
+      terminalRateDelta = -0.028;
+      gainMul = 0.95;
+      basePauseMs = 255;
     } else if (kind === 'clause') {
       lengthMul = 1.0;
       noiseScaleMul = 1.0;
       noiseWMul = 1.0;
       rateDelta = 0;
       terminalRateDelta = 0;
-      basePauseMs = 125;
+      basePauseMs = 75;
     } else {
       // statement
-      lengthMul = 1.01;
-      noiseScaleMul = 0.99;
-      noiseWMul = 0.99;
+      lengthMul = 1.0;
+      noiseScaleMul = 1.0;
+      noiseWMul = 1.0;
       rateDelta = 0;
-      terminalRateDelta = -0.022;
-      basePauseMs = 260;
+      terminalRateDelta = -0.024;
+      basePauseMs = 155;
     }
 
-    // Interjections very short ("Ah bon ?", "Oh !", "Vraiment ?") get crisp reactivity
+    // Interjections very short ("Ah bon ?", "Oh !", "Vraiment ?") get crisp reactivity without rushing
     const cleanLen = text.length;
     if (cleanLen <= 18 && (kind === 'question' || kind === 'exclamation')) {
-      lengthMul *= 0.95;
+      lengthMul *= 0.97;
       basePauseMs = Math.round(basePauseMs * 0.82);
     }
 
@@ -644,18 +645,18 @@
 
     return {
       scales: {
-        noiseScale: Number(clamp(emotionProfile.noiseScale * noiseScaleMul, 0.45, 0.85).toFixed(3)),
-        lengthScale: Number(clamp(emotionProfile.lengthScale * lengthMul, 0.82, 1.24).toFixed(3)),
-        noiseW: Number(clamp(emotionProfile.noiseW * noiseWMul, 0.55, 1.02).toFixed(3)),
+        noiseScale: Number(clamp(emotionProfile.noiseScale * noiseScaleMul, 0.52, 0.78).toFixed(3)),
+        lengthScale: Number(clamp(emotionProfile.lengthScale * lengthMul, 0.88, 1.14).toFixed(3)),
+        noiseW: Number(clamp(emotionProfile.noiseW * noiseWMul, 0.65, 0.94).toFixed(3)),
       },
       audioProfile: {
         kind,
-        baseRate: Number(clamp(emotionProfile.rate + rateDelta, 0.955, 1.04).toFixed(4)),
-        terminalRateDelta: Number(clamp(terminalRateDelta, -0.04, 0.045).toFixed(4)),
-        highShelfDb: Number(clamp(emotionProfile.highShelfDb + shelfDelta, -3.0, 3.0).toFixed(2)),
-        gain: Number(clamp(emotionProfile.gain * gainMul, 0.85, 1.14).toFixed(3)),
+        baseRate: Number(clamp(emotionProfile.rate + rateDelta, 0.975, 1.025).toFixed(4)),
+        terminalRateDelta: Number(clamp(terminalRateDelta, -0.035, 0.055).toFixed(4)),
+        highShelfDb: Number(clamp(emotionProfile.highShelfDb + shelfDelta, -2.5, 2.5).toFixed(2)),
+        gain: Number(clamp(emotionProfile.gain * gainMul, 0.88, 1.12).toFixed(3)),
       },
-      pauseAfterMs: isLast ? 0 : Math.round(clamp(basePauseMs * emotionProfile.pauseFactor, 90, 520)),
+      pauseAfterMs: isLast ? 0 : Math.round(clamp(basePauseMs * emotionProfile.pauseFactor, 55, 320)),
     };
   }
 
@@ -673,7 +674,9 @@
     for (let i = 0; i < rawSentences.length; i += 1) {
       const sentence = rawSentences[i];
       const sentenceKind = detectSentenceKind(sentence);
-      const splitParts = splitClauseAtNaturalBoundary(sentence, 155).filter((c) =>
+      // Keep questions intact longer so eSpeak + Siwis preserve natural interrogative intonation
+      const maxClauseChars = sentenceKind === 'question' ? 185 : 160;
+      const splitParts = splitClauseAtNaturalBoundary(sentence, maxClauseChars).filter((c) =>
         /[\p{L}\p{N}]/u.test(c)
       );
       for (let j = 0; j < splitParts.length; j += 1) {
@@ -686,17 +689,21 @@
 
     if (pieces.length === 0) return [];
 
-    // Only merge tiny consecutive fragments when BOTH have identical statement/clause intent
-    // so questions ("?"), exclamations ("!"), and ellipses ("…") NEVER flatten into one tone!
+    // Keep the very first chunk snappy for fast time-to-first-audio (only merge if ultra-short < 28 chars).
+    // Merge following consecutive 'statement' chunks up to 160 chars to avoid choppiness and excess ONNX calls,
+    // while keeping questions ("?"), exclamations ("!"), and ellipses ("…") distinct for prosody.
     const merged = [];
     for (let i = 0; i < pieces.length; i += 1) {
       const cur = pieces[i];
       const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+      const isFirstSegment = merged.length === 1;
+      const maxMergeChars = isFirstSegment ? 90 : 160;
       const canMerge =
         prev &&
         prev.kind === 'statement' &&
         cur.kind === 'statement' &&
-        prev.text.length + 1 + cur.text.length <= 130;
+        (!isFirstSegment || prev.text.length < 28) &&
+        prev.text.length + 1 + cur.text.length <= maxMergeChars;
 
       if (canMerge) {
         prev.text = prev.text + ' ' + cur.text;

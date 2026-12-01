@@ -31,7 +31,9 @@ const workerState = {
   phonemizeWasmBytes: null,
   phonemizeDataBuffer: null,
   assetsPreloadPromise: null,
-  warmPhonemizerPromise: null,
+  persistentPhonemizer: null,
+  persistentPhonemizerPromise: null,
+  phonemizeQueue: Promise.resolve(),
   onnxQueue: Promise.resolve(),
   cancelledRunIds: new Set(),
 };
@@ -162,9 +164,6 @@ async function ensureRuntimeAssetsPreloaded() {
       const [phonemizeWasmBuf, phonemizeDataBuf] = await Promise.all([
         fetchValidatedAsset(PIPER_PHONEMIZE_WASM, 'wasm'),
         fetchValidatedAsset(PIPER_PHONEMIZE_DATA, 'data'),
-        fetchValidatedAsset(ORT_ESM_URL, 'js'),
-        fetchValidatedAsset(ORT_WASM_MJS_URL, 'js'),
-        fetchValidatedAsset(ORT_WASM_BIN_URL, 'wasm'),
         loadPiperPhonemizerFactory(),
       ]);
       workerState.phonemizeWasmBytes = new Uint8Array(phonemizeWasmBuf);
@@ -338,12 +337,13 @@ async function ensureOnnxSessionReady() {
   return workerState.ortSessionPromise;
 }
 
-async function createWarmPhonemizerSlot() {
+async function createPhonemizerInstance() {
   await ensureRuntimeAssetsPreloaded();
   const createPhonemizer = await loadPiperPhonemizerFactory();
   const collector = { lines: [], errors: [] };
 
   const moduleOptions = {
+    noExitRuntime: true,
     locateFile: (path) => {
       if (!path) return path;
       if (path.endsWith('.wasm')) return PIPER_PHONEMIZE_WASM;
@@ -378,26 +378,36 @@ async function createWarmPhonemizerSlot() {
   return { instance, collector };
 }
 
-function schedulePrewarmPhonemizer() {
-  if (workerState.warmPhonemizerPromise) return workerState.warmPhonemizerPromise;
-  workerState.warmPhonemizerPromise = createWarmPhonemizerSlot().catch(() => {
-    workerState.warmPhonemizerPromise = null;
-    return null;
-  });
-  return workerState.warmPhonemizerPromise;
+function invalidatePersistentPhonemizer() {
+  workerState.persistentPhonemizer = null;
+  workerState.persistentPhonemizerPromise = null;
 }
 
-async function acquireWarmPhonemizerSlot() {
-  let slot = null;
-  if (workerState.warmPhonemizerPromise) {
-    const pending = workerState.warmPhonemizerPromise;
-    workerState.warmPhonemizerPromise = null;
-    slot = await pending;
+async function ensurePersistentPhonemizer() {
+  if (workerState.persistentPhonemizer) {
+    return workerState.persistentPhonemizer;
   }
-  if (!slot) {
-    slot = await createWarmPhonemizerSlot();
+  if (workerState.persistentPhonemizerPromise) {
+    return workerState.persistentPhonemizerPromise;
   }
-  return slot;
+
+  workerState.persistentPhonemizerPromise = createPhonemizerInstance()
+    .then((slot) => {
+      workerState.persistentPhonemizer = slot;
+      return slot;
+    })
+    .catch((err) => {
+      invalidatePersistentPhonemizer();
+      throw err;
+    });
+
+  return workerState.persistentPhonemizerPromise;
+}
+
+function enqueuePhonemizeWork(taskFn) {
+  const next = workerState.phonemizeQueue.then(taskFn, taskFn);
+  workerState.phonemizeQueue = next.catch(() => undefined);
+  return next;
 }
 
 function mapPhonemesArrayToIds(phonemes, phonemeIdMap) {
@@ -445,25 +455,58 @@ function parsePhonemeLines(lines, modelConfig) {
   return parsedIdsList;
 }
 
-async function runSinglePhonemize(text, espeakVoice, modelConfig) {
-  const slot = await acquireWarmPhonemizerSlot();
+function invokePhonemizerCallMain(slot, textArray, espeakVoice, modelConfig) {
   slot.collector.lines.length = 0;
   slot.collector.errors.length = 0;
+  const payload = JSON.stringify(textArray.map((text) => ({ text })));
   slot.instance.callMain([
     '-l',
     espeakVoice,
     '--input',
-    JSON.stringify([{ text: String(text || '').trim() }]),
+    payload,
     '--espeak_data',
     '/espeak-ng-data',
   ]);
-  const parsed = parsePhonemeLines(slot.collector.lines, modelConfig);
+  const perLineIds = parsePhonemeLines(slot.collector.lines, modelConfig);
+  return {
+    perLineIds,
+    errors: slot.collector.errors.slice(),
+  };
+}
+
+async function runBatchWithPersistentFallback(textArray, espeakVoice, modelConfig) {
+  let slot = await ensurePersistentPhonemizer();
+  try {
+    const res = invokePhonemizerCallMain(slot, textArray, espeakVoice, modelConfig);
+    if (res.perLineIds.length > 0) {
+      return res;
+    }
+  } catch {
+    // Persistent instance failed: recreate cleanly below
+  }
+
+  invalidatePersistentPhonemizer();
+  slot = await ensurePersistentPhonemizer();
+  const retryRes = invokePhonemizerCallMain(slot, textArray, espeakVoice, modelConfig);
+  if (retryRes.perLineIds.length === 0) {
+    throw new Error(retryRes.errors.join(' | ') || 'Aucun phoneme_id généré.');
+  }
+  return retryRes;
+}
+
+async function runSinglePhonemize(text, espeakVoice, modelConfig) {
+  const cleanText = String(text || '').trim();
+  const { perLineIds, errors } = await runBatchWithPersistentFallback(
+    [cleanText],
+    espeakVoice,
+    modelConfig
+  );
   const merged = [];
-  for (let i = 0; i < parsed.length; i += 1) {
-    merged.push(...parsed[i]);
+  for (let i = 0; i < perLineIds.length; i += 1) {
+    merged.push(...perLineIds[i]);
   }
   if (merged.length === 0) {
-    throw new Error(slot.collector.errors.join(' | ') || 'Aucun phoneme_id généré.');
+    throw new Error(errors.join(' | ') || 'Aucun phoneme_id généré.');
   }
   return merged;
 }
@@ -477,66 +520,51 @@ async function phonemizeChunksBatch(chunks, modelConfig, runId) {
   const espeakVoice =
     (modelConfig && modelConfig.espeak && modelConfig.espeak.voice) || 'fr';
 
-  try {
-    if (isRunCancelled(runId)) {
-      throw createCancelledError(runId);
-    }
-
-    const slot = await acquireWarmPhonemizerSlot();
-    if (isRunCancelled(runId)) {
-      throw createCancelledError(runId);
-    }
-
-    slot.collector.lines.length = 0;
-    slot.collector.errors.length = 0;
-    const payload = JSON.stringify(cleanChunks.map((text) => ({ text })));
-    slot.instance.callMain([
-      '-l',
-      espeakVoice,
-      '--input',
-      payload,
-      '--espeak_data',
-      '/espeak-ng-data',
-    ]);
-
-    const perLineIds = parsePhonemeLines(slot.collector.lines, modelConfig);
-
-    // Pre-warm the next phonemizer right away while ONNX inference/audio playback proceeds
-    schedulePrewarmPhonemizer();
-
-    if (cleanChunks.length === 1) {
-      if (perLineIds.length === 0) {
-        throw new Error(slot.collector.errors.join(' | ') || 'Aucun phoneme_id généré.');
-      }
-      if (perLineIds.length === 1) {
-        return perLineIds;
-      }
-      const mergedSingle = [];
-      for (let i = 0; i < perLineIds.length; i += 1) {
-        mergedSingle.push(...perLineIds[i]);
-      }
-      return [mergedSingle];
-    }
-
-    if (perLineIds.length === cleanChunks.length) {
-      return perLineIds;
-    }
-
-    // Fallback: if piper_phonemize emitted a different number of lines (e.g. multi-line clause),
-    // synthesize each chunk individually using RAM-cached WASM/data without blocking alignment.
-    const perChunkResults = [];
-    for (let i = 0; i < cleanChunks.length; i += 1) {
+  return enqueuePhonemizeWork(async () => {
+    try {
       if (isRunCancelled(runId)) {
         throw createCancelledError(runId);
       }
-      perChunkResults.push(await runSinglePhonemize(cleanChunks[i], espeakVoice, modelConfig));
+
+      const { perLineIds } = await runBatchWithPersistentFallback(
+        cleanChunks,
+        espeakVoice,
+        modelConfig
+      );
+
+      if (isRunCancelled(runId)) {
+        throw createCancelledError(runId);
+      }
+
+      if (cleanChunks.length === 1) {
+        if (perLineIds.length === 1) {
+          return perLineIds;
+        }
+        const mergedSingle = [];
+        for (let i = 0; i < perLineIds.length; i += 1) {
+          mergedSingle.push(...perLineIds[i]);
+        }
+        return [mergedSingle];
+      }
+
+      if (perLineIds.length === cleanChunks.length) {
+        return perLineIds;
+      }
+
+      // Reliable fallback if eSpeak splits an internal punctuation boundary into extra JSON lines
+      const perChunkResults = [];
+      for (let i = 0; i < cleanChunks.length; i += 1) {
+        if (isRunCancelled(runId)) {
+          throw createCancelledError(runId);
+        }
+        perChunkResults.push(await runSinglePhonemize(cleanChunks[i], espeakVoice, modelConfig));
+      }
+      return perChunkResults;
+    } catch (err) {
+      if (err && err.cancelled) throw err;
+      throw wrapStageError('Phonémisation WASM', err);
     }
-    schedulePrewarmPhonemizer();
-    return perChunkResults;
-  } catch (err) {
-    if (err && err.cancelled) throw err;
-    throw wrapStageError('Phonémisation WASM', err);
-  }
+  });
 }
 
 function enqueueOnnxWork(taskFn) {
@@ -571,6 +599,15 @@ async function extractNormalizedFloatSamples(outputTensor) {
     throw new Error('Le tenseur audio de sortie est vide.');
   }
 
+  if (
+    raw instanceof Float32Array &&
+    raw.byteOffset === 0 &&
+    raw.buffer &&
+    raw.buffer.byteLength === raw.byteLength
+  ) {
+    return raw;
+  }
+
   const out = new Float32Array(len);
   if (raw instanceof Int16Array) {
     for (let i = 0; i < len; i += 1) {
@@ -598,13 +635,13 @@ function resolveSafeInferenceScales(modelConfig, customScales) {
   };
 
   const noiseScale = customScales
-    ? clamp(customScales.noiseScale, defaultNoiseScale, 0.35, 0.90)
+    ? clamp(customScales.noiseScale, defaultNoiseScale, 0.45, 0.85)
     : defaultNoiseScale;
   const lengthScale = customScales
-    ? clamp(customScales.lengthScale, defaultLengthScale, 0.75, 1.35)
+    ? clamp(customScales.lengthScale, defaultLengthScale, 0.82, 1.24)
     : defaultLengthScale;
   const noiseW = customScales
-    ? clamp(customScales.noiseW, defaultNoiseW, 0.45, 1.10)
+    ? clamp(customScales.noiseW, defaultNoiseW, 0.55, 1.00)
     : defaultNoiseW;
 
   return { noiseScale, lengthScale, noiseW };
@@ -716,7 +753,7 @@ async function handleWorkerInit(payload) {
   }
 
   const { modelConfig } = await ensureOnnxSessionReady();
-  schedulePrewarmPhonemizer();
+  await ensurePersistentPhonemizer();
 
   if (verifyInference) {
     const [phonemeIds] = await phonemizeChunksBatch(['Bonjour, ma voix est prête.'], modelConfig, null);
@@ -741,7 +778,7 @@ async function resetSessionInternal() {
   workerState.ortSession = null;
   workerState.ortSessionPromise = null;
   workerState.modelConfig = null;
-  workerState.warmPhonemizerPromise = null;
+  invalidatePersistentPhonemizer();
 }
 
 self.addEventListener('message', async (event) => {
@@ -756,6 +793,21 @@ self.addEventListener('message', async (event) => {
   }
 
   try {
+    if (type === 'ping') {
+      const sampleRate = Number(workerState.modelConfig?.audio?.sample_rate || 22050);
+      self.postMessage({
+        id,
+        ok: true,
+        result: {
+          alive: true,
+          hasSession: Boolean(workerState.ortSession && workerState.modelConfig),
+          hasPhonemizer: Boolean(workerState.persistentPhonemizer),
+          sampleRate,
+        },
+      });
+      return;
+    }
+
     if (type === 'init') {
       const result = await handleWorkerInit(payload);
       self.postMessage({ id, ok: true, result });
