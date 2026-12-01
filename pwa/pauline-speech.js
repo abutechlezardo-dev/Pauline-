@@ -670,47 +670,112 @@
       .map((s) => s.trim())
       .filter((s) => /[\p{L}\p{N}]/u.test(s));
 
-    const pieces = [];
+    if (rawSentences.length === 0) return [];
+
+    const SHORT_SEGMENT_MAX_CHARS = 45;
+    const SHORT_MERGE_MAX_CHARS = 95;
+    const INTERJECTION_MAX_CHARS = 26;
+    const AFTER_SHORT_MAX_CHARS = 84;
+
+    const canShortMerge = (prevSeg, nextText, nextKind, nextIsSplitFragment) => {
+      if (!prevSeg || prevSeg.text.length > SHORT_SEGMENT_MAX_CHARS) return false;
+      if (prevSeg.isSplitFragment || prevSeg.kind === 'ellipsis' || nextKind === 'ellipsis') {
+        return false;
+      }
+      if (prevSeg.text.length + 1 + nextText.length > SHORT_MERGE_MAX_CHARS) {
+        return false;
+      }
+      if (nextIsSplitFragment && prevSeg.text.length > INTERJECTION_MAX_CHARS) {
+        return false;
+      }
+      if (
+        prevSeg.mergedCount >= 2 &&
+        prevSeg.hasExpressivePunct &&
+        prevSeg.text.length > INTERJECTION_MAX_CHARS
+      ) {
+        return false;
+      }
+      if (prevSeg.mergedCount >= 3) {
+        return false;
+      }
+      return true;
+    };
+
+    const merged = [];
     for (let i = 0; i < rawSentences.length; i += 1) {
       const sentence = rawSentences[i];
       const sentenceKind = detectSentenceKind(sentence);
-      // Keep questions intact longer so eSpeak + Siwis preserve natural interrogative intonation
-      const maxClauseChars = sentenceKind === 'question' ? 185 : 160;
+      const prev = merged.length > 0 ? merged[merged.length - 1] : null;
+      const prevIsShort = Boolean(prev && prev.text.length <= SHORT_SEGMENT_MAX_CHARS);
+
+      if (canShortMerge(prev, sentence, sentenceKind, false)) {
+        prev.text = prev.text + ' ' + sentence;
+        prev.kind = sentenceKind;
+        prev.mergedCount += 1;
+        prev.hasExpressivePunct =
+          prev.hasExpressivePunct || sentenceKind === 'question' || sentenceKind === 'exclamation';
+        continue;
+      }
+
+      // Keep questions intact longer unless immediately following an unmerged short segment
+      const defaultMaxClauseChars = sentenceKind === 'question' ? 185 : 160;
+      const maxClauseChars = prevIsShort
+        ? Math.min(defaultMaxClauseChars, AFTER_SHORT_MAX_CHARS)
+        : defaultMaxClauseChars;
       const splitParts = splitClauseAtNaturalBoundary(sentence, maxClauseChars).filter((c) =>
         /[\p{L}\p{N}]/u.test(c)
       );
+
       for (let j = 0; j < splitParts.length; j += 1) {
         const partText = splitParts[j];
         const isFinalPartOfSentence = j === splitParts.length - 1;
-        const kind = isFinalPartOfSentence ? sentenceKind : 'clause';
-        pieces.push({ text: partText, kind });
+        const partKind = isFinalPartOfSentence ? sentenceKind : 'clause';
+        const isSplitFragment = !isFinalPartOfSentence;
+        const curPrev = merged.length > 0 ? merged[merged.length - 1] : null;
+
+        if (canShortMerge(curPrev, partText, partKind, isSplitFragment)) {
+          curPrev.text = curPrev.text + ' ' + partText;
+          curPrev.kind = partKind;
+          curPrev.mergedCount += 1;
+          curPrev.isSplitFragment = isSplitFragment;
+          curPrev.hasExpressivePunct =
+            curPrev.hasExpressivePunct || partKind === 'question' || partKind === 'exclamation';
+          continue;
+        }
+
+        const isFirstSegment = merged.length === 1;
+        const maxStatementMergeChars =
+          curPrev && curPrev.afterShortUnmerged
+            ? AFTER_SHORT_MAX_CHARS
+            : isFirstSegment
+              ? 90
+              : 160;
+        const canStatementMerge =
+          curPrev &&
+          curPrev.kind === 'statement' &&
+          partKind === 'statement' &&
+          !curPrev.isSplitFragment &&
+          !isSplitFragment &&
+          (!isFirstSegment || curPrev.text.length < 28) &&
+          curPrev.text.length + 1 + partText.length <= maxStatementMergeChars;
+
+        if (canStatementMerge) {
+          curPrev.text = curPrev.text + ' ' + partText;
+          curPrev.mergedCount += 1;
+        } else {
+          merged.push({
+            text: partText,
+            kind: partKind,
+            mergedCount: 1,
+            isSplitFragment,
+            afterShortUnmerged: Boolean(curPrev && curPrev.text.length <= SHORT_SEGMENT_MAX_CHARS),
+            hasExpressivePunct: partKind === 'question' || partKind === 'exclamation',
+          });
+        }
       }
     }
 
-    if (pieces.length === 0) return [];
-
-    // Keep the very first chunk snappy for fast time-to-first-audio (only merge if ultra-short < 28 chars).
-    // Merge following consecutive 'statement' chunks up to 160 chars to avoid choppiness and excess ONNX calls,
-    // while keeping questions ("?"), exclamations ("!"), and ellipses ("…") distinct for prosody.
-    const merged = [];
-    for (let i = 0; i < pieces.length; i += 1) {
-      const cur = pieces[i];
-      const prev = merged.length > 0 ? merged[merged.length - 1] : null;
-      const isFirstSegment = merged.length === 1;
-      const maxMergeChars = isFirstSegment ? 90 : 160;
-      const canMerge =
-        prev &&
-        prev.kind === 'statement' &&
-        cur.kind === 'statement' &&
-        (!isFirstSegment || prev.text.length < 28) &&
-        prev.text.length + 1 + cur.text.length <= maxMergeChars;
-
-      if (canMerge) {
-        prev.text = prev.text + ' ' + cur.text;
-      } else {
-        merged.push({ ...cur });
-      }
-    }
+    if (merged.length === 0) return [];
 
     return merged.map((seg, idx) => {
       const prosody = buildProsodyForSegment(
