@@ -138,6 +138,10 @@
               </button>
             </div>
 
+            <div id="life-availability-banner" class="banner banner-life hidden" role="status" aria-live="polite">
+              <span id="life-availability-banner-text"></span>
+            </div>
+
             <div id="chat-messages" class="chat-messages" role="log" aria-live="polite">
               <!-- Messages or welcome state injected by app.js -->
             </div>
@@ -407,6 +411,26 @@
             </details>
           </div>
 
+          <div class="notif-section" id="notif-section">
+            <div class="piper-header-row">
+              <div>
+                <span class="field-label">Notifications de disponibilité</span>
+                <p class="field-hint" id="notif-hint-text">
+                  Préviens quand Pauline redevient disponible pour un appel (si l’application reste active en arrière-plan ; sans serveur Push externe, une PWA complètement fermée sur Android ne peut pas être réveillée).
+                </p>
+              </div>
+              <span id="notif-status-pill" class="piper-status-pill">Désactivées</span>
+            </div>
+            <div class="piper-actions-row">
+              <button type="button" id="notif-enable-btn" class="primary-btn small-btn">
+                Activer les notifications
+              </button>
+              <button type="button" id="notif-test-btn" class="ghost-btn mini-btn">
+                Tester
+              </button>
+            </div>
+          </div>
+
           <div class="voices-section">
             <div class="voices-toolbar">
               <span class="field-label">Voix disponibles (<span id="voices-count">0</span>)</span>
@@ -564,6 +588,7 @@
       }
     </script>
     <script src="pauline-context.js" defer></script>
+    <script src="pauline-life.js" defer></script>
     <script src="pauline-speech.js" defer></script>
     <script src="pauline-voice-mode.js" defer></script>
     <script src="app.js" defer></script>

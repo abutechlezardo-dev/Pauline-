@@ -259,6 +259,30 @@ body {
   color: #fff;
 }
 
+.banner-life {
+  background: rgba(44, 38, 58, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f3eff8;
+}
+
+.banner-life.is-sleeping {
+  background: rgba(24, 24, 48, 0.94);
+  border-color: rgba(148, 163, 184, 0.42);
+  color: #e2e8f0;
+}
+
+.banner-life.is-unavailable {
+  background: rgba(96, 58, 32, 0.9);
+  border-color: rgba(251, 191, 36, 0.42);
+  color: #fef3c7;
+}
+
+.banner-life.is-busy {
+  background: rgba(68, 48, 38, 0.88);
+  border-color: rgba(232, 122, 93, 0.45);
+  color: #ffedd5;
+}
+
 .banner-action-btn {
   border: none;
   border-radius: 999px;
@@ -591,6 +615,12 @@ body {
   filter: brightness(0.95);
 }
 
+.voice-call-btn.call-blocked {
+  background: rgba(100, 116, 139, 0.55);
+  color: rgba(255, 255, 255, 0.72);
+  box-shadow: none;
+}
+
 .voice-call-btn svg {
   width: 21px;
   height: 21px;
@@ -886,6 +916,15 @@ body {
   margin: 0;
   font-size: 0.78rem;
   color: var(--text-muted);
+}
+
+.notif-section {
+  margin-top: 4px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .voices-section {

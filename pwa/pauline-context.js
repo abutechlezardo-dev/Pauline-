@@ -721,7 +721,7 @@
     }
 
     lines.push(
-      '  • Consigne : Utilise ces données réelles avec naturel seulement si pertinent. Ne force pas la météo à chaque message et ne prétends jamais avoir déjà fait une sortie liée à cette météo si elle n’est pas enregistrée.'
+      '  • Consigne : Utilise ces données réelles de Saint-Pierre-des-Corps avec naturel seulement si pertinent. Ne force pas la météo à chaque message, ne prétends jamais avoir déjà fait une sortie absente de ta mémoire, et ne confonds JAMAIS cette météo tourangelle avec la météo de ton compagnon s’il se trouve à Bron (près de Lyon) ou ailleurs.'
     );
     return lines.join('\n');
   }
@@ -2105,6 +2105,7 @@
       events,
       weather,
       memoryUsage,
+      paulineLife,
       now,
       voiceMode,
       voiceGreeting,
@@ -2159,6 +2160,11 @@
 
     const eventsBlock = formatEventsForPrompt(events, clock, messages);
     const weatherBlock = formatWeatherForPrompt(weather, clock.nowMs);
+    const lifeHelper = typeof window !== 'undefined' && window.PaulineLife ? window.PaulineLife : null;
+    const lifeBlock =
+      lifeHelper && paulineLife
+        ? lifeHelper.formatLifeStateForPrompt(paulineLife, weather, clock.nowMs)
+        : null;
     const lastEmotion = getLastPaulineEmotion(messages);
     const timeMoodGuidance = buildTimeOfDayMoodGuidance(clock);
     const timelineBlock = formatChronologicalTimelineForPrompt(messages, userMessage, clock);
@@ -2197,6 +2203,8 @@
       timeMoodGuidance,
       '- RÈGLE ANTI-CONFUSION TEMPORELLE : L’heure actuelle (' + clock.timeStr + ') vaut UNIQUEMENT pour la réponse présente. N’attribue JAMAIS l’heure actuelle à un ancien message, et n’invente aucune heure pour un ancien message marqué « Horodatage inconnu ».',
       '- RÈGLE ANTI-RÉPÉTITION HORAIRE : Ne répète JAMAIS mécaniquement l’heure qu’il est (évite « Il est 14 h 05… » à chaque message). Utilise les heures et les durées écoulées silencieusement ou naturellement.',
+      lifeBlock ? '' : null,
+      lifeBlock,
       '',
       '=== FIL CHRONOLOGIQUE DES MESSAGES RÉCENTS (EUROPE/PARIS) ===',
       timelineBlock,
@@ -2455,7 +2463,15 @@
   }
 
   function buildExtractionPrompt(params) {
-    const { userMessage, paulineReply, existingMemories, existingEvents, recentMessages, now } = params;
+    const {
+      userMessage,
+      paulineReply,
+      existingMemories,
+      existingEvents,
+      recentMessages,
+      paulineLife,
+      now,
+    } = params;
     const clock = getRealtimeClockContext(null, now);
 
     const existingMemSummary =
@@ -2504,6 +2520,29 @@
             .join('\n')
         : '';
 
+    const todayLifeMissionsSummary =
+      paulineLife && Array.isArray(paulineLife.missions) && paulineLife.missions.length > 0
+        ? paulineLife.missions
+            .filter((m) => m.dateIso === clock.isoDate)
+            .map(
+              (m) =>
+                '- [' +
+                m.id +
+                '] (' +
+                m.status +
+                ') ' +
+                m.venue +
+                ' [' +
+                m.slot +
+                ' ' +
+                m.startTime +
+                '–' +
+                m.endTime +
+                ']'
+            )
+            .join('\n') || 'Aucune mission enregistrée aujourd’hui.'
+        : 'Aucune mission enregistrée aujourd’hui.';
+
     return [
       "Analyse cet échange entre l'utilisateur (le fiancé) et Pauline à la date et l'heure réelles du " +
         clock.fullDate +
@@ -2519,7 +2558,7 @@
         clock.period +
         ').',
       '',
-      'Tu dois détecter DEUX choses strictement :',
+      'Tu dois détecter TROIS choses strictement :',
       'A) "newMemories" : UNIQUEMENT de nouvelles informations personnelles durables (goûts, habitudes, proches, métier, confidences). N’ENREGISTRE JAMAIS ici des projets ponctuels, trajets, courses ou rendez-vous du jour (ceux-ci vont EXCLUSIVEMENT dans "eventUpdates").',
       'B) "eventUpdates" : Suivi précis des événements et de leurs ÉTAPES ORDONNÉES :',
       '   - Pour un nouvel événement/projet/trajet/intention NON encore présent dans la liste ci-dessous : action="create".',
@@ -2534,6 +2573,10 @@
       '   - Si l’événement existe déjà dans la liste ci-dessous, utilise OBLIGATOIREMENT action="update" et targetId="<id>" (NE RECRÉE JAMAIS un doublon !).',
       '   - Comprends les formulations naturelles : « Je suis parti » (active l’étape suivante), « Je viens de la récupérer » (passe l’étape de récupération à "done", laisse la suite "pending" -> "partial"), « On prend la route pour Auchan » (passe l’étape trajet Auchan à "in_progress"), « On est arrivés » (passe l’étape d’arrivée à "done", garde les courses "pending" -> "partial"), « On a terminé les courses » (passe l’événement à "done").',
       '   - RÈGLE ABSOLUE : Ne passe JAMAIS un événement futur ou une étape non confirmée à "in_progress" ou "done".',
+      'C) "paulineLifeUpdates" (optionnel, uniquement si Pauline mentionne explicitement un changement réel de sa journée d’intérim/disponibilité/activité) :',
+      '   - "missions" : uniquement si une mission d’intérim est explicitement proposée ("propose"), acceptée ("accept"), refusée ("decline"), démarrée ("start"), finie ("complete") ou annulée ("cancel"). NE JAMAIS inventer une mission.',
+      '   - "availabilityOverride" : uniquement si Pauline annonce être occupée ("set_busy"), indisponible sans téléphone ("set_unavailable"), ou de nouveau libre ("set_available" / "clear").',
+      '   - "dailyActivity" : activité personnelle réellement choisie ou commencée par Pauline aujourd’hui.',
       '',
       'Réponds STRICTEMENT avec un objet JSON valide au format exact :',
       '{',
@@ -2556,6 +2599,12 @@
       '    "details": "string",',
       '    "outcome": "string"',
       '  }],',
+      '  "paulineLifeUpdates": {',
+      '    "missions": [{ "action": "propose" | "accept" | "decline" | "start" | "complete" | "cancel", "id": "string optionnel", "slot": "lunch" | "dinner" | "custom", "venue": "string", "startTime": "HH:MM", "endTime": "HH:MM", "notes": "string" }],',
+      '    "availabilityOverride": { "action": "set_busy" | "set_unavailable" | "set_available" | "clear", "reason": "string", "durationMinutes": null },',
+      '    "dailyActivity": { "label": "string", "category": "outdoor" | "indoor" | "shopping" | "rest", "status": "planned" | "in_progress" | "done" },',
+      '    "fatigueLevel": "fraiche" | "normale" | "fatiguee"',
+      '  },',
       '  "referencedMemoryIds": ["id des souvenirs existants réellement évoqués dans la réponse de Pauline"]',
       '}',
       '',
@@ -2564,6 +2613,9 @@
       '',
       'Projets / événements existants :',
       existingEventSummary,
+      '',
+      'Missions d’intérim de Pauline aujourd’hui :',
+      todayLifeMissionsSummary,
       recentSnippet ? '\nContexte récent :\n' + recentSnippet : '',
       '',
       'Message du compagnon : ' + JSON.stringify(userMessage),
@@ -2684,9 +2736,10 @@
     const addedMemories = [];
     let eventsChanged = false;
     let usageChanged = false;
+    let lifeChanged = false;
 
     if (!parsed || typeof parsed !== 'object') {
-      return { addedMemories, eventsChanged, usageChanged };
+      return { addedMemories, eventsChanged, usageChanged, lifeChanged };
     }
 
     // Legacy backward compatibility if response ever contains single {shouldSave, title, detail}
@@ -2970,7 +3023,21 @@
       eventsChanged = true;
     }
 
-    return { addedMemories, eventsChanged, usageChanged };
+    if (
+      parsed.paulineLifeUpdates &&
+      state.paulineLife &&
+      typeof window !== 'undefined' &&
+      window.PaulineLife &&
+      typeof window.PaulineLife.applyLifeExtractionUpdates === 'function'
+    ) {
+      lifeChanged = window.PaulineLife.applyLifeExtractionUpdates(
+        parsed.paulineLifeUpdates,
+        state.paulineLife,
+        nowMs
+      );
+    }
+
+    return { addedMemories, eventsChanged, usageChanged, lifeChanged };
   }
 
   window.PaulineContext = {

@@ -1,0 +1,1217 @@
+(() => {
+  'use strict';
+
+  const STORAGE_KEY = 'pauline_pwa_life_v1';
+  const AVAILABILITY_NOTIFICATION_TITLE = 'Pauline';
+  const AVAILABILITY_NOTIFICATION_BODY =
+    "Pauline est de nouveau disponible ❤️ Tu peux l'appeler si tu le souhaites.";
+
+  const VALID_AVAILABILITY_STATES = new Set([
+    'available',
+    'busy',
+    'unavailable',
+    'sleeping',
+  ]);
+
+  const VALID_MISSION_STATUSES = new Set([
+    'proposed',
+    'accepted',
+    'in_service',
+    'completed',
+    'declined',
+    'cancelled',
+  ]);
+
+  const VALID_SLOTS = new Set(['lunch', 'dinner', 'custom']);
+
+  const MISSION_SLOT_DEFAULTS = {
+    lunch: { startTime: '11:00', endTime: '15:00', label: 'service du midi' },
+    dinner: { startTime: '18:00', endTime: '22:00', label: 'service du soir' },
+    custom: { startTime: '11:00', endTime: '15:00', label: 'service' },
+  };
+
+  const VENUE_CATALOG = [
+    { key: 'cantine', label: 'Cantine scolaire', patterns: [/\bcantine(?:\s+scolaire|\s+maternelle|\s+elementaire)?\b/i, /\becole\b/i] },
+    { key: 'flunch', label: 'Flunch', patterns: [/\bflunch\b/i] },
+    { key: 'casino', label: 'Cafétéria Casino', patterns: [/\bcasino\b/i] },
+    { key: 'crescendo', label: 'Crescendo', patterns: [/\bcrescendo\b/i] },
+    { key: 'cafeteria', label: 'Cafétéria', patterns: [/\bcafeteria\b/i] },
+    { key: 'cafe_bar', label: 'Café / Bar', patterns: [/\bcafe\b|\bbar\b|\bbrasserie\b/i] },
+    { key: 'boulangerie', label: 'Boulangerie', patterns: [/\bboulangerie\b/i] },
+    { key: 'restaurant', label: 'Restaurant traditionnel', patterns: [/\brestaurant\b|\bresto\b/i] },
+  ];
+
+  function getContextHelper() {
+    if (typeof window !== 'undefined' && window.PaulineContext) {
+      return window.PaulineContext;
+    }
+    return null;
+  }
+
+  function normalizeText(str) {
+    return String(str || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9\s:/-]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function normalizeTimeHHMM(rawTime) {
+    const ctx = getContextHelper();
+    if (ctx && typeof ctx.normalizeTimeHHMM === 'function') {
+      // Fall through if context doesn't expose normalizeTimeHHMM
+    }
+    const str = String(rawTime || '').trim();
+    const match = str.match(/^(\d{1,2})\s*[:hH]\s*(\d{2})?$/);
+    if (!match) return '';
+    const hh = Number(match[1]);
+    const mm = match[2] !== undefined ? Number(match[2]) : 0;
+    if (!Number.isFinite(hh) || !Number.isFinite(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+      return '';
+    }
+    return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+  }
+
+  function getParisParts(nowInput) {
+    const ctx = getContextHelper();
+    if (ctx && typeof ctx.getParisParts === 'function') {
+      return ctx.getParisParts(nowInput);
+    }
+    const date = nowInput instanceof Date ? nowInput : new Date(Number(nowInput) || Date.now());
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Europe/Paris',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: false,
+      hourCycle: 'h23',
+    }).formatToParts(date);
+
+    const getNum = (type, fallback) => {
+      const found = parts.find((p) => p.type === type);
+      const n = Number(found && found.value);
+      return Number.isFinite(n) ? n : fallback;
+    };
+
+    const year = getNum('year', date.getUTCFullYear());
+    const month = getNum('month', date.getUTCMonth() + 1);
+    const day = getNum('day', date.getUTCDate());
+    const hour = getNum('hour', 0) % 24;
+    const minute = getNum('minute', 0);
+    const second = getNum('second', 0);
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const isoDate = year + '-' + pad2(month) + '-' + pad2(day);
+    const timeStr = pad2(hour) + ':' + pad2(minute);
+    const weekday = new Intl.DateTimeFormat('fr-FR', {
+      weekday: 'long',
+      timeZone: 'Europe/Paris',
+    }).format(date);
+
+    return { year, month, day, hour, minute, second, isoDate, timeStr, weekday };
+  }
+
+  function getParisUtcOffsetMinutes(dateInput) {
+    const date = dateInput instanceof Date ? dateInput : new Date(Number(dateInput) || Date.now());
+    const p = getParisParts(date);
+    const parisAsUtcMs = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    const epochSecMs = Math.floor(date.getTime() / 1000) * 1000;
+    return Math.round((parisAsUtcMs - epochSecMs) / 60000);
+  }
+
+  function parisDateTimeToEpochMs(isoDate, hhmm) {
+    const ctx = getContextHelper();
+    if (ctx && typeof ctx.parisDateTimeToEpochMs === 'function') {
+      return ctx.parisDateTimeToEpochMs(isoDate, hhmm);
+    }
+    if (!isoDate || !/^\d{4}-\d{2}-\d{2}$/.test(String(isoDate).trim())) return null;
+    const cleanTime = normalizeTimeHHMM(hhmm);
+    if (!cleanTime) return null;
+    const [y, m, d] = String(isoDate).trim().split('-').map(Number);
+    const [hh, mm] = cleanTime.split(':').map(Number);
+    const wallUtcMs = Date.UTC(y, m - 1, d, hh, mm, 0);
+    const offset1 = getParisUtcOffsetMinutes(new Date(wallUtcMs - 60 * 60000));
+    const ts1 = wallUtcMs - offset1 * 60000;
+    const offset2 = getParisUtcOffsetMinutes(new Date(ts1));
+    return wallUtcMs - offset2 * 60000;
+  }
+
+  function resolveNowMs(nowInput) {
+    if (nowInput instanceof Date) {
+      const ms = nowInput.getTime();
+      return Number.isFinite(ms) ? ms : Date.now();
+    }
+    if (nowInput && typeof nowInput === 'object' && Number.isFinite(Number(nowInput.nowMs))) {
+      return Number(nowInput.nowMs);
+    }
+    const n = Number(nowInput);
+    return Number.isFinite(n) && n > 0 ? n : Date.now();
+  }
+
+  /**
+   * Plage sommeil stricte : 00:00 (inclus) à 05:00 (exclus) heure Europe/Paris.
+   */
+  function isSleepWindow(nowInput) {
+    const p = getParisParts(resolveNowMs(nowInput));
+    return p.hour >= 0 && p.hour < 5;
+  }
+
+  function inferVenueLabel(rawVenueOrText) {
+    const norm = normalizeText(rawVenueOrText);
+    for (let i = 0; i < VENUE_CATALOG.length; i += 1) {
+      const entry = VENUE_CATALOG[i];
+      if (entry.patterns.some((re) => re.test(norm))) {
+        return { venue: entry.label, venueType: entry.key };
+      }
+    }
+    const clean = String(rawVenueOrText || '').trim().slice(0, 80);
+    return {
+      venue: clean || 'Mission en restauration',
+      venueType: 'autre',
+    };
+  }
+
+  function sanitizeMission(raw, fallbackDateIso) {
+    if (!raw || typeof raw !== 'object') return null;
+    const slot = VALID_SLOTS.has(raw.slot) ? raw.slot : 'lunch';
+    const defaults = MISSION_SLOT_DEFAULTS[slot] || MISSION_SLOT_DEFAULTS.lunch;
+    const dateIso =
+      raw.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(String(raw.dateIso).trim())
+        ? String(raw.dateIso).trim()
+        : fallbackDateIso;
+    const status = VALID_MISSION_STATUSES.has(raw.status) ? raw.status : 'proposed';
+    const startTime = normalizeTimeHHMM(raw.startTime) || defaults.startTime;
+    const endTime = normalizeTimeHHMM(raw.endTime) || defaults.endTime;
+    const startMs =
+      Number.isFinite(Number(raw.startMs)) && Number(raw.startMs) > 0
+        ? Number(raw.startMs)
+        : parisDateTimeToEpochMs(dateIso, startTime);
+    const endMs =
+      Number.isFinite(Number(raw.endMs)) && Number(raw.endMs) > 0
+        ? Number(raw.endMs)
+        : parisDateTimeToEpochMs(dateIso, endTime);
+
+    const inferred = inferVenueLabel(raw.venue || '');
+    return {
+      id: String(raw.id || '').trim() || 'mission-' + dateIso + '-' + slot + '-' + Math.random().toString(16).slice(2, 6),
+      dateIso,
+      slot,
+      venue: String(raw.venue || inferred.venue).trim().slice(0, 90),
+      venueType: String(raw.venueType || inferred.venueType).trim().slice(0, 30),
+      status,
+      startTime,
+      endTime,
+      startMs,
+      endMs,
+      proposedAtMs: Number.isFinite(Number(raw.proposedAtMs)) && Number(raw.proposedAtMs) > 0 ? Number(raw.proposedAtMs) : null,
+      acceptedAtMs: Number.isFinite(Number(raw.acceptedAtMs)) && Number(raw.acceptedAtMs) > 0 ? Number(raw.acceptedAtMs) : null,
+      confirmedStartedAtMs:
+        Number.isFinite(Number(raw.confirmedStartedAtMs)) && Number(raw.confirmedStartedAtMs) > 0
+          ? Number(raw.confirmedStartedAtMs)
+          : null,
+      confirmedEndedAtMs:
+        Number.isFinite(Number(raw.confirmedEndedAtMs)) && Number(raw.confirmedEndedAtMs) > 0
+          ? Number(raw.confirmedEndedAtMs)
+          : null,
+      canBriefSmsDuringService: raw.canBriefSmsDuringService !== false,
+      notes: String(raw.notes || '').trim().slice(0, 220),
+      updatedAtMs: Number.isFinite(Number(raw.updatedAtMs)) ? Number(raw.updatedAtMs) : Date.now(),
+    };
+  }
+
+  function createEmptyLifeState(nowInput) {
+    const nowMs = resolveNowMs(nowInput);
+    const p = getParisParts(nowMs);
+    return {
+      version: 1,
+      dateIso: p.isoDate,
+      dayBrief: {
+        dateIso: p.isoDate,
+        chosenActivity: null,
+        eveningMealDone: false,
+        comfortableAtHome: false,
+        fatigueLevel: 'normale',
+        notes: '',
+      },
+      missions: [],
+      manualAvailability: null,
+      availability: {
+        state: isSleepWindow(nowMs) ? 'sleeping' : 'available',
+        canSms: !isSleepWindow(nowMs),
+        canCall: !isSleepWindow(nowMs),
+        phaseId: isSleepWindow(nowMs) ? 'sleeping' : 'free_day',
+        phaseLabel: isSleepWindow(nowMs) ? 'Mode sommeil (00 h – 05 h)' : 'Disponible',
+        reason: isSleepWindow(nowMs)
+          ? 'Le téléphone de Pauline est en mode sommeil jusqu’à 05 h 00.'
+          : 'Disponible pour discuter ou s’appeler.',
+        updatedAtMs: nowMs,
+        lastNonSleepingState: 'available',
+        transitionId: '',
+      },
+      pendingMessages: [],
+      notifications: {
+        enabled: false,
+        permission: 'default',
+        lastNotifiedTransitionKey: '',
+        lastNotifiedAtMs: 0,
+        lastObservedState: null,
+      },
+    };
+  }
+
+  function sanitizePersistedLifeState(raw, nowInput) {
+    const nowMs = resolveNowMs(nowInput);
+    const base = createEmptyLifeState(nowMs);
+    if (!raw || typeof raw !== 'object') {
+      return base;
+    }
+
+    const currentDateIso = getParisParts(nowMs).isoDate;
+    const savedDateIso =
+      raw.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(String(raw.dateIso))
+        ? String(raw.dateIso)
+        : currentDateIso;
+
+    const rawMissions = Array.isArray(raw.missions) ? raw.missions : [];
+    const missions = [];
+    const seenIds = new Set();
+    for (let i = 0; i < rawMissions.length; i += 1) {
+      const m = sanitizeMission(rawMissions[i], savedDateIso);
+      if (!m || seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
+      missions.push(m);
+    }
+
+    const rawDayBrief = raw.dayBrief && typeof raw.dayBrief === 'object' ? raw.dayBrief : {};
+    const dayBrief = {
+      dateIso:
+        rawDayBrief.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(String(rawDayBrief.dateIso))
+          ? String(rawDayBrief.dateIso)
+          : savedDateIso,
+      chosenActivity:
+        rawDayBrief.chosenActivity &&
+        typeof rawDayBrief.chosenActivity === 'object' &&
+        rawDayBrief.chosenActivity.label
+          ? {
+              id: String(rawDayBrief.chosenActivity.id || 'act-1').slice(0, 60),
+              label: String(rawDayBrief.chosenActivity.label).trim().slice(0, 140),
+              category: String(rawDayBrief.chosenActivity.category || 'indoor').slice(0, 30),
+              status:
+                rawDayBrief.chosenActivity.status === 'in_progress' ||
+                rawDayBrief.chosenActivity.status === 'done'
+                  ? rawDayBrief.chosenActivity.status
+                  : 'planned',
+              basedOnWeather: String(rawDayBrief.chosenActivity.basedOnWeather || '').slice(0, 120),
+              startedAtMs: Number(rawDayBrief.chosenActivity.startedAtMs) || null,
+              completedAtMs: Number(rawDayBrief.chosenActivity.completedAtMs) || null,
+            }
+          : null,
+      eveningMealDone: Boolean(rawDayBrief.eveningMealDone),
+      comfortableAtHome: Boolean(rawDayBrief.comfortableAtHome),
+      fatigueLevel:
+        rawDayBrief.fatigueLevel === 'fraiche' || rawDayBrief.fatigueLevel === 'fatiguee'
+          ? rawDayBrief.fatigueLevel
+          : 'normale',
+      notes: String(rawDayBrief.notes || '').trim().slice(0, 260),
+    };
+
+    let manualAvailability = null;
+    if (raw.manualAvailability && typeof raw.manualAvailability === 'object') {
+      const mState = raw.manualAvailability.state;
+      if (mState === 'busy' || mState === 'unavailable' || mState === 'available') {
+        const untilMs =
+          Number.isFinite(Number(raw.manualAvailability.untilMs)) &&
+          Number(raw.manualAvailability.untilMs) > 0
+            ? Number(raw.manualAvailability.untilMs)
+            : null;
+        manualAvailability = {
+          state: mState,
+          canSms:
+            typeof raw.manualAvailability.canSms === 'boolean'
+              ? raw.manualAvailability.canSms
+              : mState !== 'unavailable',
+          canCall:
+            typeof raw.manualAvailability.canCall === 'boolean'
+              ? raw.manualAvailability.canCall
+              : mState === 'available',
+          reason: String(raw.manualAvailability.reason || '').trim().slice(0, 180),
+          untilMs,
+          setAtMs: Number(raw.manualAvailability.setAtMs) || nowMs,
+        };
+      }
+    }
+
+    const rawPending = Array.isArray(raw.pendingMessages) ? raw.pendingMessages : [];
+    const pendingMessages = rawPending
+      .filter((pm) => pm && typeof pm === 'object' && String(pm.text || '').trim())
+      .slice(-20)
+      .map((pm, idx) => ({
+        id: String(pm.id || 'pending-' + idx).slice(0, 80),
+        text: String(pm.text).trim().slice(0, 2000),
+        createdAtMs: Number(pm.createdAtMs) || nowMs,
+        reason: String(pm.reason || 'unavailable').slice(0, 40),
+      }));
+
+    const rawNotif = raw.notifications && typeof raw.notifications === 'object' ? raw.notifications : {};
+    const notifications = {
+      enabled: Boolean(rawNotif.enabled),
+      permission:
+        rawNotif.permission === 'granted' || rawNotif.permission === 'denied'
+          ? rawNotif.permission
+          : 'default',
+      lastNotifiedTransitionKey: String(rawNotif.lastNotifiedTransitionKey || '').slice(0, 160),
+      lastNotifiedAtMs: Number(rawNotif.lastNotifiedAtMs) || 0,
+      lastObservedState: VALID_AVAILABILITY_STATES.has(rawNotif.lastObservedState)
+        ? rawNotif.lastObservedState
+        : null,
+    };
+
+    const rawAvail = raw.availability && typeof raw.availability === 'object' ? raw.availability : {};
+    const availability = {
+      state: VALID_AVAILABILITY_STATES.has(rawAvail.state) ? rawAvail.state : base.availability.state,
+      canSms: typeof rawAvail.canSms === 'boolean' ? rawAvail.canSms : base.availability.canSms,
+      canCall: typeof rawAvail.canCall === 'boolean' ? rawAvail.canCall : base.availability.canCall,
+      phaseId: String(rawAvail.phaseId || base.availability.phaseId).slice(0, 50),
+      phaseLabel: String(rawAvail.phaseLabel || base.availability.phaseLabel).slice(0, 90),
+      reason: String(rawAvail.reason || base.availability.reason).slice(0, 200),
+      updatedAtMs: Number(rawAvail.updatedAtMs) || nowMs,
+      lastNonSleepingState:
+        rawAvail.lastNonSleepingState === 'busy' ||
+        rawAvail.lastNonSleepingState === 'unavailable' ||
+        rawAvail.lastNonSleepingState === 'available'
+          ? rawAvail.lastNonSleepingState
+          : 'available',
+      transitionId: String(rawAvail.transitionId || '').slice(0, 160),
+    };
+
+    return {
+      version: 1,
+      dateIso: savedDateIso,
+      dayBrief,
+      missions: missions.slice(0, 40),
+      manualAvailability,
+      availability,
+      pendingMessages,
+      notifications,
+    };
+  }
+
+  /**
+   * Sélectionne une activité personnelle cohérente sur temps libre à partir UNIQUEMENT
+   * de la météo réelle de Saint-Pierre-des-Corps (jamais de Bron / Lyon).
+   */
+  function selectCoherentDailyActivity(weather, lifeState, nowInput) {
+    const nowMs = resolveNowMs(nowInput);
+    const p = getParisParts(nowMs);
+    const cityWeather =
+      weather && (!weather.city || /saint-pierre-des-corps|tours/i.test(String(weather.city)))
+        ? weather
+        : null;
+    const current = cityWeather && cityWeather.current ? cityWeather.current : null;
+    const condNorm = normalizeText(current ? current.condition : '');
+    const precip = current ? Math.max(Number(current.precipitationMm || 0), Number(current.rainMm || 0)) : 0;
+    const temp = current && Number.isFinite(Number(current.temperature)) ? Number(current.temperature) : null;
+    const wind = current && Number.isFinite(Number(current.windKmh)) ? Number(current.windKmh) : 0;
+
+    const isRainOrStorm =
+      precip > 0.1 || /\b(pluie|bruine|averse|orage|neige|grele)\b/.test(condNorm);
+    const isColdOrWindy = (temp !== null && temp < 8) || wind >= 38;
+    const isHeatwave = temp !== null && temp >= 31;
+
+    const todayMissions = (lifeState && Array.isArray(lifeState.missions) ? lifeState.missions : []).filter(
+      (m) => m.dateIso === p.isoDate
+    );
+    const hadCompletedServiceToday = todayMissions.some((m) => m.status === 'completed');
+    const hasPendingEveningMission = todayMissions.some(
+      (m) => m.slot === 'dinner' && (m.status === 'accepted' || m.status === 'in_service')
+    );
+    const fatigue = lifeState && lifeState.dayBrief ? lifeState.dayBrief.fatigueLevel : 'normale';
+
+    let weatherTag = 'météo inconnue';
+    if (current) {
+      weatherTag = `${current.condition}, ${current.temperature} °C à Saint-Pierre-des-Corps`;
+    }
+
+    if (hadCompletedServiceToday && (hasPendingEveningMission || fatigue === 'fatiguee')) {
+      return {
+        id: 'act-rest-between-services',
+        label: 'Repos tranquille à la maison entre les deux services (tisane, jambes allongées, un peu de lecture)',
+        category: 'rest',
+        status: 'planned',
+        basedOnWeather: weatherTag,
+        startedAtMs: null,
+        completedAtMs: null,
+      };
+    }
+
+    if (isRainOrStorm || isColdOrWindy) {
+      return {
+        id: 'act-cozy-indoor',
+        label:
+          'Rester au chaud chez elle (rangement doux, lecture ou film tranquille, préparation d’un bon petit plat)',
+        category: 'indoor',
+        status: 'planned',
+        basedOnWeather: weatherTag,
+        startedAtMs: null,
+        completedAtMs: null,
+      };
+    }
+
+    if (isHeatwave) {
+      return {
+        id: 'act-cool-errand',
+        label: 'Courses au frais ou boutiques climatisées à Tours, puis moment au calme à l’ombre',
+        category: 'shopping',
+        status: 'planned',
+        basedOnWeather: weatherTag,
+        startedAtMs: null,
+        completedAtMs: null,
+      };
+    }
+
+    if (current && temp !== null) {
+      return {
+        id: 'act-walk-spdc',
+        label:
+          'Balade tranquille au grand air du côté de Saint-Pierre-des-Corps / bords de Loire ou passage en ville à Tours',
+        category: 'outdoor',
+        status: 'planned',
+        basedOnWeather: weatherTag,
+        startedAtMs: null,
+        completedAtMs: null,
+      };
+    }
+
+    return {
+      id: 'act-home-errands',
+      label: 'Petites courses de quartier, rangement tranquille et lecture à la maison',
+      category: 'indoor',
+      status: 'planned',
+      basedOnWeather: weatherTag,
+      startedAtMs: null,
+      completedAtMs: null,
+    };
+  }
+
+  /**
+   * Avance uniquement les missions RÉELLEMENT ACCEPTÉES dont les horaires sont connus.
+   * RÈGLE CRITIQUE : une mission 'proposed', 'declined' ou 'cancelled' ne démarre JAMAIS
+   * automatiquement et ne bloque JAMAIS la disponibilité.
+   */
+  function syncMissionsWithClock(lifeState, nowMs) {
+    const p = getParisParts(nowMs);
+    let changed = false;
+    let justCompletedMission = null;
+    let justStartedMission = null;
+
+    if (!Array.isArray(lifeState.missions)) {
+      lifeState.missions = [];
+      return { changed: false, justCompletedMission: null, justStartedMission: null };
+    }
+
+    for (let i = 0; i < lifeState.missions.length; i += 1) {
+      const m = lifeState.missions[i];
+      if (!m) continue;
+      if (m.status === 'proposed' || m.status === 'declined' || m.status === 'cancelled') {
+        continue;
+      }
+
+      const startMs =
+        Number.isFinite(Number(m.startMs)) && Number(m.startMs) > 0
+          ? Number(m.startMs)
+          : parisDateTimeToEpochMs(m.dateIso, m.startTime);
+      const endMs =
+        Number.isFinite(Number(m.endMs)) && Number(m.endMs) > 0
+          ? Number(m.endMs)
+          : parisDateTimeToEpochMs(m.dateIso, m.endTime);
+
+      if (m.status === 'accepted' && startMs && endMs) {
+        if (nowMs >= endMs) {
+          m.status = 'completed';
+          m.confirmedEndedAtMs = m.confirmedEndedAtMs || endMs;
+          m.updatedAtMs = nowMs;
+          justCompletedMission = m;
+          changed = true;
+          if (m.slot === 'dinner' && m.dateIso === p.isoDate) {
+            lifeState.dayBrief.eveningMealDone = true;
+          }
+        } else if (nowMs >= startMs) {
+          m.status = 'in_service';
+          m.confirmedStartedAtMs = m.confirmedStartedAtMs || startMs;
+          m.updatedAtMs = nowMs;
+          justStartedMission = m;
+          changed = true;
+        }
+      } else if (m.status === 'in_service' && endMs && nowMs >= endMs) {
+        m.status = 'completed';
+        m.confirmedEndedAtMs = m.confirmedEndedAtMs || endMs;
+        m.updatedAtMs = nowMs;
+        justCompletedMission = m;
+        changed = true;
+        if (m.slot === 'dinner' && m.dateIso === p.isoDate) {
+          lifeState.dayBrief.eveningMealDone = true;
+        }
+      }
+    }
+
+    // Après un service du soir terminé (~22:20+), Pauline est rentrée et déjà mise à l'aise
+    if (
+      p.hour >= 22 &&
+      p.minute >= 20 &&
+      lifeState.missions.some(
+        (m) => m.dateIso === p.isoDate && m.slot === 'dinner' && m.status === 'completed'
+      )
+    ) {
+      if (!lifeState.dayBrief.eveningMealDone || !lifeState.dayBrief.comfortableAtHome) {
+        lifeState.dayBrief.eveningMealDone = true;
+        lifeState.dayBrief.comfortableAtHome = true;
+        changed = true;
+      }
+    }
+
+    return { changed, justCompletedMission, justStartedMission };
+  }
+
+  function getRoutinePhaseInfo(p, lifeState) {
+    if (p.hour >= 0 && p.hour < 5) {
+      return {
+        phaseId: 'sleeping',
+        phaseLabel: 'Mode sommeil (00 h – 05 h)',
+        defaultState: 'sleeping',
+        canSms: false,
+        canCall: false,
+        reason: 'Téléphone éteint pendant la nuit (00 h 00 – 05 h 00).',
+      };
+    }
+
+    if (p.hour === 5) {
+      return {
+        phaseId: 'waking_up',
+        phaseLabel: 'Réveil, douche & préparation',
+        defaultState: 'busy',
+        canSms: true,
+        canCall: false,
+        reason: 'Réveil matinal (salle de bain, douche, coiffure) — pas encore libre pour un appel.',
+      };
+    }
+
+    if (p.hour === 6 || (p.hour === 7 && p.minute < 30)) {
+      return {
+        phaseId: 'breakfast',
+        phaseLabel: 'Café & petit-déjeuner',
+        defaultState: 'available',
+        canSms: true,
+        canCall: true,
+        reason: 'Prend son café et son petit-déjeuner calmement.',
+      };
+    }
+
+    if ((p.hour === 7 && p.minute >= 30) || (p.hour === 8 && p.minute < 30)) {
+      return {
+        phaseId: 'getting_ready',
+        phaseLabel: 'Fin de préparation du matin',
+        defaultState: 'available',
+        canSms: true,
+        canCall: true,
+        reason: 'Termine sa tenue, son maquillage et s’organise pour la journée.',
+      };
+    }
+
+    const dinnerCompletedToday = (lifeState.missions || []).some(
+      (m) => m.dateIso === p.isoDate && m.slot === 'dinner' && m.status === 'completed'
+    );
+
+    if ((p.hour === 22 && p.minute >= 30) || p.hour === 23) {
+      return {
+        phaseId: 'evening_relax',
+        phaseLabel: 'Détente du soir à la maison',
+        defaultState: 'available',
+        canSms: true,
+        canCall: true,
+        reason: dinnerCompletedToday
+          ? 'Rentrée du service, en tenue confortable avec plaid/tisane/musique douce.'
+          : 'Moment calme sur le canapé (plaid, tisane, lecture ou jazz doux).',
+      };
+    }
+
+    if (p.hour >= 18) {
+      return {
+        phaseId: 'evening_home',
+        phaseLabel: 'Soirée tranquille',
+        defaultState: 'available',
+        canSms: true,
+        canCall: true,
+        reason: dinnerCompletedToday
+          ? 'Rentrée de son service du soir, se détend chez elle.'
+          : 'Soirée calme à la maison (dîner, télé/film, lecture ou échanges).',
+      };
+    }
+
+    return {
+      phaseId: 'free_day',
+      phaseLabel: 'Journée disponible',
+      defaultState: 'available',
+      canSms: true,
+      canCall: true,
+      reason: 'Disponible entre ses activités personnelles à Saint-Pierre-des-Corps / Tours.',
+    };
+  }
+
+  /**
+   * Calcule la disponibilité réelle de Pauline à l'instant `nowInput` et évalue
+   * s'il y a une véritable transition méritant une notification Android.
+   */
+  function syncLifeState(lifeStateInput, options = {}) {
+    const nowMs = resolveNowMs(options.now);
+    const p = getParisParts(nowMs);
+    const lifeState = sanitizePersistedLifeState(lifeStateInput, nowMs);
+    const prevObservedState = lifeState.notifications.lastObservedState;
+    const prevAvailability = { ...lifeState.availability };
+
+    // Nouveau jour Europe/Paris : rafraîchir le bilan du jour sans effacer les missions futures
+    if (lifeState.dateIso !== p.isoDate) {
+      lifeState.dateIso = p.isoDate;
+      lifeState.dayBrief = {
+        dateIso: p.isoDate,
+        chosenActivity: null,
+        eveningMealDone: false,
+        comfortableAtHome: false,
+        fatigueLevel: 'normale',
+        notes: '',
+      };
+      // Nettoie d'éventuelles vieilles missions de plus de 7 jours
+      const cutoffMs = nowMs - 7 * 24 * 3600 * 1000;
+      lifeState.missions = lifeState.missions.filter(
+        (m) => (m.endMs || m.updatedAtMs || nowMs) >= cutoffMs
+      );
+    }
+
+    // Expire une indisponibilité manuelle temporaire si son échéance est passée
+    let expiredManual = null;
+    if (
+      lifeState.manualAvailability &&
+      lifeState.manualAvailability.untilMs &&
+      nowMs >= lifeState.manualAvailability.untilMs
+    ) {
+      expiredManual = { ...lifeState.manualAvailability };
+      lifeState.manualAvailability = null;
+    }
+
+    const missionSync = syncMissionsWithClock(lifeState, nowMs);
+
+    // Activité personnelle cohérente basée uniquement sur la météo de Saint-Pierre-des-Corps
+    if (
+      !lifeState.dayBrief.chosenActivity ||
+      (options.weather &&
+        (!lifeState.dayBrief.chosenActivity.basedOnWeather ||
+          lifeState.dayBrief.chosenActivity.basedOnWeather === 'météo inconnue'))
+    ) {
+      lifeState.dayBrief.chosenActivity = selectCoherentDailyActivity(options.weather, lifeState, nowMs);
+    }
+
+    const routine = getRoutinePhaseInfo(p, lifeState);
+    const activeMission = lifeState.missions.find(
+      (m) => m.status === 'in_service' && (m.dateIso === p.isoDate || !m.dateIso)
+    );
+
+    let nextState = routine.defaultState;
+    let canSms = routine.canSms;
+    let canCall = routine.canCall;
+    let reason = routine.reason;
+    let phaseId = routine.phaseId;
+    let phaseLabel = routine.phaseLabel;
+    let transitionSource = '';
+
+    if (p.hour >= 0 && p.hour < 5) {
+      // RÈGLE TECHNIQUE STRICTE 00:00 -> 05:00 : prime sur tout
+      nextState = 'sleeping';
+      canSms = false;
+      canCall = false;
+      phaseId = 'sleeping';
+      phaseLabel = 'Mode sommeil (00 h – 05 h)';
+      reason = 'Le téléphone de Pauline est éteint entre minuit et 05 h 00.';
+    } else if (lifeState.manualAvailability && lifeState.manualAvailability.state === 'unavailable') {
+      nextState = 'unavailable';
+      canSms = false;
+      canCall = false;
+      phaseId = 'manual_unavailable';
+      phaseLabel = 'Momentanément indisponible';
+      reason = lifeState.manualAvailability.reason || 'Indisponible pour le moment (pas de téléphone).';
+    } else if (lifeState.manualAvailability && lifeState.manualAvailability.state === 'busy') {
+      nextState = 'busy';
+      canSms = lifeState.manualAvailability.canSms !== false;
+      canCall = false;
+      phaseId = 'manual_busy';
+      phaseLabel = 'Occupée';
+      reason =
+        lifeState.manualAvailability.reason ||
+        'Occupée pour un moment : SMS brefs possibles, pas d’appel.';
+    } else if (activeMission) {
+      nextState = activeMission.canBriefSmsDuringService === false ? 'unavailable' : 'busy';
+      canSms = activeMission.canBriefSmsDuringService !== false;
+      canCall = false;
+      phaseId = 'in_service';
+      phaseLabel =
+        'En service · ' + activeMission.venue + ' (' + activeMission.startTime + '–' + activeMission.endTime + ')';
+      reason = canSms
+        ? 'En plein service (' + activeMission.venue + ') : appel impossible, petits SMS possibles entre deux moments.'
+        : 'En plein coup de feu (' + activeMission.venue + ') : indisponible pour répondre.';
+    }
+
+    if (missionSync.justCompletedMission) {
+      transitionSource =
+        p.isoDate + ':mission:' + missionSync.justCompletedMission.id + ':completed->' + nextState;
+    } else if (expiredManual) {
+      transitionSource =
+        p.isoDate + ':manual:' + expiredManual.setAtMs + ':expired->' + nextState;
+    } else if (prevAvailability.state !== nextState) {
+      transitionSource =
+        p.isoDate + ':phase:' + (prevAvailability.phaseId || 'prev') + '->' + phaseId + ':' + nextState;
+    } else {
+      transitionSource = prevAvailability.transitionId || '';
+    }
+
+    const lastNonSleepingState =
+      nextState === 'sleeping'
+        ? prevAvailability.state !== 'sleeping'
+          ? prevAvailability.state
+          : prevAvailability.lastNonSleepingState || 'available'
+        : nextState;
+
+    lifeState.availability = {
+      state: nextState,
+      canSms,
+      canCall,
+      phaseId,
+      phaseLabel,
+      reason,
+      updatedAtMs: nowMs,
+      lastNonSleepingState,
+      transitionId: transitionSource,
+    };
+
+    // Évaluation stricte de déclenchement de notification
+    // Conditions :
+    // 1. Vraie transition depuis 'busy' ou 'unavailable' vers 'available'
+    // 2. Jamais en phase sommeil, jamais si canCall === false, jamais si aucun état antérieur observé
+    // 3. Jamais répété tant qu'elle reste disponible ni avec la même clé de transition
+    const wasBusyOrUnavailable =
+      prevObservedState === 'busy' || prevObservedState === 'unavailable';
+    const isNowFullyAvailable = nextState === 'available' && canCall === true;
+    const transitionKey = transitionSource || p.isoDate + ':available:' + phaseId;
+    const isDuplicateNotification =
+      Boolean(transitionKey) && lifeState.notifications.lastNotifiedTransitionKey === transitionKey;
+
+    let shouldNotifyAvailable = false;
+    if (wasBusyOrUnavailable && isNowFullyAvailable && !isDuplicateNotification) {
+      shouldNotifyAvailable = true;
+    }
+
+    lifeState.notifications.lastObservedState = nextState;
+
+    return {
+      lifeState,
+      changed:
+        missionSync.changed ||
+        prevAvailability.state !== nextState ||
+        prevAvailability.canCall !== canCall ||
+        prevAvailability.canSms !== canSms,
+      previousState: prevObservedState,
+      currentState: nextState,
+      shouldNotifyAvailable,
+      notificationPayload: shouldNotifyAvailable
+        ? {
+            key: transitionKey,
+            title: AVAILABILITY_NOTIFICATION_TITLE,
+            body: AVAILABILITY_NOTIFICATION_BODY,
+          }
+        : null,
+    };
+  }
+
+  function markNotificationDelivered(lifeState, transitionKey, nowInput) {
+    if (!lifeState || !lifeState.notifications) return lifeState;
+    const nowMs = resolveNowMs(nowInput);
+    lifeState.notifications.lastNotifiedTransitionKey = String(transitionKey || '');
+    lifeState.notifications.lastNotifiedAtMs = nowMs;
+    return lifeState;
+  }
+
+  function proposeOrUpdateMission(lifeState, missionSpec, nowInput) {
+    const nowMs = resolveNowMs(nowInput);
+    const p = getParisParts(nowMs);
+    if (!lifeState || typeof lifeState !== 'object') return null;
+    if (!Array.isArray(lifeState.missions)) lifeState.missions = [];
+
+    const slot = VALID_SLOTS.has(missionSpec.slot) ? missionSpec.slot : 'lunch';
+    const dateIso =
+      missionSpec.dateIso && /^\d{4}-\d{2}-\d{2}$/.test(String(missionSpec.dateIso))
+        ? String(missionSpec.dateIso)
+        : p.isoDate;
+
+    const existing = lifeState.missions.find(
+      (m) =>
+        (missionSpec.id && m.id === missionSpec.id) ||
+        (m.dateIso === dateIso &&
+          m.slot === slot &&
+          m.status !== 'declined' &&
+          m.status !== 'cancelled')
+    );
+
+    const defaults = MISSION_SLOT_DEFAULTS[slot] || MISSION_SLOT_DEFAULTS.lunch;
+    const nextStatus = VALID_MISSION_STATUSES.has(missionSpec.status)
+      ? missionSpec.status
+      : existing
+        ? existing.status
+        : 'proposed';
+
+    if (existing) {
+      if (missionSpec.venue) {
+        const inferred = inferVenueLabel(missionSpec.venue);
+        existing.venue = missionSpec.venue.trim().slice(0, 90);
+        existing.venueType = missionSpec.venueType || inferred.venueType;
+      }
+      if (missionSpec.startTime) {
+        const st = normalizeTimeHHMM(missionSpec.startTime);
+        if (st) {
+          existing.startTime = st;
+          existing.startMs = parisDateTimeToEpochMs(dateIso, st);
+        }
+      }
+      if (missionSpec.endTime) {
+        const et = normalizeTimeHHMM(missionSpec.endTime);
+        if (et) {
+          existing.endTime = et;
+          existing.endMs = parisDateTimeToEpochMs(dateIso, et);
+        }
+      }
+      if (typeof missionSpec.canBriefSmsDuringService === 'boolean') {
+        existing.canBriefSmsDuringService = missionSpec.canBriefSmsDuringService;
+      }
+      if (missionSpec.notes) {
+        existing.notes = String(missionSpec.notes).trim().slice(0, 220);
+      }
+      if (nextStatus === 'accepted' && !existing.acceptedAtMs) {
+        existing.acceptedAtMs = nowMs;
+      }
+      if (nextStatus === 'in_service' && !existing.confirmedStartedAtMs) {
+        existing.acceptedAtMs = existing.acceptedAtMs || nowMs;
+        existing.confirmedStartedAtMs = nowMs;
+      }
+      if (nextStatus === 'completed' && !existing.confirmedEndedAtMs) {
+        existing.confirmedEndedAtMs = nowMs;
+      }
+      existing.status = nextStatus;
+      existing.updatedAtMs = nowMs;
+      return existing;
+    }
+
+    const created = sanitizeMission(
+      {
+        id: missionSpec.id || 'mission-' + dateIso + '-' + slot + '-' + nowMs,
+        dateIso,
+        slot,
+        venue: missionSpec.venue || 'Mission restauration',
+        venueType: missionSpec.venueType,
+        status: nextStatus,
+        startTime: missionSpec.startTime || defaults.startTime,
+        endTime: missionSpec.endTime || defaults.endTime,
+        proposedAtMs: nowMs,
+        acceptedAtMs: nextStatus === 'accepted' || nextStatus === 'in_service' ? nowMs : null,
+        confirmedStartedAtMs: nextStatus === 'in_service' ? nowMs : null,
+        confirmedEndedAtMs: nextStatus === 'completed' ? nowMs : null,
+        canBriefSmsDuringService:
+          typeof missionSpec.canBriefSmsDuringService === 'boolean'
+            ? missionSpec.canBriefSmsDuringService
+            : true,
+        notes: missionSpec.notes || '',
+        updatedAtMs: nowMs,
+      },
+      dateIso
+    );
+    lifeState.missions.unshift(created);
+    return created;
+  }
+
+  function applyLifeExtractionUpdates(lifeUpdates, lifeState, nowInput) {
+    if (!lifeUpdates || typeof lifeUpdates !== 'object' || !lifeState) {
+      return false;
+    }
+    const nowMs = resolveNowMs(nowInput);
+    const p = getParisParts(nowMs);
+    let changed = false;
+
+    const missionOps = Array.isArray(lifeUpdates.missions) ? lifeUpdates.missions : [];
+    for (let i = 0; i < missionOps.length; i += 1) {
+      const op = missionOps[i];
+      if (!op || typeof op !== 'object') continue;
+      const actionMap = {
+        propose: 'proposed',
+        proposed: 'proposed',
+        accept: 'accepted',
+        accepted: 'accepted',
+        decline: 'declined',
+        declined: 'declined',
+        refuse: 'declined',
+        start: 'in_service',
+        in_service: 'in_service',
+        complete: 'completed',
+        completed: 'completed',
+        cancel: 'cancelled',
+        cancelled: 'cancelled',
+      };
+      const actionKey = String(op.action || op.status || '').toLowerCase().trim();
+      const mappedStatus = actionMap[actionKey];
+      if (!mappedStatus) continue;
+
+      const slot = VALID_SLOTS.has(op.slot) ? op.slot : 'lunch';
+      proposeOrUpdateMission(
+        lifeState,
+        {
+          id: op.id,
+          dateIso: op.dateIso || p.isoDate,
+          slot,
+          venue: op.venue,
+          status: mappedStatus,
+          startTime: op.startTime,
+          endTime: op.endTime,
+          canBriefSmsDuringService: op.canBriefSmsDuringService,
+          notes: op.notes,
+        },
+        nowMs
+      );
+      changed = true;
+    }
+
+    if (lifeUpdates.availabilityOverride && typeof lifeUpdates.availabilityOverride === 'object') {
+      const ov = lifeUpdates.availabilityOverride;
+      const act = String(ov.action || '').toLowerCase().trim();
+      if (act === 'clear' || act === 'set_available') {
+        if (lifeState.manualAvailability !== null) {
+          lifeState.manualAvailability = null;
+          changed = true;
+        }
+      } else if (act === 'set_busy' || act === 'set_unavailable') {
+        const targetState = act === 'set_unavailable' ? 'unavailable' : 'busy';
+        const durMin = Number(ov.durationMinutes);
+        const untilMs =
+          Number.isFinite(durMin) && durMin > 0 ? nowMs + Math.round(durMin * 60000) : null;
+        lifeState.manualAvailability = {
+          state: targetState,
+          canSms: targetState !== 'unavailable',
+          canCall: false,
+          reason: String(ov.reason || '').trim().slice(0, 180),
+          untilMs,
+          setAtMs: nowMs,
+        };
+        changed = true;
+      }
+    }
+
+    if (lifeUpdates.dailyActivity && typeof lifeUpdates.dailyActivity === 'object') {
+      const da = lifeUpdates.dailyActivity;
+      if (da.label) {
+        lifeState.dayBrief.chosenActivity = {
+          id: 'act-chat-' + p.isoDate,
+          label: String(da.label).trim().slice(0, 140),
+          category: String(da.category || 'indoor').slice(0, 30),
+          status:
+            da.status === 'in_progress' || da.status === 'done' ? da.status : 'planned',
+          basedOnWeather:
+            (lifeState.dayBrief.chosenActivity &&
+              lifeState.dayBrief.chosenActivity.basedOnWeather) ||
+            'Saint-Pierre-des-Corps',
+          startedAtMs: da.status === 'in_progress' ? nowMs : null,
+          completedAtMs: da.status === 'done' ? nowMs : null,
+        };
+        changed = true;
+      }
+    }
+
+    if (
+      lifeUpdates.fatigueLevel === 'fraiche' ||
+      lifeUpdates.fatigueLevel === 'normale' ||
+      lifeUpdates.fatigueLevel === 'fatiguee'
+    ) {
+      if (lifeState.dayBrief.fatigueLevel !== lifeUpdates.fatigueLevel) {
+        lifeState.dayBrief.fatigueLevel = lifeUpdates.fatigueLevel;
+        changed = true;
+      }
+    }
+
+    return changed;
+  }
+
+  function queuePendingUserMessage(lifeState, text, nowInput, reason) {
+    const clean = String(text || '').trim();
+    if (!clean || !lifeState) return null;
+    if (!Array.isArray(lifeState.pendingMessages)) {
+      lifeState.pendingMessages = [];
+    }
+    const nowMs = resolveNowMs(nowInput);
+    const entry = {
+      id: 'pm-' + nowMs + '-' + Math.random().toString(16).slice(2, 6),
+      text: clean.slice(0, 2000),
+      createdAtMs: nowMs,
+      reason: String(reason || (lifeState.availability && lifeState.availability.state) || 'unavailable'),
+    };
+    lifeState.pendingMessages.push(entry);
+    if (lifeState.pendingMessages.length > 20) {
+      lifeState.pendingMessages = lifeState.pendingMessages.slice(-20);
+    }
+    return entry;
+  }
+
+  function consumePendingUserMessages(lifeState) {
+    if (!lifeState || !Array.isArray(lifeState.pendingMessages) || lifeState.pendingMessages.length === 0) {
+      return [];
+    }
+    const drained = lifeState.pendingMessages.slice();
+    lifeState.pendingMessages = [];
+    return drained;
+  }
+
+  function formatLifeStateForPrompt(lifeStateInput, weather, nowInput) {
+    const synced = syncLifeState(lifeStateInput, { now: nowInput, weather });
+    const life = synced.lifeState;
+    const nowMs = resolveNowMs(nowInput);
+    const p = getParisParts(nowMs);
+    const avail = life.availability;
+    const todayMissions = (life.missions || []).filter((m) => m.dateIso === p.isoDate);
+
+    const statusFr =
+      avail.state === 'available'
+        ? 'DISPONIBLE (SMS et appel vocal possibles)'
+        : avail.state === 'busy'
+          ? 'OCCUPÉE (petits SMS possibles, APPEL IMPOSSIBLE pour l’instant)'
+          : avail.state === 'unavailable'
+            ? 'INDISPONIBLE (ne peut pas répondre ni prendre d’appel)'
+            : 'EN SOMMEIL (00 h 00 – 05 h 00 · téléphone éteint)';
+
+    const lines = [
+      '=== ÉTAT RÉEL DE LA JOURNÉE DE PAULINE (SAINT-PIERRE-DES-CORPS) ===',
+      '- Moment de vie actuel : ' + avail.phaseLabel,
+      '- Disponibilité exacte : ' + statusFr,
+      '- Motif réel : ' + avail.reason,
+      '- Appel possible maintenant : ' + (avail.canCall ? 'OUI' : 'NON'),
+      '- SMS bref possible maintenant : ' + (avail.canSms ? 'OUI' : 'NON'),
+    ];
+
+    if (avail.state === 'available') {
+      lines.push(
+        '- Note appel naturelle : Comme tu es réellement disponible, tu peux parfois proposer spontanément (si cela s’y prête, sans répétition mécanique) : « Mon cœur, je suis tranquille pour le moment, tu peux m’appeler si tu veux. »'
+      );
+    } else if (avail.state === 'busy') {
+      lines.push(
+        '- Consigne état OCCUPÉE : Tu peux répondre brièvement par SMS si besoin (ex. « Mon cœur, je suis en plein service… »), mais NE DIS JAMAIS que tu es libre pour un appel maintenant et ne termine pas artificiellement ton service plus tôt sans raison réelle.'
+      );
+    }
+
+    if (todayMissions.length === 0) {
+      lines.push(
+        '- Missions intérim du jour : AUCUNE mission acceptée aujourd’hui (journée sans mission pour l’instant). Ne t’invente JAMAIS un service ou un restaurant fictif.'
+      );
+    } else {
+      lines.push('- Missions intérim du jour (STRICT : ne confonds jamais « proposée » et « acceptée/en service ») :');
+      todayMissions.forEach((m) => {
+        const statusLabel =
+          m.status === 'proposed'
+            ? 'PROPOSÉE PAR L’AGENCE (NON ACCEPTÉE — TU NE TRAVAILLES PAS DESSUS TANT QUE NON ACCEPTÉE)'
+            : m.status === 'accepted'
+              ? 'ACCEPTÉE À VENIR'
+              : m.status === 'in_service'
+                ? 'EN SERVICE EN COURS'
+                : m.status === 'completed'
+                  ? 'SERVICE TERMINÉ'
+                  : m.status === 'declined'
+                    ? 'REFUSÉE'
+                    : 'ANNULÉE';
+        lines.push(
+          '  • [' +
+            statusLabel +
+            '] ' +
+            m.venue +
+            ' (' +
+            (m.slot === 'lunch' ? 'midi' : m.slot === 'dinner' ? 'soir' : 'créneau') +
+            ' ' +
+            m.startTime +
+            '–' +
+            m.endTime +
+            ')'
+        );
+      });
+    }
+
+    if (life.dayBrief && life.dayBrief.chosenActivity) {
+      lines.push(
+        '- Activité personnelle cohérente du jour (fondée sur la météo réelle de Saint-Pierre-des-Corps : ' +
+          (life.dayBrief.chosenActivity.basedOnWeather || 'non précisée') +
+          ') : ' +
+          life.dayBrief.chosenActivity.label +
+          ' (statut : ' +
+          life.dayBrief.chosenActivity.status +
+          ')'
+      );
+    }
+
+    if (life.dayBrief && life.dayBrief.eveningMealDone) {
+      lines.push(
+        '- Repas du soir : Déjà dîné sur place pendant le service — ne fais pas comme si elle devait encore dîner chez elle.'
+      );
+    }
+    if (life.dayBrief && life.dayBrief.comfortableAtHome) {
+      lines.push(
+        '- Tenue du soir : Rentrée à la maison, déjà mise à l’aise (tenue confortable / pyjama / nuisette).'
+      );
+    }
+
+    if (Array.isArray(life.pendingMessages) && life.pendingMessages.length > 0) {
+      lines.push(
+        '- Messages reçus pendant son indisponibilité à reprendre maintenant avec naturel :'
+      );
+      life.pendingMessages.forEach((pm) => {
+        const tp = getParisParts(pm.createdAtMs);
+        lines.push('  • [' + tp.timeStr + '] « ' + pm.text + ' »');
+      });
+    }
+
+    lines.push(
+      '- SÉPARATION GÉOGRAPHIQUE STRICTE : Ta météo et tes activités se vivent à Saint-Pierre-des-Corps (près de Tours). Si ton compagnon évoque Bron (près de Lyon) ou sa propre météo, c’est SON lieu à lui — ne confonds jamais les deux villes ni les deux météos.'
+    );
+    lines.push(
+      '- LIMITES DE PÉRIMÈTRE ACTUEL : Pas de sons d’ambiance audio imaginés ni de planification de week-end avec Noémie pour le moment.'
+    );
+
+    return lines.join('\n');
+  }
+
+  const exported = {
+    STORAGE_KEY,
+    AVAILABILITY_NOTIFICATION_TITLE,
+    AVAILABILITY_NOTIFICATION_BODY,
+    MISSION_SLOT_DEFAULTS,
+    isSleepWindow,
+    inferVenueLabel,
+    createEmptyLifeState,
+    sanitizePersistedLifeState,
+    selectCoherentDailyActivity,
+    syncLifeState,
+    markNotificationDelivered,
+    proposeOrUpdateMission,
+    applyLifeExtractionUpdates,
+    queuePendingUserMessage,
+    consumePendingUserMessages,
+    formatLifeStateForPrompt,
+  };
+
+  if (typeof window !== 'undefined') {
+    window.PaulineLife = exported;
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exported;
+  }
+})();

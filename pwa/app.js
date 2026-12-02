@@ -8,6 +8,7 @@
     weather: 'pauline_pwa_weather_v1',
     memoryUsage: 'pauline_pwa_memory_usage_v1',
     lastExchangeAt: 'pauline_pwa_last_exchange_v1',
+    life: 'pauline_pwa_life_v1',
     settings: 'pauline_pwa_settings_v1',
   };
 
@@ -166,8 +167,19 @@
     weather: loadJson(STORAGE_KEYS.weather, null),
     memoryUsage: loadJson(STORAGE_KEYS.memoryUsage, {}),
     lastExchangeAt: loadJson(STORAGE_KEYS.lastExchangeAt, null),
+    paulineLife: (() => {
+      const loaded = loadJson(STORAGE_KEYS.life, null);
+      if (
+        window.PaulineLife &&
+        typeof window.PaulineLife.sanitizePersistedLifeState === 'function'
+      ) {
+        return window.PaulineLife.sanitizePersistedLifeState(loaded);
+      }
+      return loaded || null;
+    })(),
     settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.settings, {}) },
     isSending: false,
+    isFlushingPending: false,
     activeTurnId: 0,
     pendingExtractionPromise: null,
     isListening: false,
@@ -230,6 +242,8 @@
     memoryNotice: document.getElementById('memory-notice'),
     memoryNoticeText: document.getElementById('memory-notice-text'),
     dismissMemoryNotice: document.getElementById('dismiss-memory-notice'),
+    lifeAvailabilityBanner: document.getElementById('life-availability-banner'),
+    lifeAvailabilityBannerText: document.getElementById('life-availability-banner-text'),
     chatMessages: document.getElementById('chat-messages'),
     voiceStatusBanner: document.getElementById('voice-status-banner'),
     errorBanner: document.getElementById('error-banner'),
@@ -240,6 +254,7 @@
     micBtn: document.getElementById('mic-btn'),
     iconMic: document.getElementById('icon-mic'),
     iconStop: document.getElementById('icon-stop'),
+    voiceModeBtn: document.getElementById('voice-mode-btn'),
     sendBtn: document.getElementById('send-btn'),
     bottomNav: document.getElementById('bottom-nav'),
     navButtons: Array.from(document.querySelectorAll('.nav-btn')),
@@ -273,6 +288,10 @@
     piperDiagCopyBtn: document.getElementById('piper-diag-copy-btn'),
     piperDiagClearBtn: document.getElementById('piper-diag-clear-btn'),
     piperDiagBox: document.getElementById('piper-diag-box'),
+    notifStatusPill: document.getElementById('notif-status-pill'),
+    notifEnableBtn: document.getElementById('notif-enable-btn'),
+    notifTestBtn: document.getElementById('notif-test-btn'),
+    notifHintText: document.getElementById('notif-hint-text'),
     voicesCount: document.getElementById('voices-count'),
     voicesListBox: document.getElementById('voices-list-box'),
     refreshVoicesBtn: document.getElementById('refresh-voices-btn'),
@@ -362,12 +381,25 @@
   function updateStatusLine() {
     if (state.isSpeaking) {
       els.statusLine.textContent = 'Pauline parle…';
-    } else if (state.isSending) {
+      return;
+    }
+    if (state.isSending) {
       els.statusLine.textContent = 'Pauline écrit…';
-    } else if (!navigator.onLine) {
+      return;
+    }
+    if (!navigator.onLine) {
       els.statusLine.textContent = 'Hors ligne (données locales)';
+      return;
+    }
+    const avail = getEffectiveAvailability();
+    if (avail.state === 'sleeping') {
+      els.statusLine.textContent = 'Mode sommeil (00 h – 05 h)';
+    } else if (avail.state === 'unavailable') {
+      els.statusLine.textContent = 'Indisponible · message différé';
+    } else if (avail.state === 'busy') {
+      els.statusLine.textContent = 'Occupée · SMS brefs possibles';
     } else {
-      els.statusLine.textContent = 'Mémoire active';
+      els.statusLine.textContent = 'Disponible · appel possible';
     }
   }
 
@@ -3326,6 +3358,288 @@
     return state.weather;
   }
 
+  // ---- Pauline Daily Life, Availability & Notifications ----
+  function getEffectiveAvailability() {
+    if (state.paulineLife && state.paulineLife.availability) {
+      return state.paulineLife.availability;
+    }
+    if (window.PaulineLife && typeof window.PaulineLife.isSleepWindow === 'function') {
+      const sleeping = window.PaulineLife.isSleepWindow(Date.now());
+      return {
+        state: sleeping ? 'sleeping' : 'available',
+        canSms: !sleeping,
+        canCall: !sleeping,
+        phaseLabel: sleeping ? 'Mode sommeil (00 h – 05 h)' : 'Disponible',
+        reason: sleeping
+          ? 'Le téléphone de Pauline est éteint entre minuit et 05 h 00.'
+          : 'Disponible pour discuter ou s’appeler.',
+      };
+    }
+    return {
+      state: 'available',
+      canSms: true,
+      canCall: true,
+      phaseLabel: 'Disponible',
+      reason: 'Disponible',
+    };
+  }
+
+  function getCallBlockedMessage(avail) {
+    if (!avail) {
+      return "Pauline n'est pas joignable par appel pour le moment.";
+    }
+    if (avail.state === 'sleeping') {
+      return 'Mode sommeil (00 h 00 – 05 h 00) : le téléphone de Pauline est éteint. Appel impossible avant son réveil à 5 h.';
+    }
+    if (avail.state === 'unavailable') {
+      return (
+        'Pauline est momentanément indisponible (' +
+        (avail.reason || 'sans téléphone') +
+        '). Appel impossible pour le moment.'
+      );
+    }
+    return (
+      'Pauline est occupée (' +
+      (avail.phaseLabel || avail.reason || 'en service') +
+      ') : tu peux lui envoyer un petit SMS, mais elle ne peut pas prendre d’appel pour l’instant.'
+    );
+  }
+
+  function updateLifeAvailabilityUI() {
+    const avail = getEffectiveAvailability();
+    const pendingCount =
+      state.paulineLife && Array.isArray(state.paulineLife.pendingMessages)
+        ? state.paulineLife.pendingMessages.length
+        : 0;
+
+    if (els.voiceModeBtn) {
+      els.voiceModeBtn.classList.toggle('call-blocked', !avail.canCall);
+      els.voiceModeBtn.setAttribute(
+        'title',
+        avail.canCall
+          ? 'Conversation vocale continue'
+          : getCallBlockedMessage(avail)
+      );
+    }
+
+    if (els.chatInput) {
+      if (avail.state === 'sleeping') {
+        els.chatInput.placeholder = 'Mode sommeil (00 h – 05 h) : téléphone de Pauline éteint…';
+      } else if (avail.state === 'unavailable') {
+        els.chatInput.placeholder = 'Pauline est indisponible : ton message sera mis en attente…';
+      } else if (avail.state === 'busy') {
+        els.chatInput.placeholder = 'Envoie un petit SMS à Pauline (appel impossible)…';
+      } else {
+        els.chatInput.placeholder = 'Écris un message à Pauline…';
+      }
+    }
+
+    if (!els.lifeAvailabilityBanner || !els.lifeAvailabilityBannerText) return;
+
+    els.lifeAvailabilityBanner.classList.remove('is-sleeping', 'is-unavailable', 'is-busy');
+    if (avail.state === 'sleeping') {
+      els.lifeAvailabilityBanner.classList.remove('hidden');
+      els.lifeAvailabilityBanner.classList.add('is-sleeping');
+      els.lifeAvailabilityBannerText.textContent =
+        'Mode sommeil (00 h 00 – 05 h 00) : le téléphone de Pauline est éteint. Messages et appels reprennent après 5 h.';
+    } else if (avail.state === 'unavailable' || pendingCount > 0) {
+      els.lifeAvailabilityBanner.classList.remove('hidden');
+      els.lifeAvailabilityBanner.classList.add('is-unavailable');
+      els.lifeAvailabilityBannerText.textContent =
+        pendingCount > 0
+          ? 'Pauline est indisponible : ' +
+            pendingCount +
+            ' message(s) en attente, elle te répondra dès son retour.'
+          : 'Pauline est momentanément indisponible (' + (avail.reason || 'sans téléphone') + ').';
+    } else if (avail.state === 'busy') {
+      els.lifeAvailabilityBanner.classList.remove('hidden');
+      els.lifeAvailabilityBanner.classList.add('is-busy');
+      els.lifeAvailabilityBannerText.textContent =
+        avail.phaseLabel + ' · petits SMS possibles, appels bloqués pour l’instant.';
+    } else {
+      els.lifeAvailabilityBanner.classList.add('hidden');
+      els.lifeAvailabilityBannerText.textContent = '';
+    }
+  }
+
+  function updateNotificationSettingsUI() {
+    if (!els.notifStatusPill || !els.notifEnableBtn) return;
+    const supported = typeof window !== 'undefined' && 'Notification' in window;
+    const permission = supported ? window.Notification.permission : 'denied';
+    const enabled = Boolean(
+      state.paulineLife && state.paulineLife.notifications && state.paulineLife.notifications.enabled
+    );
+
+    els.notifStatusPill.classList.remove('ready', 'error');
+    if (!supported) {
+      els.notifStatusPill.textContent = 'Non supportées';
+      els.notifStatusPill.classList.add('error');
+      els.notifEnableBtn.disabled = true;
+    } else if (permission === 'denied') {
+      els.notifStatusPill.textContent = 'Bloquées par le navigateur';
+      els.notifStatusPill.classList.add('error');
+      els.notifEnableBtn.disabled = false;
+      els.notifEnableBtn.textContent = 'Réessayer l’autorisation';
+    } else if (permission === 'granted' && enabled) {
+      els.notifStatusPill.textContent = 'Activées';
+      els.notifStatusPill.classList.add('ready');
+      els.notifEnableBtn.disabled = false;
+      els.notifEnableBtn.textContent = 'Désactiver';
+    } else {
+      els.notifStatusPill.textContent = 'Désactivées';
+      els.notifEnableBtn.disabled = false;
+      els.notifEnableBtn.textContent = 'Activer les notifications';
+    }
+    if (els.notifTestBtn) {
+      els.notifTestBtn.disabled = !supported || permission !== 'granted';
+    }
+  }
+
+  async function dispatchAvailabilityNotification(payload) {
+    if (!payload || !state.paulineLife || !state.paulineLife.notifications) return false;
+    if (!state.paulineLife.notifications.enabled) return false;
+    if (typeof window === 'undefined' || !('Notification' in window)) return false;
+    if (window.Notification.permission !== 'granted') return false;
+    if (
+      payload.key &&
+      state.paulineLife.notifications.lastNotifiedTransitionKey === payload.key
+    ) {
+      return false;
+    }
+
+    if (window.PaulineLife && typeof window.PaulineLife.markNotificationDelivered === 'function') {
+      window.PaulineLife.markNotificationDelivered(state.paulineLife, payload.key, Date.now());
+      saveJson(STORAGE_KEYS.life, state.paulineLife);
+    }
+
+    const notifOptions = {
+      body: payload.body,
+      icon: './icons/icon-192.png',
+      badge: './icons/icon-192.png',
+      tag: 'pauline-availability',
+      renotify: false,
+    };
+
+    try {
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg && typeof reg.showNotification === 'function') {
+          await reg.showNotification(payload.title || 'Pauline', notifOptions);
+          return true;
+        }
+      }
+      // Fallback quand le Service Worker n'est pas encore actif
+      // eslint-disable-next-line no-new
+      new window.Notification(payload.title || 'Pauline', notifOptions);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function requestOrToggleNotifications() {
+    if (!state.paulineLife || !state.paulineLife.notifications) return;
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      showError("Ce navigateur ne prend pas en charge l'API Notification.");
+      updateNotificationSettingsUI();
+      return;
+    }
+
+    if (window.Notification.permission === 'granted' && state.paulineLife.notifications.enabled) {
+      state.paulineLife.notifications.enabled = false;
+      saveJson(STORAGE_KEYS.life, state.paulineLife);
+      updateNotificationSettingsUI();
+      return;
+    }
+
+    const perm =
+      window.Notification.permission === 'granted'
+        ? 'granted'
+        : await window.Notification.requestPermission();
+    state.paulineLife.notifications.permission = perm;
+    state.paulineLife.notifications.enabled = perm === 'granted';
+    saveJson(STORAGE_KEYS.life, state.paulineLife);
+    updateNotificationSettingsUI();
+
+    if (perm !== 'granted') {
+      showError(
+        'Autorise les notifications dans les paramètres Android/Chrome pour être prévenu dès que Pauline redevient disponible.'
+      );
+    }
+  }
+
+  async function flushPendingMessagesIfPossible() {
+    if (!window.PaulineLife || !state.paulineLife) return;
+    if (state.isSending || state.isFlushingPending) return;
+    const avail = getEffectiveAvailability();
+    if (avail.state === 'sleeping' || (!avail.canSms && avail.state !== 'available')) return;
+    if (!navigator.onLine) return;
+    if (!state.settings.apiKey || !state.settings.apiKey.trim()) return;
+    if (!Array.isArray(state.paulineLife.pendingMessages) || state.paulineLife.pendingMessages.length === 0) {
+      return;
+    }
+
+    state.isFlushingPending = true;
+    try {
+      const drained = window.PaulineLife.consumePendingUserMessages(state.paulineLife);
+      saveJson(STORAGE_KEYS.life, state.paulineLife);
+      updateLifeAvailabilityUI();
+      if (drained.length === 0) return;
+
+      const priorBeforeQueued = state.messages.slice(0, Math.max(0, state.messages.length - drained.length));
+      const combinedUserText = drained.map((d) => d.text).join('\n');
+      const result = await processConversationTurn(combinedUserText, {
+        voiceMode: false,
+        skipAddingUserMessage: true,
+        priorMessagesOverride: priorBeforeQueued,
+      });
+      speakText(result.reply, { emotion: result.emotion });
+    } catch {
+      // Reste silencieux si réseau coupé au moment de la reprise
+    } finally {
+      state.isFlushingPending = false;
+    }
+  }
+
+  function syncPaulineLifeAndNotify(options = {}) {
+    if (!window.PaulineLife || typeof window.PaulineLife.syncLifeState !== 'function') {
+      return null;
+    }
+    const res = window.PaulineLife.syncLifeState(state.paulineLife, {
+      now: options.now,
+      weather: state.weather,
+    });
+    state.paulineLife = res.lifeState;
+
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      state.paulineLife.notifications.permission = window.Notification.permission;
+    }
+
+    saveJson(STORAGE_KEYS.life, state.paulineLife);
+    updateLifeAvailabilityUI();
+    updateStatusLine();
+
+    if (
+      res.shouldNotifyAvailable &&
+      state.paulineLife.notifications.enabled &&
+      !options.suppressNotification
+    ) {
+      void dispatchAvailabilityNotification(res.notificationPayload);
+    }
+
+    const avail = state.paulineLife.availability;
+    if (
+      !options.skipFlushPending &&
+      avail &&
+      avail.state !== 'sleeping' &&
+      (avail.state === 'available' || avail.canSms) &&
+      state.paulineLife.pendingMessages.length > 0
+    ) {
+      void flushPendingMessagesIfPossible();
+    }
+    return res;
+  }
+
   // ---- Gemini API Calls ----
   function buildPaulinePrompt(userMessage, timeContext = {}) {
     const priorMessages = Array.isArray(timeContext.messages)
@@ -3349,6 +3663,7 @@
         events: state.events,
         weather: state.weather,
         memoryUsage: state.memoryUsage,
+        paulineLife: state.paulineLife,
         now: new Date(exchangeNowMs),
       });
     }
@@ -3402,6 +3717,7 @@
         events: state.events,
         weather: state.weather,
         memoryUsage: state.memoryUsage,
+        paulineLife: state.paulineLife,
         now: new Date(exchangeNowMs),
         voiceMode: Boolean(timeContext.voiceMode),
       });
@@ -3529,6 +3845,7 @@
             paulineReply,
             existingMemories: state.memories,
             existingEvents: state.events,
+            paulineLife: state.paulineLife,
             recentMessages: Array.isArray(priorMessagesSnapshot)
               ? priorMessagesSnapshot
               : state.messages.slice(-6),
@@ -3537,7 +3854,7 @@
           const raw = await callGemini(prompt, true);
           if (!raw) return;
           const parsed = window.PaulineContext.parseGeminiJsonSafe(raw);
-          const { addedMemories, eventsChanged, usageChanged } =
+          const { addedMemories, eventsChanged, usageChanged, lifeChanged } =
             window.PaulineContext.applyExtractionResult(parsed, state, createId, exchangeNowMs);
 
           if (addedMemories.length > 0) {
@@ -3550,6 +3867,10 @@
           }
           if (usageChanged) {
             saveJson(STORAGE_KEYS.memoryUsage, state.memoryUsage);
+          }
+          if (lifeChanged) {
+            saveJson(STORAGE_KEYS.life, state.paulineLife);
+            syncPaulineLifeAndNotify();
           }
           return;
         }
@@ -3612,7 +3933,11 @@
       turnId !== state.activeTurnId || Boolean(signal && signal.aborted);
 
     const exchangeNow = Date.now();
-    const priorMessages = state.messages.slice();
+    const skipAddingUserMessage = Boolean(options && options.skipAddingUserMessage);
+    const priorMessages =
+      options && Array.isArray(options.priorMessagesOverride)
+        ? options.priorMessagesOverride.slice()
+        : state.messages.slice();
     let previousExchangeAt = null;
     if (priorMessages.length > 0) {
       for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
@@ -3626,17 +3951,19 @@
       previousExchangeAt = resolveMsgEpochMs(state.lastExchangeAt);
     }
 
-    const userMsg = {
-      id: createId(),
-      sender: 'user',
-      text: cleanText,
-      ...buildMsgTimestampFields(exchangeNow),
-    };
+    if (!skipAddingUserMessage) {
+      const userMsg = {
+        id: createId(),
+        sender: 'user',
+        text: cleanText,
+        ...buildMsgTimestampFields(exchangeNow),
+      };
 
-    state.messages.push(userMsg);
-    saveJson(STORAGE_KEYS.messages, state.messages);
-    state.lastExchangeAt = exchangeNow;
-    saveJson(STORAGE_KEYS.lastExchangeAt, exchangeNow);
+      state.messages.push(userMsg);
+      saveJson(STORAGE_KEYS.messages, state.messages);
+      state.lastExchangeAt = exchangeNow;
+      saveJson(STORAGE_KEYS.lastExchangeAt, exchangeNow);
+    }
 
     state.isSending = true;
     updateSendButtonState();
@@ -3787,6 +4114,12 @@
         throw createTurnAbortError();
       }
 
+      syncPaulineLifeAndNotify({ skipFlushPending: true });
+      const callAvail = getEffectiveAvailability();
+      if (!callAvail.canCall) {
+        throw new Error(getCallBlockedMessage(callAvail));
+      }
+
       const greetingPayload =
         window.PaulineContext && typeof window.PaulineContext.buildPaulineVoiceGreetingPayload === 'function'
           ? window.PaulineContext.buildPaulineVoiceGreetingPayload({
@@ -3797,6 +4130,7 @@
               events: state.events,
               weather: state.weather,
               memoryUsage: state.memoryUsage,
+              paulineLife: state.paulineLife,
               now: new Date(exchangeNow),
             })
           : buildPaulinePrompt(
@@ -3877,6 +4211,41 @@
       return;
     }
 
+    syncPaulineLifeAndNotify({ skipFlushPending: true });
+    const avail = getEffectiveAvailability();
+
+    if (avail.state === 'sleeping') {
+      showError(
+        'Mode sommeil (00 h 00 – 05 h 00) : le téléphone de Pauline est éteint. Elle ne reçoit pas les messages ni les appels avant son réveil à 5 h.'
+      );
+      return;
+    }
+
+    if (avail.state === 'unavailable') {
+      const queuedNow = Date.now();
+      const userMsg = {
+        id: createId(),
+        sender: 'user',
+        text: cleanText,
+        ...buildMsgTimestampFields(queuedNow),
+      };
+      state.messages.push(userMsg);
+      saveJson(STORAGE_KEYS.messages, state.messages);
+      state.lastExchangeAt = queuedNow;
+      saveJson(STORAGE_KEYS.lastExchangeAt, queuedNow);
+      if (window.PaulineLife && typeof window.PaulineLife.queuePendingUserMessage === 'function') {
+        window.PaulineLife.queuePendingUserMessage(state.paulineLife, cleanText, queuedNow, avail.reason);
+        saveJson(STORAGE_KEYS.life, state.paulineLife);
+      }
+      els.chatInput.value = '';
+      resizeChatInput();
+      updateSendButtonState();
+      renderMessages();
+      updateLifeAvailabilityUI();
+      updateStatusLine();
+      return;
+    }
+
     if (!state.settings.apiKey || !state.settings.apiKey.trim()) {
       openSettingsDialog();
       showError('Renseigne ta clé API Gemini dans Paramètres pour discuter avec Pauline.');
@@ -3906,6 +4275,7 @@
         ? 'gemini-3.5-flash-lite'
         : state.settings.model;
     updatePiperUI();
+    updateNotificationSettingsUI();
     renderPiperDiagUI();
     refreshPiperStoredStatus();
     logAndRenderVoices();
@@ -3946,6 +4316,7 @@
       updateConnectivityBanner();
       updateStatusLine();
       refreshWeatherIfNeeded();
+      syncPaulineLifeAndNotify();
     });
 
     window.addEventListener('offline', () => {
@@ -3956,6 +4327,7 @@
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'visible') {
         refreshWeatherIfNeeded();
+        syncPaulineLifeAndNotify();
         if (state.audioCtx && state.audioCtx.state === 'suspended' && state.isSpeaking) {
           state.audioCtx.resume().catch(() => undefined);
         }
@@ -4184,6 +4556,47 @@
       }
     });
 
+    if (els.voiceModeBtn) {
+      els.voiceModeBtn.addEventListener(
+        'click',
+        (event) => {
+          syncPaulineLifeAndNotify({ skipFlushPending: true });
+          const avail = getEffectiveAvailability();
+          if (!avail.canCall) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            showError(getCallBlockedMessage(avail));
+          }
+        },
+        true
+      );
+    }
+
+    if (els.notifEnableBtn) {
+      els.notifEnableBtn.addEventListener('click', () => {
+        void requestOrToggleNotifications();
+      });
+    }
+
+    if (els.notifTestBtn) {
+      els.notifTestBtn.addEventListener('click', () => {
+        if (!state.paulineLife || !state.paulineLife.notifications) return;
+        const wasEnabled = state.paulineLife.notifications.enabled;
+        state.paulineLife.notifications.enabled = true;
+        const key = 'manual-test-' + Date.now();
+        void dispatchAvailabilityNotification({
+          key,
+          title: window.PaulineLife ? window.PaulineLife.AVAILABILITY_NOTIFICATION_TITLE : 'Pauline',
+          body: window.PaulineLife
+            ? window.PaulineLife.AVAILABILITY_NOTIFICATION_BODY
+            : "Pauline est de nouveau disponible ❤️ Tu peux l'appeler si tu le souhaites.",
+        }).finally(() => {
+          state.paulineLife.notifications.enabled = wasEnabled;
+          saveJson(STORAGE_KEYS.life, state.paulineLife);
+        });
+      });
+    }
+
     els.addMemoryBtn.addEventListener('click', () => openMemoryDialog(null));
 
     els.settingsForm.addEventListener('keydown', (event) => {
@@ -4312,9 +4725,12 @@
     renderMemories();
     logAndRenderVoices();
     updatePiperUI();
+    updateNotificationSettingsUI();
     refreshPiperStoredStatus();
     refreshWeatherIfNeeded();
+    syncPaulineLifeAndNotify({ suppressNotification: false });
     setInterval(() => refreshWeatherIfNeeded(), 60 * 60 * 1000);
+    setInterval(() => syncPaulineLifeAndNotify(), 30 * 1000);
     bindEvents();
     if (window.PaulineVoiceMode && typeof window.PaulineVoiceMode.init === 'function') {
       window.PaulineVoiceMode.init({
