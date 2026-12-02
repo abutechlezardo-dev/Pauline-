@@ -159,12 +159,17 @@
     lastExchangeAt: loadJson(STORAGE_KEYS.lastExchangeAt, null),
     settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.settings, {}) },
     isSending: false,
+    activeTurnId: 0,
     isListening: false,
     isSpeaking: false,
     speechRunId: 0,
     activeStopAudio: null,
     activePauseCancel: null,
+    activeBrowserSpeechResolve: null,
     audioCtx: null,
+    voiceAnalyser: null,
+    voiceAnalyserData: null,
+    piperAudioActive: false,
     editingMemoryId: null,
     deferredPrompt: null,
     recognition: null,
@@ -806,10 +811,10 @@
   }
 
   // ---- Speech Synthesis (Piper Siwis prosody + French normalization + fr-CA fallback) ----
-  function sanitizeTextForSpeech(rawText) {
+  function sanitizeTextForSpeech(rawText, options = {}) {
     if (!rawText) return '';
     if (window.PaulineSpeech && typeof window.PaulineSpeech.normalizeFrenchForSpeech === 'function') {
-      return window.PaulineSpeech.normalizeFrenchForSpeech(rawText);
+      return window.PaulineSpeech.normalizeFrenchForSpeech(rawText, options);
     }
     return rawText
       .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, ' ')
@@ -1887,6 +1892,44 @@
     return state.audioCtx;
   }
 
+  function ensureVoiceAnalyserNode(audioCtx) {
+    if (!audioCtx || typeof audioCtx.createAnalyser !== 'function') return null;
+    if (!state.voiceAnalyser || state.voiceAnalyser.context !== audioCtx) {
+      try {
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.72;
+        analyser.connect(audioCtx.destination);
+        state.voiceAnalyser = analyser;
+        state.voiceAnalyserData = new Uint8Array(analyser.frequencyBinCount);
+      } catch {
+        return null;
+      }
+    }
+    return state.voiceAnalyser;
+  }
+
+  function getVoiceAudioEnergyLevel() {
+    if (!state.isSpeaking || !state.piperAudioActive) return 0;
+    const analyser = state.voiceAnalyser;
+    const data = state.voiceAnalyserData;
+    if (!analyser || !data || typeof analyser.getByteTimeDomainData !== 'function') {
+      return 0;
+    }
+    try {
+      analyser.getByteTimeDomainData(data);
+      let sumSq = 0;
+      for (let i = 0; i < data.length; i += 1) {
+        const norm = (data[i] - 128) / 128;
+        sumSq += norm * norm;
+      }
+      const rms = Math.sqrt(sumSq / data.length);
+      return Math.max(0, Math.min(1, rms * 3.4));
+    } catch {
+      return 0;
+    }
+  }
+
   function trimPcmSilence(samples, sampleRate) {
     if (!samples || samples.length === 0) return samples;
     const threshold = 0.003;
@@ -2080,7 +2123,8 @@
         lastNode = gainNode;
       }
 
-      lastNode.connect(audioCtx.destination);
+      const voiceAnalyser = ensureVoiceAnalyserNode(audioCtx);
+      lastNode.connect(voiceAnalyser || audioCtx.destination);
 
       const scheduledPerfMs = performance.now();
       if (typeof onScheduledCb === 'function') {
@@ -2251,6 +2295,7 @@
   function stopSpeaking() {
     const cancelledRunId = state.speechRunId;
     state.speechRunId += 1;
+    state.piperAudioActive = false;
     cancelPiperWorkerRun(cancelledRunId);
     if (typeof state.activePauseCancel === 'function') {
       const cancelPause = state.activePauseCancel;
@@ -2262,6 +2307,11 @@
       state.activeStopAudio = null;
       stopFn();
     }
+    if (typeof state.activeBrowserSpeechResolve === 'function') {
+      const resolveBrowser = state.activeBrowserSpeechResolve;
+      state.activeBrowserSpeechResolve = null;
+      resolveBrowser();
+    }
     if ('speechSynthesis' in window) {
       window.speechSynthesis.cancel();
     }
@@ -2271,84 +2321,118 @@
   }
 
   function speakWithBrowserSynthesis(cleanText, runId, options = {}) {
+    if (runId === state.speechRunId) {
+      state.piperAudioActive = false;
+    }
     if (!('speechSynthesis' in window) || !cleanText || runId !== state.speechRunId) {
       state.isSpeaking = false;
       updateStatusLine();
       updatePiperUI();
-      return;
+      return Promise.resolve();
     }
 
-    window.speechSynthesis.cancel();
+    return new Promise((resolveDone) => {
+      let settled = false;
+      const finishDone = () => {
+        if (settled) return;
+        settled = true;
+        if (state.activeBrowserSpeechResolve === finishDone) {
+          state.activeBrowserSpeechResolve = null;
+        }
+        resolveDone();
+      };
+      state.activeBrowserSpeechResolve = finishDone;
 
-    const segments =
-      window.PaulineSpeech && typeof window.PaulineSpeech.segmentExpressiveSpeech === 'function'
-        ? window.PaulineSpeech.segmentExpressiveSpeech(cleanText, options.emotion)
-        : [{ text: cleanText, kind: 'statement', audioProfile: { baseRate: 1.0 } }];
+      window.speechSynthesis.cancel();
 
-    const preferredVoice = selectBestFrenchVoice();
-    const emotionKey = String(options.emotion || 'neutre').toLowerCase();
-    let idx = 0;
+      const segments =
+        window.PaulineSpeech && typeof window.PaulineSpeech.segmentExpressiveSpeech === 'function'
+          ? window.PaulineSpeech.segmentExpressiveSpeech(cleanText, options.emotion)
+          : [{ text: cleanText, kind: 'statement', audioProfile: { baseRate: 1.0 } }];
 
-    const speakNext = () => {
-      if (runId !== state.speechRunId) return;
-      if (idx >= segments.length) {
-        state.isSpeaking = false;
-        updateStatusLine();
-        updatePiperUI();
-        return;
-      }
+      const preferredVoice = selectBestFrenchVoice();
+      const emotionKey = String(options.emotion || 'neutre').toLowerCase();
+      let idx = 0;
 
-      const seg = segments[idx];
-      idx += 1;
-      const utterance = new SpeechSynthesisUtterance(seg.text);
-      const baseBrowserRate =
-        emotionKey === 'tristesse' || emotionKey === 'tendresse' || emotionKey === 'amour'
-          ? 0.88
-          : emotionKey === 'joie' || emotionKey === 'rire' || emotionKey === 'surprise'
-            ? 0.96
-            : 0.92;
-      utterance.rate = Math.max(
-        0.78,
-        Math.min(1.08, baseBrowserRate * (seg.audioProfile ? seg.audioProfile.baseRate : 1))
-      );
-      utterance.pitch =
-        seg.kind === 'question'
-          ? 1.07
-          : seg.kind === 'exclamation'
-            ? 1.04
-            : emotionKey === 'tristesse'
-              ? 0.94
-              : 1.0;
-      utterance.lang = preferredVoice ? preferredVoice.lang || 'fr-CA' : 'fr-CA';
-      if (preferredVoice) {
-        utterance.voice = preferredVoice;
-      }
-
-      utterance.onstart = () => {
+      const speakNext = () => {
         if (runId !== state.speechRunId) {
-          window.speechSynthesis.cancel();
+          finishDone();
           return;
         }
-        state.isSpeaking = true;
-        updateStatusLine();
-        updatePiperUI();
-      };
-      utterance.onend = () => {
-        if (runId !== state.speechRunId) return;
-        speakNext();
-      };
-      utterance.onerror = () => {
-        if (runId === state.speechRunId) {
+        if (idx >= segments.length) {
           state.isSpeaking = false;
           updateStatusLine();
           updatePiperUI();
+          finishDone();
+          return;
+        }
+
+        const seg = segments[idx];
+        idx += 1;
+        const utterance = new SpeechSynthesisUtterance(seg.text);
+        const baseBrowserRate =
+          emotionKey === 'tristesse' || emotionKey === 'tendresse' || emotionKey === 'amour'
+            ? 0.88
+            : emotionKey === 'joie' || emotionKey === 'rire' || emotionKey === 'surprise'
+              ? 0.96
+              : 0.92;
+        utterance.rate = Math.max(
+          0.78,
+          Math.min(1.08, baseBrowserRate * (seg.audioProfile ? seg.audioProfile.baseRate : 1))
+        );
+        utterance.pitch =
+          seg.kind === 'question'
+            ? 1.07
+            : seg.kind === 'exclamation'
+              ? 1.04
+              : emotionKey === 'tristesse'
+                ? 0.94
+                : 1.0;
+        utterance.lang = preferredVoice ? preferredVoice.lang || 'fr-CA' : 'fr-CA';
+        if (preferredVoice) {
+          utterance.voice = preferredVoice;
+        }
+
+        utterance.onstart = () => {
+          if (runId !== state.speechRunId) {
+            window.speechSynthesis.cancel();
+            finishDone();
+            return;
+          }
+          state.isSpeaking = true;
+          updateStatusLine();
+          updatePiperUI();
+        };
+        utterance.onend = () => {
+          if (runId !== state.speechRunId) {
+            finishDone();
+            return;
+          }
+          speakNext();
+        };
+        utterance.onerror = () => {
+          if (runId === state.speechRunId) {
+            state.isSpeaking = false;
+            updateStatusLine();
+            updatePiperUI();
+          }
+          finishDone();
+        };
+
+        try {
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          if (runId === state.speechRunId) {
+            state.isSpeaking = false;
+            updateStatusLine();
+            updatePiperUI();
+          }
+          finishDone();
         }
       };
 
-      window.speechSynthesis.speak(utterance);
-    };
-
-    speakNext();
+      speakNext();
+    });
   }
 
   const mainEpochBaseMs =
@@ -2824,6 +2908,8 @@
           } catch (playErr) {
             throw wrapPiperStageError('Lecture Audio', playErr);
           }
+          if (runId !== state.speechRunId) return;
+          state.piperAudioActive = true;
           playedAnyChunk = true;
           pumpSynthesisQueue(Math.max(completedCount, i + 1));
         } else {
@@ -2855,39 +2941,45 @@
         }
       }
 
+      if (runId !== state.speechRunId) {
+        return;
+      }
+
+      state.piperAudioActive = false;
+
       if (diagRun.segments.length > 0 && !diagRecorded) {
         diagRecorded = true;
         recordPiperDiagRun(diagRun);
       }
 
-      if (runId === state.speechRunId) {
-        state.piper.status = 'ready';
-        state.piper.verified = true;
-        state.piper.lastError = '';
-        state.piper.message = '';
-        if (state.settings.piperNeedsVerification) {
-          state.settings.piperNeedsVerification = false;
-          saveJson(STORAGE_KEYS.settings, state.settings);
-        }
-        state.isSpeaking = false;
-        updateStatusLine();
-        updatePiperUI();
+      state.piper.status = 'ready';
+      state.piper.verified = true;
+      state.piper.lastError = '';
+      state.piper.message = '';
+      if (state.settings.piperNeedsVerification) {
+        state.settings.piperNeedsVerification = false;
+        saveJson(STORAGE_KEYS.settings, state.settings);
       }
+      state.isSpeaking = false;
+      updateStatusLine();
+      updatePiperUI();
     } catch (err) {
-      if (diagRun.segments.length > 0 && !diagRecorded) {
-        diagRecorded = true;
-        recordPiperDiagRun(diagRun);
-      }
       if (audioQueue) {
         audioQueue.stopAll();
       }
       if ((err && err.cancelled) || runId !== state.speechRunId) {
         if (runId === state.speechRunId) {
+          state.piperAudioActive = false;
           state.isSpeaking = false;
           updateStatusLine();
           updatePiperUI();
         }
         return;
+      }
+
+      if (diagRun.segments.length > 0 && !diagRecorded) {
+        diagRecorded = true;
+        recordPiperDiagRun(diagRun);
       }
 
       const errMsg = formatPiperError(err);
@@ -2905,17 +2997,16 @@
       }
       updatePiperUI();
 
-      if (runId === state.speechRunId) {
-        if (!playedAnyChunk) {
-          if (!options.isTest) {
-            showError('Voix Piper indisponible (' + errMsg + '). Voix navigateur utilisée.');
-          }
-          speakWithBrowserSynthesis(cleanText, runId, options);
-        } else {
-          state.isSpeaking = false;
-          updateStatusLine();
-          updatePiperUI();
+      state.piperAudioActive = false;
+      if (!playedAnyChunk) {
+        if (!options.isTest) {
+          showError('Voix Piper indisponible (' + errMsg + '). Voix navigateur utilisée.');
         }
+        await speakWithBrowserSynthesis(cleanText, runId, options);
+      } else {
+        state.isSpeaking = false;
+        updateStatusLine();
+        updatePiperUI();
       }
     }
   }
@@ -2978,7 +3069,7 @@
     const ignoreVoiceToggle = Boolean(options.ignoreVoiceToggle);
     if (!ignoreVoiceToggle && !state.settings.voiceEnabled) return;
 
-    const clean = sanitizeTextForSpeech(rawText);
+    const clean = sanitizeTextForSpeech(rawText, { emotion: options.emotion });
     if (!clean) return;
 
     stopSpeaking();
@@ -2997,7 +3088,7 @@
     if (wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready') {
       await speakWithPiper(clean, runId, options);
     } else {
-      speakWithBrowserSynthesis(clean, runId, options);
+      await speakWithBrowserSynthesis(clean, runId, options);
     }
   }
 
@@ -3112,12 +3203,49 @@
   }
 
   // ---- Weather & Real-Time Context Helpers ----
+  const VOICE_BLOCKED_WHILE_SMS_MSG =
+    'Pauline finit sa réponse écrite, tu pourras lancer l’appel dans un instant.';
+
+  function createTurnAbortError() {
+    const abortErr = new Error('Requête annulée.');
+    abortErr.name = 'AbortError';
+    return abortErr;
+  }
+
   async function refreshWeatherIfNeeded(options = {}) {
+    const signal = options && options.signal ? options.signal : null;
+    if (signal && signal.aborted) {
+      throw createTurnAbortError();
+    }
     if (!window.PaulineContext) return state.weather;
-    const { weather, refreshed } = await window.PaulineContext.ensureFreshWeather(
+
+    const weatherPromise = window.PaulineContext.ensureFreshWeather(
       state.weather,
       options
     );
+
+    let result;
+    if (signal) {
+      let onAbort = null;
+      const abortPromise = new Promise((_, reject) => {
+        onAbort = () => reject(createTurnAbortError());
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      try {
+        result = await Promise.race([weatherPromise, abortPromise]);
+      } finally {
+        if (onAbort) {
+          signal.removeEventListener('abort', onAbort);
+        }
+      }
+      if (signal.aborted) {
+        throw createTurnAbortError();
+      }
+    } else {
+      result = await weatherPromise;
+    }
+
+    const { weather, refreshed } = result || {};
     state.weather = weather;
     if (refreshed && weather) {
       saveJson(STORAGE_KEYS.weather, weather);
@@ -3202,13 +3330,14 @@
         weather: state.weather,
         memoryUsage: state.memoryUsage,
         now: new Date(exchangeNowMs),
+        voiceMode: Boolean(timeContext.voiceMode),
       });
     }
 
     return buildPaulinePrompt(userMessage, timeContext);
   }
 
-  async function callGemini(promptOrPayload, jsonMode = false) {
+  async function callGemini(promptOrPayload, jsonMode = false, options = {}) {
     const apiKey = state.settings.apiKey.trim();
     const model =
       !state.settings.model || OBSOLETE_MODELS.has(state.settings.model)
@@ -3254,6 +3383,16 @@
     }
 
     const controller = new AbortController();
+    const externalSignal = options && options.signal ? options.signal : null;
+    if (externalSignal && externalSignal.aborted) {
+      const abortErr = new Error('Requête annulée.');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
     const timeoutId = setTimeout(() => controller.abort(), 30000);
 
     try {
@@ -3297,6 +3436,9 @@
       return text;
     } finally {
       clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
     }
   }
 
@@ -3370,27 +3512,15 @@
     }
   }
 
-  async function sendMessage(rawText) {
-    const cleanText = (rawText || '').trim();
-    if (!cleanText || state.isSending) return;
-
-    if (state.isListening) {
-      stopListening();
-    }
-    unlockAudioForSpeech();
-    stopSpeaking();
-    hideError();
-
-    if (!navigator.onLine) {
-      showError('Tu es hors ligne : reconnecte-toi pour envoyer un message à Pauline.');
-      return;
+  async function processConversationTurn(cleanText, options = {}) {
+    const signal = options && options.signal ? options.signal : null;
+    if (signal && signal.aborted) {
+      throw createTurnAbortError();
     }
 
-    if (!state.settings.apiKey || !state.settings.apiKey.trim()) {
-      openSettingsDialog();
-      showError('Renseigne ta clé API Gemini dans Paramètres pour discuter avec Pauline.');
-      return;
-    }
+    const turnId = (state.activeTurnId += 1);
+    const isTurnStale = () =>
+      turnId !== state.activeTurnId || Boolean(signal && signal.aborted);
 
     const exchangeNow = Date.now();
     const priorMessages = state.messages.slice();
@@ -3419,28 +3549,42 @@
     state.lastExchangeAt = exchangeNow;
     saveJson(STORAGE_KEYS.lastExchangeAt, exchangeNow);
 
-    els.chatInput.value = '';
-    resizeChatInput();
     state.isSending = true;
     updateSendButtonState();
     updateStatusLine();
     renderMessages();
 
-    await refreshWeatherIfNeeded({ timeoutMs: 3000 });
-    const chatPayload = buildPaulineChatPayload(cleanText, {
-      messages: priorMessages,
-      previousExchangeAt,
-      nowMs: exchangeNow,
-    });
-
     try {
-      const rawReply = await callGemini(chatPayload, window.PaulineContext ? 'chat' : false);
+      await refreshWeatherIfNeeded({ timeoutMs: 3000, signal });
+      if (isTurnStale()) {
+        throw createTurnAbortError();
+      }
+
+      const chatPayload = buildPaulineChatPayload(cleanText, {
+        messages: priorMessages,
+        previousExchangeAt,
+        nowMs: exchangeNow,
+        voiceMode: Boolean(options.voiceMode),
+      });
+
+      const rawReply = await callGemini(chatPayload, window.PaulineContext ? 'chat' : false, {
+        signal,
+      });
+
+      if (isTurnStale()) {
+        throw createTurnAbortError();
+      }
+
       const parsedReply = window.PaulineContext
         ? window.PaulineContext.parsePaulineChatResponse(rawReply)
         : { reply: String(rawReply || '').trim(), emotion: 'neutre' };
 
       if (!parsedReply.reply) {
         throw new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
+      }
+
+      if (isTurnStale()) {
+        throw createTurnAbortError();
       }
 
       const replyNow = Date.now();
@@ -3460,14 +3604,58 @@
       updateSendButtonState();
       updateStatusLine();
       renderMessages();
+      if (els.errorBannerText.textContent === VOICE_BLOCKED_WHILE_SMS_MSG) {
+        hideError();
+      }
 
-      speakText(parsedReply.reply, { emotion: parsedReply.emotion });
       maybeExtractMemory(cleanText, parsedReply.reply, exchangeNow);
+      return {
+        reply: parsedReply.reply,
+        emotion: parsedReply.emotion,
+      };
     } catch (err) {
-      state.isSending = false;
-      updateSendButtonState();
-      updateStatusLine();
-      renderMessages();
+      if (turnId === state.activeTurnId) {
+        state.isSending = false;
+        updateSendButtonState();
+        updateStatusLine();
+        renderMessages();
+        if (els.errorBannerText.textContent === VOICE_BLOCKED_WHILE_SMS_MSG) {
+          hideError();
+        }
+      }
+      throw err;
+    }
+  }
+
+  async function sendMessage(rawText) {
+    const cleanText = (rawText || '').trim();
+    if (!cleanText || state.isSending) return;
+
+    if (state.isListening) {
+      stopListening();
+    }
+    unlockAudioForSpeech();
+    stopSpeaking();
+    hideError();
+
+    if (!navigator.onLine) {
+      showError('Tu es hors ligne : reconnecte-toi pour envoyer un message à Pauline.');
+      return;
+    }
+
+    if (!state.settings.apiKey || !state.settings.apiKey.trim()) {
+      openSettingsDialog();
+      showError('Renseigne ta clé API Gemini dans Paramètres pour discuter avec Pauline.');
+      return;
+    }
+
+    els.chatInput.value = '';
+    resizeChatInput();
+
+    try {
+      const result = await processConversationTurn(cleanText, { voiceMode: false });
+      speakText(result.reply, { emotion: result.emotion });
+    } catch (err) {
       showError(
         err && err.name === 'AbortError'
           ? 'Pauline met un peu trop de temps à répondre. Réessaie dans un instant.'
@@ -3894,6 +4082,41 @@
     refreshWeatherIfNeeded();
     setInterval(() => refreshWeatherIfNeeded(), 60 * 60 * 1000);
     bindEvents();
+    if (window.PaulineVoiceMode && typeof window.PaulineVoiceMode.init === 'function') {
+      window.PaulineVoiceMode.init({
+        isOnline: () => navigator.onLine,
+        hasApiKey: () => Boolean(state.settings.apiKey && state.settings.apiKey.trim()),
+        isTurnBusy: () => state.isSending,
+        notifyVoiceBlockedWhileSending: () => {
+          showError(VOICE_BLOCKED_WHILE_SMS_MSG);
+        },
+        openSettings: () => openSettingsDialog(),
+        unlockAudio: () => unlockAudioForSpeech(),
+        getCurrentEmotion: () =>
+          window.PaulineContext && typeof window.PaulineContext.getLastPaulineEmotion === 'function'
+            ? window.PaulineContext.getLastPaulineEmotion(state.messages)
+            : 'neutre',
+        getEmotionPhoto: (emotion) =>
+          window.PaulineContext && typeof window.PaulineContext.getPaulineEmotionPhoto === 'function'
+            ? window.PaulineContext.getPaulineEmotionPhoto(emotion)
+            : 'assets/emotions/neutre.jpg',
+        sendVoiceTurn: (cleanText, opts) =>
+          processConversationTurn(cleanText, { ...opts, voiceMode: true }),
+        speakReply: (replyText, opts) =>
+          speakText(replyText, { ...(opts || {}), ignoreVoiceToggle: true }),
+        stopSpeaking: () => stopSpeaking(),
+        isSpeaking: () => state.isSpeaking,
+        stopDictation: () => {
+          if (state.isListening) {
+            stopListening();
+          }
+        },
+        isAudioAnalyserActive: () => Boolean(state.voiceAnalyser && state.piperAudioActive),
+        getVoiceEnergyLevel: () => getVoiceAudioEnergyLevel(),
+        getSpeechRecognitionCtor: () =>
+          window.SpeechRecognition || window.webkitSpeechRecognition,
+      });
+    }
   }
 
   init();

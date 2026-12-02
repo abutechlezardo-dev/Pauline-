@@ -181,6 +181,20 @@
               </button>
 
               <button
+                type="button"
+                id="voice-mode-btn"
+                class="voice-call-btn"
+                aria-label="Démarrer une conversation vocale continue avec Pauline"
+                title="Conversation vocale continue"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path
+                    d="M6.62 10.79a15.05 15.05 0 0 0 6.59 6.59l2.2-2.2a1 1 0 0 1 1.01-.24c1.12.37 2.33.57 3.58.57a1 1 0 0 1 1 1V20a1 1 0 0 1-1 1C10.61 21 3 13.39 3 4a1 1 0 0 1 1-1h3.5a1 1 0 0 1 1 1c0 1.25.2 2.46.57 3.58a1 1 0 0 1-.25 1.01l-2.2 2.2z"
+                  />
+                </svg>
+              </button>
+
+              <button
                 type="submit"
                 id="send-btn"
                 class="circle-action-btn send-btn"
@@ -457,6 +471,79 @@
       </div>
     </div>
 
+    <!-- Immersive Continuous Voice Conversation Mode -->
+    <div
+      id="voice-mode-overlay"
+      class="voice-mode-overlay hidden"
+      role="dialog"
+      aria-modal="true"
+      aria-hidden="true"
+      aria-label="Conversation vocale avec Pauline"
+      data-phase="inactive"
+    >
+      <div class="voice-portrait-stage" aria-hidden="true">
+        <img
+          id="voice-portrait-a"
+          src="assets/emotions/neutre.jpg"
+          alt="Portrait de Pauline"
+          class="voice-portrait-img active"
+          data-emotion="neutre"
+        />
+        <img
+          id="voice-portrait-b"
+          src="assets/emotions/neutre.jpg"
+          alt="Portrait de Pauline"
+          class="voice-portrait-img"
+          data-emotion="neutre"
+        />
+        <div class="voice-portrait-vignette"></div>
+      </div>
+
+      <div class="voice-orb-stage">
+        <button
+          type="button"
+          id="voice-orb-btn"
+          class="voice-orb-btn"
+          aria-label="Animation vocale de Pauline. Toucher pour interrompre ou envoyer."
+        >
+          <canvas id="voice-orb-canvas" class="voice-orb-canvas" width="220" height="220"></canvas>
+        </button>
+        <p id="voice-state-label" class="voice-state-label" aria-live="polite">À ton écoute…</p>
+        <p id="voice-transcript-hint" class="voice-transcript-hint hidden" aria-live="off"></p>
+      </div>
+
+      <div id="voice-error-box" class="voice-error-box hidden" role="alert">
+        <p id="voice-error-text" class="voice-error-text"></p>
+        <div class="voice-error-actions">
+          <button type="button" id="voice-error-retry-btn" class="primary-btn small-btn">
+            Réessayer
+          </button>
+          <button type="button" id="voice-error-settings-btn" class="ghost-btn small-btn hidden">
+            Paramètres
+          </button>
+          <button type="button" id="voice-error-exit-btn" class="ghost-btn small-btn">
+            Revenir aux messages
+          </button>
+        </div>
+      </div>
+
+      <div class="voice-controls-bar">
+        <button
+          type="button"
+          id="voice-hangup-btn"
+          class="voice-hangup-btn"
+          aria-label="Raccrocher et revenir aux messages"
+          title="Raccrocher"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path
+              d="M12 9c-1.6 0-3.15.25-4.6.72v3.1c0 .39-.23.74-.56.9-.98.49-1.87 1.12-2.66 1.85-.18.18-.43.28-.7.28-.28 0-.53-.11-.71-.29L.29 13.08a.956.956 0 0 1 0-1.36C3.46 8.83 7.53 7 12 7s8.54 1.83 11.71 4.72c.38.37.38.99 0 1.36l-2.48 2.48c-.18.18-.43.29-.71.29-.27 0-.52-.11-.7-.28-.79-.74-1.69-1.36-2.67-1.85a.996.996 0 0 1-.56-.9v-3.1C15.15 9.25 13.6 9 12 9z"
+            />
+          </svg>
+        </button>
+      </div>
+    </div>
+
     <script type="importmap">
       {
         "imports": {
@@ -468,6 +555,7 @@
     </script>
     <script src="pauline-context.js" defer></script>
     <script src="pauline-speech.js" defer></script>
+    <script src="pauline-voice-mode.js" defer></script>
     <script src="app.js" defer></script>
     <script>
       if ('serviceWorker' in navigator) {

@@ -191,7 +191,431 @@
     return words + ' ' + (usePlural ? unitPlural : unitSingular);
   }
 
-  function normalizeFrenchForSpeech(rawText) {
+  function formatCurrencyAmountFrench(numStr, symbol) {
+    if (symbol === '€') {
+      const centMatch = String(numStr).match(/^(-?)(\d+)[.,](\d{1,2})$/);
+      if (centMatch) {
+        const sign = centMatch[1] === '-' ? 'moins ' : '';
+        const euros = Number(centMatch[2]);
+        const centsRaw = centMatch[3].length === 1 ? centMatch[3] + '0' : centMatch[3];
+        const cents = Number(centsRaw);
+        const euroWords =
+          integerToFrenchWords(euros) + ' euro' + (euros > 1 ? 's' : '');
+        if (cents === 0) return sign + euroWords;
+        return sign + euroWords + ' ' + integerToFrenchWords(cents);
+      }
+      return formatStandardUnitFrench(numStr, 'euro', 'euros', false);
+    }
+    if (symbol === '$') {
+      return formatStandardUnitFrench(numStr, 'dollar', 'dollars', false);
+    }
+    if (symbol === '£') {
+      return formatStandardUnitFrench(numStr, 'livre', 'livres', true);
+    }
+    return String(numStr) + ' ' + String(symbol);
+  }
+
+  function mapTariffPerUnitFrench(rawPer) {
+    const key = String(rawPer || '').toLowerCase().replace(/\.$/, '');
+    const map = {
+      h: 'heure',
+      heure: 'heure',
+      heures: 'heure',
+      j: 'jour',
+      jour: 'jour',
+      jours: 'jour',
+      semaine: 'semaine',
+      semaines: 'semaine',
+      mois: 'mois',
+      an: 'an',
+      ans: 'an',
+      année: 'année',
+      années: 'année',
+      personne: 'personne',
+      personnes: 'personne',
+      pers: 'personne',
+      kg: 'kilo',
+      kilo: 'kilo',
+      kilos: 'kilo',
+      l: 'litre',
+      litre: 'litre',
+      litres: 'litre',
+      km: 'kilomètre',
+      kilomètre: 'kilomètre',
+      kilomètres: 'kilomètre',
+    };
+    return ' par ' + (map[key] || key);
+  }
+
+  /**
+   * Registre extensible de prononciation pour Piper / eSpeak-NG (français).
+   * S'applique exclusivement au texte envoyé à la synthèse vocale (jamais à l'affichage UI).
+   *
+   * Structure par phases ordonnées :
+   * - preUnitRules : motifs contenant des chiffres/barres obliques à traiter avant dates et heures.
+   * - postUnitRules : abréviations/unités à barre oblique sans chiffre ou après expansion de devises.
+   * - onomatopoeiaRules : interjections vocales résolues selon ponctuation, contexte et émotion.
+   * - lexicalRules : substitutions lexicales mot-entier insensibles à la casse (enabled: true/false).
+   */
+  const ONOMATOPOEIA_HESITATION_CLUES_RE =
+    /(?<![\p{L}\p{N}])(laisse[- ]moi|réfléchi\p{L}*|attends?|voyons|je\s+(?:ne\s+)?sais\s+pas|je\s+(?:ne\s+)?crois\s+pas|pas\s+s[ûu]r\p{L}*|pas\s+certain\p{L}*|on\s+verra|à\s+voir|difficile|compliqu\p{L}*|bizarre|étrange|peut[- ]être|je\s+vois|je\s+comprends|comment|pourquoi|pas\s+vraiment|hésit\p{L}*|doute\p{L}*)(?![\p{L}\p{N}])/iu;
+
+  const ONOMATOPOEIA_SATISFACTION_CLUES_RE =
+    /(?<![\p{L}\p{N}])(bon(?:ne|s|nes)?|délicieu\p{L}*|savoureu\p{L}*|miam|j['’]adore|j['’]aime|j['’]en\s+ai\s+envie|tellement|trop\s+(?:bien|hâte)|c['’]est\s+(?:bon|vrai|doux|agréable|parfait|génial|super|top|divin|chouette)|ça\s+a\s+l['’]air|ça\s+fait\s+(?:du\s+)?bien|ça\s+me\s+plaît|sent\s+(?:bon|si\s+bon)|ravi(?:e|s|es)?|content(?:e|s|es)?|heureu(?:x|se|ses)|enchanté(?:e|s|es)?|sympa|chouette|génial\p{L}*|super|parfait\p{L}*|formidable\p{L}*|adorable\p{L}*|café|chocolat|croissant|gâteau|câlin|bisou|tendresse|doux|douce|plaisir|hâte|merveilleu\p{L}*|magnifique|quel\s+(?:bonheur|délice)|quelle\s+bonne)(?![\p{L}\p{N}])/iu;
+
+  function normalizeSpeechEmotionKey(emotion) {
+    return String(emotion || 'neutre')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z]/g, '') || 'neutre';
+  }
+
+  function classifyOnomatopoeiaFamily(rawToken) {
+    const token = String(rawToken || '').toLowerCase();
+    if (/^m+h+m+h*$/.test(token)) return 'mhm';
+    if (/^m{2,}/.test(token)) return 'm_long';
+    if (/^h+u+m+h*$/.test(token)) return 'hum';
+    return 'hmm';
+  }
+
+  function resolveContextualOnomatopoeia(match, rawWord, rawPunctGap, rawPunct, offset, wholeText, options) {
+    const family = classifyOnomatopoeiaFamily(rawWord);
+    const punct = String(rawPunct || '').replace(/\.{3,}/g, '…');
+    const afterRaw = wholeText.slice(offset + match.length);
+    const beforeRaw = wholeText.slice(Math.max(0, offset - 80), offset);
+    const afterLower = afterRaw.slice(0, 100).toLowerCase().trim();
+    const beforeLower = beforeRaw.toLowerCase().trim();
+    const hasAfterText = /[\p{L}\p{N}]/u.test(afterRaw);
+    const emotion = normalizeSpeechEmotionKey(options && options.emotion);
+
+    const isPositiveEmotion =
+      emotion === 'joie' || emotion === 'rire' || emotion === 'tendresse' || emotion === 'amour';
+    const isGrumpyEmotion = emotion === 'contrariete' || emotion === 'colere';
+
+    const hasQuestion = punct.includes('?');
+    const hasExclamation = punct.includes('!');
+    const clauseMatch = afterRaw.match(/^[^.!?…\n]*([.!?…])?/);
+    const clauseText = clauseMatch ? clauseMatch[0].toLowerCase() : '';
+    const clauseEndsWithExclamation = Boolean(clauseMatch && clauseMatch[1] === '!');
+    const hasNegativeOrWarningInClause =
+      /(?<![\p{L}\p{N}])(?:pas|jamais|rien|aucun\p{L}*|attention|méfi\p{L}*|dommage|hélas|désolé\p{L}*|triste\p{L}*|peur)(?![\p{L}\p{N}])/iu.test(
+        clauseText
+      );
+    const isElongatedHum = /^h+u+m{2,}h*$/i.test(rawWord);
+
+    const hasHesitationClue =
+      ONOMATOPOEIA_HESITATION_CLUES_RE.test(afterLower) ||
+      ONOMATOPOEIA_HESITATION_CLUES_RE.test(beforeLower);
+    const hasSatisfactionClue =
+      ONOMATOPOEIA_SATISFACTION_CLUES_RE.test(afterLower) ||
+      ONOMATOPOEIA_SATISFACTION_CLUES_RE.test(beforeLower);
+
+    let intent = 'hesitation';
+    if (hasQuestion) {
+      intent = 'question';
+    } else if (hasHesitationClue && !hasSatisfactionClue) {
+      intent = 'hesitation';
+    } else if (hasSatisfactionClue) {
+      intent = 'satisfaction';
+    } else if (hasExclamation && !isGrumpyEmotion && emotion !== 'tristesse' && emotion !== 'inquietude') {
+      intent = 'satisfaction';
+    } else if (
+      clauseEndsWithExclamation &&
+      !hasNegativeOrWarningInClause &&
+      !isGrumpyEmotion &&
+      emotion !== 'tristesse' &&
+      emotion !== 'inquietude' &&
+      (family === 'm_long' || family === 'mhm' || isElongatedHum)
+    ) {
+      intent = 'satisfaction';
+    } else if (
+      isPositiveEmotion &&
+      (family === 'm_long' || family === 'mhm' || (family === 'hum' && punct !== '…'))
+    ) {
+      intent = 'satisfaction';
+    }
+
+    const startsWithWord = (word) => new RegExp('^' + word + '(?![\\p{L}\\p{N}])', 'iu').test(afterLower);
+    const hadWordJustBefore = (word) => new RegExp('(?<![\\p{L}\\p{N}])' + word + '$', 'iu').test(beforeLower);
+
+    let spoken = 'Euh';
+
+    if (intent === 'question') {
+      // Expressions testées eSpeak-NG fr : "Oui ?" [w ˈi ?], "Hein ?" [ˈɛ ̃ ?], "Vraiment ?" [v ʁ ɛ m ˈɑ ̃ ?]
+      if (isPositiveEmotion || family === 'mhm' || emotion === 'tristesse') {
+        spoken = 'Oui';
+      } else if (emotion === 'surprise' && family !== 'hmm') {
+        spoken = 'Vraiment';
+      } else {
+        spoken = 'Hein';
+      }
+    } else if (intent === 'satisfaction') {
+      // Expressions testées eSpeak-NG fr : "Oh oui" [ˈɔ  wˈi], "Oh" [ˈɔ], "Ah" [ˈa], "Ah oui" [ˈa  wˈi], "Oui" [wˈi]
+      if (family === 'mhm') {
+        spoken = !hasAfterText || hasExclamation ? 'Oh oui' : 'Oui';
+      } else if (family === 'm_long') {
+        if (!hasAfterText || (hasExclamation && !hasSatisfactionClue)) {
+          spoken = startsWithWord('oui') ? 'Oh' : 'Oh oui';
+        } else if (
+          (emotion === 'joie' || emotion === 'rire') &&
+          !startsWithWord('oui') &&
+          !startsWithWord('oh') &&
+          !hasSatisfactionClue
+        ) {
+          spoken = 'Ah oui';
+        } else {
+          spoken = startsWithWord('oh') ? 'Ah' : 'Oh';
+        }
+      } else if (family === 'hum') {
+        if (!hasAfterText && (hasExclamation || emotion === 'joie' || emotion === 'rire')) {
+          spoken = startsWithWord('oui') ? 'Ah' : 'Ah oui';
+        } else {
+          spoken = startsWithWord('ah') ? 'Oh' : 'Ah';
+        }
+      } else {
+        spoken = emotion === 'tendresse' || emotion === 'amour' ? 'Oh' : 'Ah';
+      }
+    } else {
+      // Hésitation / doute / réflexion : "Euh" [ˈœ], "Heu" [ˈø], "Voyons" [v w a j ˈɔ ̃], "Mouais" [m w ˈɛ]
+      const hasReflectiveClue =
+        /^(?:laisse[- ]moi|réfléchi|attends?|voyons|comment|pourquoi)/i.test(afterLower) ||
+        /\b(?:laisse[- ]moi\s+réfléchir|attends)\b/i.test(afterLower);
+      const alreadyHasVoyons = startsWithWord('voyons') || hadWordJustBefore('voyons');
+      const alreadyHasEuh = startsWithWord('euh') || hadWordJustBefore('euh');
+      const alreadyHasHeu = startsWithWord('heu') || hadWordJustBefore('heu');
+
+      if (isGrumpyEmotion && (family === 'm_long' || family === 'hmm')) {
+        spoken = startsWithWord('mouais') ? 'Euh' : 'Mouais';
+      } else if (family === 'mhm') {
+        spoken = isGrumpyEmotion ? 'Euh' : 'Oui';
+      } else if (family === 'hum') {
+        if (hasReflectiveClue && !alreadyHasVoyons) {
+          spoken = 'Voyons';
+        } else {
+          spoken = alreadyHasHeu ? 'Euh' : 'Heu';
+        }
+      } else if (family === 'm_long') {
+        if (hasReflectiveClue && !alreadyHasVoyons) {
+          spoken = 'Voyons';
+        } else if (/\b(?:pas\s+s[ûu]r|bof|peut[- ]être)\b/i.test(afterLower)) {
+          spoken = 'Mouais';
+        } else {
+          spoken = alreadyHasEuh ? 'Heu' : 'Euh';
+        }
+      } else if (hasReflectiveClue && !alreadyHasVoyons) {
+        spoken = 'Voyons';
+      } else {
+        spoken = alreadyHasEuh ? 'Heu' : 'Euh';
+      }
+    }
+
+    if (offset > 0 && /[\p{L}\p{N}]/u.test(wholeText[offset - 1])) {
+      spoken = spoken.toLowerCase();
+    } else if (offset > 0 && /[,;:—–-]\s*$/.test(beforeRaw)) {
+      spoken = spoken.toLowerCase();
+    }
+
+    if (punct) {
+      return spoken + punct;
+    }
+    if (hasAfterText) {
+      return spoken + ',';
+    }
+    return spoken + '…';
+  }
+
+  const SPEECH_LEXICON = {
+    version: 1,
+
+    // 1. Rapports et unités à barre oblique évalués avant l'étape dates/heures
+    preUnitRules: [
+      {
+        id: 'slash_24h_24',
+        note: 'Évite la lecture brute de 24h/24',
+        pattern: /\b24\s*h\s*\/\s*24\b/gi,
+        replace: () => 'vingt-quatre heures sur vingt-quatre',
+      },
+      {
+        id: 'slash_jours_sur_7',
+        note: 'Ex. 7j/7, 5j/7 -> sept jours sur sept',
+        pattern: /\b([1-7])\s*j(?:ours?)?\s*\/\s*7\b/gi,
+        replace: (_, d) => integerToFrenchWords(Number(d)) + ' jours sur sept',
+      },
+      {
+        id: 'slash_km_heure_avec_nombre',
+        note: 'Variantes 30 km/heure, 1 km/heure (avant conversion des nombres seuls)',
+        pattern: /(?<![\p{L}\p{N}])(-?\d+(?:[.,]\d+)?)\s*km\s*\/\s*heures?(?![\p{L}\p{N}])/giu,
+        replace: (_, numStr) =>
+          formatStandardUnitFrench(numStr, 'kilomètre par heure', 'kilomètres par heure', false),
+      },
+      {
+        id: 'slash_litres_aux_100',
+        note: 'Ex. 6,5 L/100 ou 8 L/100 km -> huit litres aux cent',
+        pattern: /(?<![\p{L}\p{N}])(-?\d+(?:[.,]\d+)?)\s*[lL]\s*\/\s*100(?:\s*km\b)?(?![\p{L}\p{N}])/giu,
+        replace: (full, numStr) => {
+          const hasKm = /\bkm\s*$/i.test(full);
+          return (
+            formatStandardUnitFrench(numStr, 'litre', 'litres', false) +
+            ' aux cent' +
+            (hasKm ? ' kilomètres' : '')
+          );
+        },
+      },
+      {
+        id: 'slash_debits_octets',
+        note: 'Ex. 120 Mo/s, 2 Go/s -> cent vingt mégaoctets par seconde',
+        pattern: /(?<![\p{L}\p{N}])(-?\d+(?:[.,]\d+)?)\s*(To|Go|Mo|Ko)\s*\/\s*(s|sec|min|mn|h)\b/giu,
+        replace: (_, numStr, sizeUnit, timeUnit) => {
+          const sizeMap = {
+            to: ['téraoctet', 'téraoctets'],
+            go: ['gigaoctet', 'gigaoctets'],
+            mo: ['mégaoctet', 'mégaoctets'],
+            ko: ['kilooctet', 'kilooctets'],
+          };
+          const timeMap = {
+            s: 'seconde',
+            sec: 'seconde',
+            min: 'minute',
+            mn: 'minute',
+            h: 'heure',
+          };
+          const [sg, pl] = sizeMap[String(sizeUnit).toLowerCase()] || ['octet', 'octets'];
+          const perUnit = timeMap[String(timeUnit).toLowerCase()] || 'seconde';
+          return formatStandardUnitFrench(numStr, sg, pl, false) + ' par ' + perUnit;
+        },
+      },
+      {
+        id: 'slash_tours_minute',
+        note: 'Ex. 2000 tr/min -> deux mille tours par minute',
+        pattern: /(?<![\p{L}\p{N}])(-?\d+(?:[.,]\d+)?)\s*(?:tr|tours?)\s*\/\s*(min|mn|s|sec)\b/giu,
+        replace: (_, numStr, timeUnit) => {
+          const perUnit = String(timeUnit).toLowerCase().startsWith('s') ? 'seconde' : 'minute';
+          return formatStandardUnitFrench(numStr, 'tour', 'tours', false) + ' par ' + perUnit;
+        },
+      },
+      {
+        id: 'slash_tarif_devise_avec_montant',
+        note: 'Ex. 2,50 €/h, 2,50 €/mois, 50 €/mois, 1,85 €/L (avant expansion centimes)',
+        pattern:
+          /(?<![\p{L}\p{N}])(-?\d+(?:[.,]\d+)?)\s*(€|\$|£)\s*\/\s*(heures?|h|jours?|j|semaines?|mois|ans?|années?|personnes?|pers\.?|kilos?|kg|litres?|l|km|kilomètres?)(?![\p{L}\p{N}])/giu,
+        replace: (_, numStr, symbol, rawPer) =>
+          formatCurrencyAmountFrench(numStr, symbol) + mapTariffPerUnitFrench(rawPer),
+      },
+      {
+        id: 'slash_litres_par_temps',
+        note: 'Ex. 5 L/min, 2 L/h -> cinq litres par minute',
+        pattern: /(?<![\p{L}\p{N}])(-?\d+(?:[.,]\d+)?)\s*[lL]\s*\/\s*(min|mn|h|heure|heures|j|jour|jours|s|sec)\b/giu,
+        replace: (_, numStr, timeUnit) => {
+          const t = String(timeUnit).toLowerCase();
+          const perUnit =
+            t === 's' || t === 'sec'
+              ? 'seconde'
+              : t === 'min' || t === 'mn'
+                ? 'minute'
+                : t.startsWith('h')
+                  ? 'heure'
+                  : 'jour';
+          return formatStandardUnitFrench(numStr, 'litre', 'litres', false) + ' par ' + perUnit;
+        },
+      },
+    ],
+
+    // 2. Unités / tarifs / conjonctions à barre oblique évalués après expansion des unités et devises
+    postUnitRules: [
+      {
+        id: 'slash_km_h_sans_nombre',
+        note: 'Ex. "en km/h" sans chiffre devant (sans impacter "30 km/h")',
+        pattern: /(?<![\p{L}\p{N}])km\s*\/\s*h(?:eures?)?(?![\p{L}\p{N}])/giu,
+        replace: () => 'kilomètres par heure',
+      },
+      {
+        id: 'slash_m_s_sans_nombre',
+        note: 'Ex. "en m/s" sans chiffre devant',
+        pattern: /(?<![\p{L}\p{N}])m\s*\/\s*s(?![\p{L}\p{N}])/giu,
+        replace: () => 'mètres par seconde',
+      },
+      {
+        id: 'slash_tarif_apres_devise',
+        note: 'Repli si la devise est déjà écrite en lettres (ex. cent euros/mois)',
+        pattern:
+          /(?<=\b(?:euro|euros|dollar|dollars|livre|livres))\s*\/\s*(heures?|h|jours?|j|semaines?|mois|ans?|années?|personnes?|pers\.?|kilos?|kg|litres?|l|km|kilomètres?)(?![\p{L}\p{N}])/giu,
+        replace: (_, rawPer) => mapTariffPerUnitFrench(rawPer),
+      },
+      {
+        id: 'slash_et_ou',
+        note: 'Ex. et/ou -> et ou',
+        pattern: /(?<![\p{L}\p{N}])et\s*\/\s*ou(?![\p{L}\p{N}])/giu,
+        replace: () => 'et ou',
+      },
+      {
+        id: 'slash_ou_et',
+        note: 'Ex. ou/et -> ou et',
+        pattern: /(?<![\p{L}\p{N}])ou\s*\/\s*et(?![\p{L}\p{N}])/giu,
+        replace: () => 'ou et',
+      },
+      {
+        id: 'slash_oui_non',
+        note: 'Ex. oui/non -> oui ou non',
+        pattern: /(?<![\p{L}\p{N}])oui\s*\/\s*non(?![\p{L}\p{N}])/giu,
+        replace: () => 'oui ou non',
+      },
+      {
+        id: 'slash_vrai_faux',
+        note: 'Ex. vrai/faux -> vrai ou faux',
+        pattern: /(?<![\p{L}\p{N}])vrai\s*\/\s*faux(?![\p{L}\p{N}])/giu,
+        replace: () => 'vrai ou faux',
+      },
+      {
+        id: 'slash_entre_mots_fallback',
+        note: 'Évite toute lecture littérale de "/" entre deux mots français (ex. matin/soir)',
+        pattern: /(?<=[\p{L}])\s*\/\s*(?=[\p{L}])/gu,
+        replace: () => ' ',
+      },
+    ],
+
+    // 3. Onomatopées vocales contextuelles (distinction hésitation / interrogation / satisfaction)
+    onomatopoeiaRules: [
+      {
+        id: 'onomatopoeia_hum_hmm_mmmm',
+        note: 'Évite épellation "m m m" ou prononciations artificielles via eSpeak-NG',
+        pattern:
+          /(?<![\p{L}\p{N}])(h+u+m+h*|h+m{2,}h*|hm|m{3,}h*|m{2,}h+|m+h+m+h*)(?![\p{L}\p{N}])([ \t]*([…?!.,:;]+|\.{3}))?/giu,
+        replace: (match, word, _punctWithGap, punct, offset, wholeText, options) =>
+          resolveContextualOnomatopoeia(match, word, _punctWithGap, punct, offset, wholeText, options),
+      },
+    ],
+
+    // 4. Dictionnaire lexical extensible (mots entiers, insensible à la casse)
+    lexicalRules: [
+      {
+        id: 'lex_coquin_audit_ref',
+        enabled: false,
+        note:
+          'AUDIT PHONÉMIQUE (piper_phonemize.wasm / eSpeak-NG fr) : "coquin" -> [k o k ˈɛ ̃]. ' +
+          'Les graphies "coquain", "cokin", "kokin", "coquint" génèrent exactement les mêmes phonèmes ' +
+          '[k o k ˈɛ ̃] (gain nul). "co-quin" ne décale que l’accent sur o ; "coquun" bascule vers /œ̃/. ' +
+          'Conservé intact tant qu’un test A/B sur fr_FR-siwis-low n’a pas validé une graphie plus fiable.',
+        pattern: /(?<![\p{L}\p{N}])coquin(s)?(?![\p{L}\p{N}])/giu,
+        replace: (full) => full,
+      },
+    ],
+  };
+
+  function applyLexiconCategory(rules, text, options) {
+    if (!Array.isArray(rules) || rules.length === 0 || !text) return text;
+    let out = text;
+    for (let i = 0; i < rules.length; i += 1) {
+      const rule = rules[i];
+      if (!rule || rule.enabled === false || !rule.pattern || typeof rule.replace !== 'function') {
+        continue;
+      }
+      out = out.replace(rule.pattern, (...args) => rule.replace(...args, options));
+    }
+    return out;
+  }
+
+  function normalizeFrenchForSpeech(rawText, options = {}) {
     if (!rawText) return '';
 
     let text = String(rawText)
@@ -205,6 +629,9 @@
     text = text.replace(/(?<![\d/:-])([1-9]\d{0,2}(?:\s\d{3})+)(?![\d/:-])/g, (full) =>
       full.replace(/\s+/g, '')
     );
+
+    // 0. Custom pre-unit lexicon (24h/24, 7j/7, L/100, Mo/s, tr/min)
+    text = applyLexiconCategory(SPEECH_LEXICON.preUnitRules, text, options);
 
     // 1. Abbreviations and titles before number passes
     text = text
@@ -279,7 +706,7 @@
       }
     );
 
-    // 4. Compound units: km/h, m/s
+    // 4. Compound units: km/h, m/s (règle existante "30 km/h" préservée intacte)
     text = text.replace(
       /\b(-?\d+(?:[.,]\d+)?)\s*km\s*\/\s*h\b/gi,
       (_, numStr) => formatStandardUnitFrench(numStr, 'kilomètre par heure', 'kilomètres par heure', false)
@@ -298,28 +725,15 @@
     // 6. Currency: 150 €, 2,50 €, 1 €, 20 $, 30 £
     text = text.replace(
       /(?<![A-Za-zÀ-ÿ0-9])(-?\d+(?:[.,]\d+)?)\s*€/g,
-      (_, numStr) => {
-        const centMatch = numStr.match(/^(-?)(\d+)[.,](\d{1,2})$/);
-        if (centMatch) {
-          const sign = centMatch[1] === '-' ? 'moins ' : '';
-          const euros = Number(centMatch[2]);
-          const centsRaw = centMatch[3].length === 1 ? centMatch[3] + '0' : centMatch[3];
-          const cents = Number(centsRaw);
-          const euroWords =
-            integerToFrenchWords(euros) + ' euro' + (euros > 1 ? 's' : '');
-          if (cents === 0) return sign + euroWords;
-          return sign + euroWords + ' ' + integerToFrenchWords(cents);
-        }
-        return formatStandardUnitFrench(numStr, 'euro', 'euros', false);
-      }
+      (_, numStr) => formatCurrencyAmountFrench(numStr, '€')
     );
     text = text.replace(
       /(?<![A-Za-zÀ-ÿ0-9])(-?\d+(?:[.,]\d+)?)\s*\$/g,
-      (_, numStr) => formatStandardUnitFrench(numStr, 'dollar', 'dollars', false)
+      (_, numStr) => formatCurrencyAmountFrench(numStr, '$')
     );
     text = text.replace(
       /(?<![A-Za-zÀ-ÿ0-9])(-?\d+(?:[.,]\d+)?)\s*£/g,
-      (_, numStr) => formatStandardUnitFrench(numStr, 'livre', 'livres', true)
+      (_, numStr) => formatCurrencyAmountFrench(numStr, '£')
     );
 
     // 7. Times & decimal hour durations: 1,5 h -> une heure et demie ; 21:30 -> vingt et une heures trente
@@ -349,6 +763,7 @@
       { re: /\b(-?\d+(?:[.,]\d+)?)\s*km²(?![a-zA-ZÀ-ÿ])/gi, sg: 'kilomètre carré', pl: 'kilomètres carrés', demi: null },
       { re: /\b(-?\d+(?:[.,]\d+)?)\s*m²(?![a-zA-ZÀ-ÿ])/gi, sg: 'mètre carré', pl: 'mètres carrés', demi: null },
       { re: /\b(-?\d+(?:[.,]\d+)?)\s*km\b/gi, sg: 'kilomètre', pl: 'kilomètres', demi: 'demi' },
+      { re: /\b(-?\d+(?:[.,]\d+)?)\s*hm\b/gi, sg: 'hectomètre', pl: 'hectomètres', demi: 'demi' },
       { re: /\b(-?\d+(?:[.,]\d+)?)\s*cm\b/gi, sg: 'centimètre', pl: 'centimètres', demi: 'demi' },
       { re: /\b(-?\d+(?:[.,]\d+)?)\s*mm\b/gi, sg: 'millimètre', pl: 'millimètres', demi: null },
       { re: /\b(-?\d+(?:[.,]\d+)?)\s*kg\b/gi, sg: 'kilo', pl: 'kilos', demi: 'demi' },
@@ -404,6 +819,11 @@
         return decimalStrToFrenchWords(numStr);
       }
     );
+
+    // 11b. Custom post-unit slash lexicon, contextual onomatopoeias & lexical pronunciation rules
+    text = applyLexiconCategory(SPEECH_LEXICON.postUnitRules, text, options);
+    text = applyLexiconCategory(SPEECH_LEXICON.onomatopoeiaRules, text, options);
+    text = applyLexiconCategory(SPEECH_LEXICON.lexicalRules, text, options);
 
     // 12. Preserve conversational French punctuation, strip leftover unreadable symbols
     text = text
@@ -795,6 +1215,7 @@
   }
 
   window.PaulineSpeech = {
+    SPEECH_LEXICON,
     integerToFrenchWords,
     decimalStrToFrenchWords,
     ordinalSuffixToFrench,

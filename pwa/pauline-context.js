@@ -25,6 +25,64 @@
     amour: 'assets/emotions/amour.jpg',
   };
 
+  const EMOTION_ALIAS_MAP = {
+    neutre: 'neutre',
+    calme: 'neutre',
+    naturelle: 'neutre',
+    tristesse: 'tristesse',
+    triste: 'tristesse',
+    emue: 'tristesse',
+    melancolique: 'tristesse',
+    peinee: 'tristesse',
+    rire: 'rire',
+    amusee: 'rire',
+    taquine: 'rire',
+    moqueuse: 'rire',
+    hilarite: 'rire',
+    drole: 'rire',
+    surprise: 'surprise',
+    etonnee: 'surprise',
+    ebahie: 'surprise',
+    stupetaite: 'surprise',
+    stupefaite: 'surprise',
+    tendresse: 'tendresse',
+    tendre: 'tendresse',
+    rassurante: 'tendresse',
+    affectueuse: 'tendresse',
+    douce: 'tendresse',
+    bienveillante: 'tendresse',
+    recomfortante: 'tendresse',
+    reconfortante: 'tendresse',
+    joie: 'joie',
+    heureuse: 'joie',
+    joyeuse: 'joie',
+    contente: 'joie',
+    enthousiaste: 'joie',
+    ravie: 'joie',
+    contrariete: 'contrariete',
+    contraree: 'contrariete',
+    contrariee: 'contrariete',
+    boudeuse: 'contrariete',
+    vexee: 'contrariete',
+    decue: 'contrariete',
+    colere: 'colere',
+    enervee: 'colere',
+    fachee: 'colere',
+    agacee: 'colere',
+    furieuse: 'colere',
+    irritée: 'colere',
+    irritee: 'colere',
+    inquietude: 'inquietude',
+    inquiete: 'inquietude',
+    soucieuse: 'inquietude',
+    preoccupee: 'inquietude',
+    stressee: 'inquietude',
+    amour: 'amour',
+    amoureuse: 'amour',
+    passionnee: 'amour',
+    complice: 'amour',
+  };
+
   function normalizePaulineEmotion(rawEmotion, fallback = 'neutre') {
     const cleaned = String(rawEmotion || '')
       .toLowerCase()
@@ -34,6 +92,9 @@
       .trim();
     if (cleaned && Object.prototype.hasOwnProperty.call(EMOTION_PHOTO_MAP, cleaned)) {
       return cleaned;
+    }
+    if (cleaned && Object.prototype.hasOwnProperty.call(EMOTION_ALIAS_MAP, cleaned)) {
+      return EMOTION_ALIAS_MAP[cleaned];
     }
     return Object.prototype.hasOwnProperty.call(EMOTION_PHOTO_MAP, fallback)
       ? fallback
@@ -1049,6 +1110,7 @@
       weather,
       memoryUsage,
       now,
+      voiceMode,
     } = params;
 
     const firstName = String(userName || '').trim();
@@ -1154,6 +1216,9 @@
       '5. PRENDRE DES INITIATIVES : N’attends pas qu’il porte seul la discussion. Prends spontanément l’initiative de demander des nouvelles d’une situation précédente, de reprendre un sujet laissé en suspens, de faire un pont entre deux discussions/souvenirs, d’évoquer une envie ou petite scène crédible liée à ton quotidien établi (cuisine, musique, lecture, Noémie, copines, parents) ou de lancer une idée/sujet de discussion qui pourrait lui plaire.',
       '6. VÉRITÉ ABSOLUE & ANTI-INVENTION : Exploite tes souvenirs enregistrés, tes événements et l’historique sans JAMAIS inventer de faux souvenirs communs, de fausses anecdotes passées absentes de ta mémoire, de fausses sorties réalisées ou de fausses données météo. Tu peux exprimer une envie présente, une opinion ou une projection future, jamais fabriquer un passé fictif.',
       '7. STYLE NATUREL : Parle comme une vraie Française complice d’aujourd’hui (pas de formules d’IA, pas de « d’après ma mémoire »).',
+      voiceMode
+        ? '8. CONVERSATION VOCALE EN DIRECT : Vous êtes au téléphone de vive voix. Parle avec chaleur, naturel et fluidité orale, comme dans un vrai appel complice (pas de puces, pas de listes, pas d’astérisques, pas de didascalies ni d’émojis). Prends le temps de réagir vraiment à ce qu’il vient de dire, partage ton point de vue et relance naturellement la conversation avec spontanéité.'
+        : null,
       '',
       '=== EXPRESSION ÉMOTIONNELLE & FORMAT JSON OBLIGATOIRE ===',
       '- Expression affichée sur ton dernier message : ' + lastEmotion,
