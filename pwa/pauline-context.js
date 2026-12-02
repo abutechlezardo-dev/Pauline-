@@ -193,6 +193,16 @@
     return Array.from(new Set(tokens));
   }
 
+  function expandKeywordsWithSynonyms(text) {
+    const base = extractKeywords(text);
+    const out = new Set(base);
+    if (out.has('maman')) out.add('mere');
+    if (out.has('mere')) out.add('maman');
+    if (out.has('papa')) out.add('pere');
+    if (out.has('pere')) out.add('papa');
+    return Array.from(out);
+  }
+
   function formatWmoLabel(code) {
     if (code === null || code === undefined) return 'conditions indéterminées';
     return WMO_WEATHER_LABELS[Number(code)] || 'temps variable';
@@ -801,6 +811,966 @@
     nuit: 5,
   };
 
+  const EVENT_VALID_STATUSES = new Set([
+    'intention',
+    'planned',
+    'in_progress',
+    'partial',
+    'done',
+    'cancelled',
+    'postponed',
+  ]);
+
+  const STEP_VALID_STATUSES = new Set([
+    'pending',
+    'in_progress',
+    'done',
+    'skipped',
+    'cancelled',
+    'postponed',
+  ]);
+
+  function normalizeEventSteps(rawSteps, nowMs, prevSteps = []) {
+    if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+      return Array.isArray(prevSteps) ? prevSteps.map((s) => ({ ...s })) : [];
+    }
+    const prevById = new Map();
+    const prevByLabel = new Map();
+    if (Array.isArray(prevSteps)) {
+      for (let i = 0; i < prevSteps.length; i += 1) {
+        const ps = prevSteps[i];
+        if (!ps || !ps.label) continue;
+        if (ps.id) prevById.set(ps.id, ps);
+        prevByLabel.set(normalizeText(ps.label), ps);
+      }
+    }
+
+    const out = [];
+    const seenLabels = new Set();
+    for (let i = 0; i < rawSteps.length; i += 1) {
+      const item = rawSteps[i];
+      if (!item) continue;
+      const label =
+        typeof item === 'string'
+          ? String(item).trim().slice(0, 120)
+          : String(item.label || item.title || '').trim().slice(0, 120);
+      if (!label) continue;
+      const normLabel = normalizeText(label);
+      if (!normLabel || seenLabels.has(normLabel)) continue;
+      seenLabels.add(normLabel);
+
+      let prevMatch = (item.id && prevById.get(item.id)) || prevByLabel.get(normLabel) || null;
+      if (!prevMatch && Array.isArray(prevSteps) && prevSteps.length > 0) {
+        const itemKws = expandKeywordsWithSynonyms(label).filter((k) => k.length >= 4);
+        if (itemKws.length > 0) {
+          prevMatch =
+            prevSteps.find((ps) => {
+              if (!ps || !ps.label) return false;
+              const pKws = expandKeywordsWithSynonyms(ps.label);
+              return itemKws.some((k) => pKws.includes(k));
+            }) || null;
+        }
+      }
+
+      const incomingStatus =
+        typeof item === 'object' && item.status && STEP_VALID_STATUSES.has(item.status)
+          ? item.status
+          : 'pending';
+      let rawStatus = incomingStatus;
+      // Ne jamais rétrograder une étape déjà confirmée ('done' ou 'in_progress') vers 'pending' lors d'une réécriture générique
+      if (prevMatch && STEP_VALID_STATUSES.has(prevMatch.status)) {
+        if (prevMatch.status === 'done' && incomingStatus === 'pending') {
+          rawStatus = 'done';
+        } else if (prevMatch.status === 'in_progress' && incomingStatus === 'pending') {
+          rawStatus = 'in_progress';
+        } else if (!item || !item.status) {
+          rawStatus = prevMatch.status;
+        }
+      }
+
+      let confirmedAt =
+        typeof item === 'object' && Number.isFinite(Number(item.confirmedAt)) && Number(item.confirmedAt) > 0
+          ? Number(item.confirmedAt)
+          : prevMatch && Number.isFinite(Number(prevMatch.confirmedAt))
+            ? prevMatch.confirmedAt
+            : null;
+      if ((rawStatus === 'done' || rawStatus === 'in_progress') && !confirmedAt) {
+        confirmedAt = nowMs;
+      } else if (rawStatus === 'pending') {
+        confirmedAt = null;
+      }
+
+      out.push({
+        id:
+          (typeof item === 'object' && item.id ? String(item.id).trim().slice(0, 40) : '') ||
+          (prevMatch && prevMatch.id) ||
+          'step-' + (out.length + 1),
+        label,
+        status: rawStatus,
+        confirmedAt,
+      });
+    }
+    return out.slice(0, 12);
+  }
+
+  function applyStepUpdates(baseSteps, stepUpdates, nowMs) {
+    if (!Array.isArray(stepUpdates) || stepUpdates.length === 0) {
+      return baseSteps;
+    }
+    const nextSteps = Array.isArray(baseSteps) ? baseSteps.map((s) => ({ ...s })) : [];
+    for (let i = 0; i < stepUpdates.length; i += 1) {
+      const su = stepUpdates[i];
+      if (!su || typeof su !== 'object') continue;
+      const targetStatus = STEP_VALID_STATUSES.has(su.status) ? su.status : 'done';
+      const matchLabel = normalizeText(su.label || su.title || '');
+      let idx = -1;
+      if (su.id) {
+        idx = nextSteps.findIndex((s) => s.id === su.id);
+      }
+      if (idx < 0 && Number.isInteger(su.index) && su.index >= 0 && su.index < nextSteps.length) {
+        idx = su.index;
+      }
+      if (idx < 0 && matchLabel) {
+        idx = nextSteps.findIndex(
+          (s) =>
+            normalizeText(s.label) === matchLabel ||
+            normalizeText(s.label).includes(matchLabel) ||
+            matchLabel.includes(normalizeText(s.label))
+        );
+      }
+      if (idx >= 0) {
+        nextSteps[idx] = {
+          ...nextSteps[idx],
+          label: su.label ? String(su.label).trim().slice(0, 120) : nextSteps[idx].label,
+          status: targetStatus,
+          confirmedAt:
+            targetStatus === 'done' || targetStatus === 'in_progress'
+              ? nextSteps[idx].confirmedAt || nowMs
+              : null,
+        };
+      } else if (su.label) {
+        nextSteps.push({
+          id: 'step-' + (nextSteps.length + 1),
+          label: String(su.label).trim().slice(0, 120),
+          status: targetStatus,
+          confirmedAt: targetStatus === 'done' || targetStatus === 'in_progress' ? nowMs : null,
+        });
+      }
+    }
+    return nextSteps.slice(0, 12);
+  }
+
+  function reconcileEventStatusFromSteps(ev, requestedStatus, nowMs) {
+    const req = EVENT_VALID_STATUSES.has(requestedStatus) ? requestedStatus : ev.status || 'planned';
+    if (req === 'cancelled' || req === 'postponed') {
+      return req;
+    }
+    const steps = Array.isArray(ev.steps) ? ev.steps : [];
+    if (steps.length === 0) {
+      return req;
+    }
+
+    let doneCount = 0;
+    let inProgressCount = 0;
+    let pendingCount = 0;
+    for (let i = 0; i < steps.length; i += 1) {
+      const st = steps[i].status;
+      if (st === 'done' || st === 'skipped') doneCount += 1;
+      else if (st === 'in_progress') inProgressCount += 1;
+      else if (st !== 'cancelled' && st !== 'postponed') pendingCount += 1;
+    }
+
+    if (doneCount > 0 && pendingCount === 0 && inProgressCount === 0) {
+      return 'done';
+    }
+    if (inProgressCount > 0) {
+      return 'in_progress';
+    }
+    if (doneCount > 0 && pendingCount > 0) {
+      return 'partial';
+    }
+    if (pendingCount > 0) {
+      if (req === 'intention') return 'intention';
+      if (req === 'done' || req === 'partial') {
+        // Garde-fou : des étapes restent « pending » sans confirmation finale
+        return doneCount > 0 ? 'partial' : 'planned';
+      }
+      if (req === 'in_progress') {
+        // Si status demandé = in_progress mais aucune étape marquée, on active la 1re étape en cours
+        steps[0].status = 'in_progress';
+        steps[0].confirmedAt = steps[0].confirmedAt || nowMs || Date.now();
+        return 'in_progress';
+      }
+      return 'planned';
+    }
+    return req;
+  }
+
+  const EVENT_STATUS_PRIORITY = {
+    in_progress: 0,
+    partial: 1,
+    planned: 2,
+    postponed: 3,
+    intention: 4,
+    cancelled: 5,
+    done: 6,
+  };
+
+  function prioritizeEventsForContext(events) {
+    if (!Array.isArray(events) || events.length === 0) return [];
+    return events
+      .slice()
+      .sort((a, b) => {
+        const pa = Object.prototype.hasOwnProperty.call(EVENT_STATUS_PRIORITY, a.status)
+          ? EVENT_STATUS_PRIORITY[a.status]
+          : 5;
+        const pb = Object.prototype.hasOwnProperty.call(EVENT_STATUS_PRIORITY, b.status)
+          ? EVENT_STATUS_PRIORITY[b.status]
+          : 5;
+        if (pa !== pb) return pa - pb;
+        const ua = Number(a.lastConfirmedAt || a.updatedAt || a.createdAt || 0);
+        const ub = Number(b.lastConfirmedAt || b.updatedAt || b.createdAt || 0);
+        return ub - ua;
+      });
+  }
+
+  function detectRecentPaulineFollowUp(ev, recentMessages) {
+    if (!ev || !Array.isArray(recentMessages) || recentMessages.length === 0) return false;
+    const refMs = Number(ev.lastConfirmedAt || ev.updatedAt || ev.createdAt || 0);
+    const terms = new Set();
+    const collectTerms = (text) => {
+      const kws = extractKeywords(text);
+      for (let i = 0; i < kws.length; i += 1) {
+        if (kws[i].length >= 4) terms.add(kws[i]);
+      }
+    };
+    collectTerms(ev.title);
+    if (Array.isArray(ev.people)) ev.people.forEach(collectTerms);
+    if (Array.isArray(ev.steps)) ev.steps.forEach((s) => collectTerms(s.label));
+    if (terms.size === 0) return false;
+
+    const tail = recentMessages.slice(-8);
+    for (let i = tail.length - 1; i >= 0; i -= 1) {
+      const m = tail[i];
+      if (!m || m.sender !== 'pauline' || !m.text) continue;
+      const msgMs = resolveMessageEpochMs(m);
+      if (refMs > 0 && msgMs !== null && msgMs < refMs) {
+        break;
+      }
+      const textStr = String(m.text);
+      if (!textStr.includes('?')) continue;
+      const norm = normalizeText(textStr);
+      for (const t of terms) {
+        if (norm.includes(t)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function extractFrenchTimingFromText(rawText, nowMs) {
+    const text = String(rawText || '');
+    const result = {
+      offsetMinutes: null,
+      scheduledDate: '',
+      scheduledTime: '',
+      scheduledPeriod: '',
+      scheduledAtMs: null,
+    };
+    const nowParts = getParisParts(new Date(nowMs));
+
+    const relMatch = text.match(
+      /\bdans\s+(?:environ\s+)?(\d+|une?|deux|trois|quatre|cinq|dix|quinze|vingt|trente|quarante|demi(?:e)?)(?:\s+(minutes?|min|heures?|h))?\b/i
+    );
+    const demiHeureMatch = text.match(/\bdans\s+une\s+demi[\s-]heure\b/i);
+    if (demiHeureMatch) {
+      result.offsetMinutes = 30;
+    } else if (relMatch) {
+      const wordNumMap = {
+        un: 1,
+        une: 1,
+        deux: 2,
+        trois: 3,
+        quatre: 4,
+        cinq: 5,
+        dix: 10,
+        quinze: 15,
+        vingt: 20,
+        trente: 30,
+        quarante: 40,
+      };
+      const rawVal = relMatch[1].toLowerCase();
+      const num = /^\d+$/.test(rawVal) ? Number(rawVal) : wordNumMap[rawVal] || 0;
+      const unit = (relMatch[2] || '').toLowerCase();
+      if (num > 0) {
+        result.offsetMinutes = unit.startsWith('h') ? num * 60 : num;
+      }
+    }
+
+    if (result.offsetMinutes && result.offsetMinutes > 0) {
+      const targetMs = nowMs + result.offsetMinutes * 60000;
+      const tp = getParisParts(new Date(targetMs));
+      result.scheduledAtMs = targetMs;
+      result.scheduledDate = tp.isoDate;
+      result.scheduledTime = tp.timeStr;
+      result.scheduledPeriod = getDayPeriod(tp.hour);
+      return result;
+    }
+
+    let baseIsoDate = '';
+    if (/\bapr[eè]s[\s-]demain\b/i.test(text)) {
+      const d = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + 2, 12, 0, 0));
+      baseIsoDate = getParisParts(d).isoDate;
+    } else if (/\bdemain\b/i.test(text)) {
+      const d = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + 1, 12, 0, 0));
+      baseIsoDate = getParisParts(d).isoDate;
+    } else if (/\baujourd['’]hui\b|\bce\s+(matin|midi|soir)\b|\bcet\s+apr[eè]s[\s-]midi\b/i.test(text)) {
+      baseIsoDate = nowParts.isoDate;
+    }
+
+    if (/\bce\s+matin\b/i.test(text)) result.scheduledPeriod = 'matin';
+    else if (/\bce\s+midi\b/i.test(text)) result.scheduledPeriod = 'midi';
+    else if (/\bcet\s+apr[eè]s[\s-]midi\b/i.test(text)) result.scheduledPeriod = 'après-midi';
+    else if (/\bce\s+soir\b/i.test(text)) result.scheduledPeriod = 'soirée';
+
+    const timeMatch = text.match(/(?:^|\s)[àa]\s*(\d{1,2})\s*h(?:\s*(\d{2}))?\b/i);
+    if (timeMatch) {
+      const hh = Number(timeMatch[1]);
+      const mm = timeMatch[2] ? Number(timeMatch[2]) : 0;
+      if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
+        const hhmm = String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+        result.scheduledTime = hhmm;
+        result.scheduledDate = baseIsoDate || nowParts.isoDate;
+        result.scheduledAtMs = parisDateTimeToEpochMs(result.scheduledDate, hhmm);
+        if (!result.scheduledPeriod) result.scheduledPeriod = getDayPeriod(hh);
+      }
+    } else if (baseIsoDate) {
+      result.scheduledDate = baseIsoDate;
+    }
+
+    return result;
+  }
+
+  function cleanStepFragment(raw) {
+    return String(raw || '')
+      .replace(/[.!?]+$/g, '')
+      .replace(/^(?:de|d['’]|à|a|pour|et|ensuite|puis|après)\s+/i, '')
+      .replace(/\s+(?:aujourd['’]hui|demain|ce\s+soir|ce\s+matin|cet\s+apr[eè]s[\s-]midi|dans\s+\d+\s*(?:min|minutes?|h|heures?)|[àa]\s*\d{1,2}\s*h(?:\s*\d{2})?)\s*$/i, '')
+      .trim();
+  }
+
+  function expandActionWithDestination(actionText) {
+    const clean = cleanStepFragment(actionText);
+    if (!clean) return [];
+    // Ex: "faire des courses à Auchan" -> ["Aller à Auchan", "Faire les courses à Auchan"]
+    const destMatch = clean.match(
+      /^(.+?)\s+(?:à|a|au|aux|chez|vers)\s+([A-ZÀ-ÖØ-Ý0-9][\wÀ-ÖØ-öø-ÿ'’\- ]{1,40})$/i
+    );
+    if (destMatch) {
+      const act = destMatch[1].trim();
+      const place = destMatch[2].trim();
+      if (!/^(?:aller|partir|passer|arriver|rentrer|retourner)\b/i.test(act)) {
+        const capPlace = place.charAt(0).toUpperCase() + place.slice(1);
+        const capAct = act.charAt(0).toUpperCase() + act.slice(1);
+        return [
+          'Aller à ' + capPlace,
+          capAct + ' à ' + capPlace,
+        ];
+      }
+    }
+    const cap = clean.charAt(0).toUpperCase() + clean.slice(1);
+    return [cap];
+  }
+
+  function parseCompositePlanFromFrenchText(rawText) {
+    const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+
+    // Détection d'intention vague plutôt que d'événement décidé
+    const isVagueIntention = /\b(?:j['’]aimerais\s+bien|peut[\s-]être|je\s+pense\s+(?:aller|faire)|si\s+j['’]ai\s+le\s+temps|j['’]hésite)\b/i.test(text);
+
+    // 1. Forme composite "Je vais chercher X pour l'emmener / pour ... <suite>"
+    const pickupBringMatch = text.match(
+      /\b(?:je\s+(?:vais|dois|pars(?:\s+tout\s+à\s+l['’]heure)?)|on\s+(?:va|doit)|il\s+faut\s+que\s+j['’]aille)\s+(chercher\s+[^.!?\n]+?)\s+pour\s+(?:l['’]|les\s+|lui\s+|leur\s+)?(?:emmener|amener|déposer|accompagner)\s+([^.!?\n]+)/i
+    );
+    if (pickupBringMatch) {
+      const step1Raw = cleanStepFragment('Aller ' + pickupBringMatch[1]);
+      const step2Parts = expandActionWithDestination(pickupBringMatch[2]);
+      const rawSteps = [
+        { id: 'step-1', label: step1Raw, status: 'pending', confirmedAt: null },
+        ...step2Parts.map((lbl, idx) => ({
+          id: 'step-' + (idx + 2),
+          label: lbl,
+          status: 'pending',
+          confirmedAt: null,
+        })),
+      ];
+      const people = [];
+      if (/\b(?:ma\s+m[eè]re|maman)\b/i.test(text)) people.push('maman');
+      if (/\b(?:mon\s+p[eè]re|papa)\b/i.test(text)) people.push('papa');
+      return {
+        title: step1Raw + ' puis ' + step2Parts.join(' · '),
+        status: isVagueIntention ? 'intention' : 'planned',
+        actor: 'user',
+        people,
+        steps: rawSteps,
+      };
+    }
+
+    // 2. Forme séquentielle "Je vais / je dois <A>, puis / ensuite / avant de <B>"
+    const seqMatch = text.match(
+      /\b(?:je\s+(?:vais|dois|compte)|on\s+(?:va|doit))\s+([^.!?\n]{4,90}?)\s*(?:,\s*)?\b(?:puis|ensuite|et\s+apr[eè]s)\s+([^.!?\n]{4,90})/i
+    );
+    if (seqMatch) {
+      const firstLabel = cleanStepFragment(seqMatch[1]);
+      const secondSteps = expandActionWithDestination(seqMatch[2]);
+      if (firstLabel && secondSteps.length > 0) {
+        const capFirst = firstLabel.charAt(0).toUpperCase() + firstLabel.slice(1);
+        const rawSteps = [
+          { id: 'step-1', label: capFirst, status: 'pending', confirmedAt: null },
+          ...secondSteps.map((lbl, idx) => ({
+            id: 'step-' + (idx + 2),
+            label: lbl,
+            status: 'pending',
+            confirmedAt: null,
+          })),
+        ];
+        const people = [];
+        if (/\b(?:ma\s+m[eè]re|maman)\b/i.test(text)) people.push('maman');
+        return {
+          title: capFirst + ' puis ' + secondSteps.join(' · '),
+          status: isVagueIntention ? 'intention' : 'planned',
+          actor: 'user',
+          people,
+          steps: rawSteps,
+        };
+      }
+    }
+
+    // 3. Plan simple explicite ("Je vais chercher...", "Je vais faire des courses à Auchan", "On se voit...")
+    const singleMatch = text.match(
+      /\b(?:je\s+(?:vais|dois)|on\s+(?:va|doit)|on\s+se\s+voit|j['’]ai\s+(?:un\s+)?rendez[\s-]vous)\s+([^.!?\n]{4,110})/i
+    );
+    if (singleMatch) {
+      const restTrimmed = singleMatch[1].trim();
+      const firstWord = restTrimmed.split(/\s+/)[0] || '';
+      const isNonEventChat =
+        /^(?:bien|mieux|mal|voir|dire|dormir|manger|penser|essayer|pouvoir|devoir|etre|être|avoir|rester|rigoler|rire|pleurer|te|t['’]|me|m['’]|se|s['’]|vous|nous|y|en|la|le|les)$/i.test(
+          firstWord
+        ) || /^(?:aller\s+(?:me\s+coucher|dormir|manger|bien|mieux)|me\s+coucher|faire\s+(?:dodo|un\s+bisou|des\s+bisous))/i.test(restTrimmed);
+      if (!isNonEventChat) {
+        const subParts = expandActionWithDestination(restTrimmed);
+        if (subParts.length > 0) {
+          const people = [];
+          if (/\b(?:ma\s+m[eè]re|maman)\b/i.test(text)) people.push('maman');
+          return {
+            title: subParts.join(' · '),
+            status: isVagueIntention ? 'intention' : 'planned',
+            actor: 'user',
+            people,
+            steps:
+              subParts.length > 1
+                ? subParts.map((lbl, idx) => ({
+                    id: 'step-' + (idx + 1),
+                    label: lbl,
+                    status: 'pending',
+                    confirmedAt: null,
+                  }))
+                : [],
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function buildEventSearchHaystack(ev) {
+    return normalizeText(
+      [
+        ev.title,
+        ev.details,
+        Array.isArray(ev.people) ? ev.people.join(' ') : '',
+        Array.isArray(ev.steps) ? ev.steps.map((s) => s.label).join(' ') : '',
+      ].join(' ')
+    );
+  }
+
+  function resolveActiveEventTarget(events, text, recentMessages) {
+    const active = (events || []).filter(
+      (e) => e && (e.status === 'planned' || e.status === 'in_progress' || e.status === 'partial' || e.status === 'intention')
+    );
+    if (active.length === 0) {
+      return { event: null, ambiguous: false, candidates: [] };
+    }
+    if (active.length === 1) {
+      return { event: active[0], ambiguous: false, candidates: [active[0]] };
+    }
+
+    const normText = normalizeText(text);
+    const kws = expandKeywordsWithSynonyms(text);
+    const hasFemPickupPronoun =
+      /\b(?:je\s+l\s+ai\s+recupere\w*|je\s+viens\s+de\s+la\s+recuperer|elle\s+est\s+(?:avec\s+moi|montee|prete))\b/i.test(
+        normText
+      );
+
+    const directScored = active.map((ev) => {
+      const hay = buildEventSearchHaystack(ev);
+      let score = 0;
+      for (let k = 0; k < kws.length; k += 1) {
+        if (kws[k].length >= 4 && hay.includes(kws[k])) score += 10;
+      }
+      if (hasFemPickupPronoun) {
+        const hasPendingFemPickup =
+          (Array.isArray(ev.steps) &&
+            ev.steps.some(
+              (s) =>
+                (s.status === 'pending' || s.status === 'in_progress') &&
+                /\b(?:chercher|recuperer|maman|mere|soeur|copine|amie|fille)\b/i.test(normalizeText(s.label))
+            )) ||
+          /\b(?:maman|mere|soeur|copine|amie|fille)\b/i.test(hay);
+        if (hasPendingFemPickup) score += 10;
+      }
+      return { ev, score };
+    });
+
+    directScored.sort((a, b) => b.score - a.score);
+    if (directScored[0].score >= 10 && directScored[0].score > directScored[1].score) {
+      return { event: directScored[0].ev, ambiguous: false, candidates: [directScored[0].ev] };
+    }
+
+    // Si la phrase courte n'est pas explicite, départager grâce au contexte récent de la conversation
+    const tiedOrAll =
+      directScored[0].score >= 10
+        ? directScored.filter((item) => item.score === directScored[0].score).map((item) => item.ev)
+        : active;
+
+    const tail = Array.isArray(recentMessages) ? recentMessages.slice(-6) : [];
+    if (tail.length > 0) {
+      const recentScored = tiedOrAll.map((ev) => {
+        const evKws = expandKeywordsWithSynonyms(buildEventSearchHaystack(ev)).filter((k) => k.length >= 4);
+        let rScore = 0;
+        for (let mIdx = 0; mIdx < tail.length; mIdx += 1) {
+          const m = tail[mIdx];
+          if (!m || !m.text) continue;
+          const mNorm = normalizeText(m.text);
+          const weight = mIdx + 1; // Plus le message est récent, plus il pèse
+          let hits = 0;
+          for (let k = 0; k < evKws.length; k += 1) {
+            if (mNorm.includes(evKws[k])) hits += 1;
+          }
+          if (hits > 0) {
+            rScore += hits * weight;
+          }
+        }
+        return { ev, score: rScore };
+      });
+      recentScored.sort((a, b) => b.score - a.score);
+      if (recentScored[0].score > 0 && recentScored[0].score > recentScored[1].score) {
+        return { event: recentScored[0].ev, ambiguous: false, candidates: [recentScored[0].ev] };
+      }
+    }
+
+    // S'il n'y a qu'un seul événement activement démarré/en cours et que la phrase exprime une progression en direct (arrivée, terminé, récupéré, route)
+    const ongoing = tiedOrAll.filter((e) => e.status === 'in_progress' || e.status === 'partial');
+    const isLiveProgressPhrase =
+      /\b(?:arrive\w*|recupere\w*|termine\w*|fini\w*|rentre\w*|en\s+route|je\s+suis\s+parti\w*|on\s+est\s+parti\w*)\b/i.test(
+        normText
+      );
+    if (ongoing.length === 1 && isLiveProgressPhrase) {
+      return { event: ongoing[0], ambiguous: false, candidates: [ongoing[0]] };
+    }
+
+    // Ambiguïté réelle : ne pas deviner ni modifier arbitrairement un événement
+    return {
+      event: null,
+      ambiguous: true,
+      candidates: tiedOrAll.slice(0, 4),
+    };
+  }
+
+  function findBestActiveEventForMessage(events, text, recentMessages) {
+    return resolveActiveEventTarget(events, text, recentMessages).event;
+  }
+
+  function findMatchingStepIndex(steps, text, preferredMode = 'next') {
+    if (!Array.isArray(steps) || steps.length === 0) return -1;
+    const kws = extractKeywords(text);
+    let bestIdx = -1;
+    let bestScore = 0;
+    for (let i = 0; i < steps.length; i += 1) {
+      const s = steps[i];
+      if (!s || s.status === 'done' || s.status === 'skipped' || s.status === 'cancelled') continue;
+      const normLabel = normalizeText(s.label);
+      let score = 0;
+      for (let k = 0; k < kws.length; k += 1) {
+        if (normLabel.includes(kws[k])) score += 10;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) return bestIdx;
+
+    if (preferredMode === 'active_or_next') {
+      const inProgIdx = steps.findIndex((s) => s.status === 'in_progress');
+      if (inProgIdx >= 0) return inProgIdx;
+    }
+    if (preferredMode === 'pickup') {
+      const pickupIdx = steps.findIndex(
+        (s) =>
+          (s.status === 'pending' || s.status === 'in_progress') &&
+          /\b(?:chercher|recuperer|prendre|maman|mere|papa)\b/i.test(normalizeText(s.label))
+      );
+      if (pickupIdx >= 0) return pickupIdx;
+    }
+    if (preferredMode === 'arrival') {
+      const activeTransitIdx = steps.findIndex(
+        (s) =>
+          s.status === 'in_progress' &&
+          /\b(?:aller|route|partir|rejoindre|auchan|magasin|chez)\b/i.test(normalizeText(s.label))
+      );
+      if (activeTransitIdx >= 0) return activeTransitIdx;
+      const activeIdx = steps.findIndex((s) => s.status === 'in_progress');
+      if (activeIdx >= 0) return activeIdx;
+      const pendingTransitIdx = steps.findIndex(
+        (s) =>
+          s.status === 'pending' &&
+          /\b(?:aller|route|rejoindre)\b/i.test(normalizeText(s.label))
+      );
+      if (pendingTransitIdx >= 0) return pendingTransitIdx;
+    }
+    return steps.findIndex((s) => s.status === 'in_progress' || s.status === 'pending');
+  }
+
+  function syncEventsFromUserMessage(userText, state, createIdFn, nowMsOverride, recentMessages) {
+    const clean = String(userText || '').trim();
+    if (!clean || !state || !Array.isArray(state.events)) {
+      return { eventsChanged: false, updatedEvent: null, ambiguous: false, ambiguousCandidates: [] };
+    }
+    const nowMs =
+      Number.isFinite(Number(nowMsOverride)) && Number(nowMsOverride) > 0
+        ? Number(nowMsOverride)
+        : Date.now();
+    const norm = normalizeText(clean);
+
+    const targetResolution = resolveActiveEventTarget(state.events, clean, recentMessages);
+    const activeTarget = targetResolution.event;
+
+    // 1. Annulation explicite ("Finalement on annule", "On a changé d'avis, on n'y va plus.")
+    const isCancel =
+      /\b(?:finalement\s+(?:on\s+|je\s+)?(?:annule|n\s*y\s+va\s+(?:pas|plus)|n\s*y\s+vais\s+(?:pas|plus)|laisse\s+tomber|ne\s+fait\s+rien)|(?:on\s+a\s+change\s+d\s+avis|changement\s+d\s+avis)(?:\s*,?\s*(?:on\s+|je\s+)?(?:n\s*y\s+va\s+(?:pas|plus)|n\s*y\s+vais\s+(?:pas|plus)|annule|laisse\s+tomber))?|on\s+n\s*y\s+va\s+(?:pas|plus)|je\s+n\s*y\s+vais\s+(?:pas|plus)|on\s+laisse\s+tomber|je\s+laisse\s+tomber|on\s+annule|c\s+est\s+annule|j\s+annule)\b/i.test(
+        norm
+      );
+    if (isCancel) {
+      if (!activeTarget) {
+        return {
+          eventsChanged: false,
+          updatedEvent: null,
+          ambiguous: targetResolution.ambiguous,
+          ambiguousCandidates: targetResolution.candidates,
+        };
+      }
+      activeTarget.status = 'cancelled';
+      activeTarget.lastConfirmedAt = nowMs;
+      activeTarget.lastConfirmedNote = 'Annulé : ' + clean.slice(0, 120);
+      activeTarget.updatedAt = nowMs;
+      if (Array.isArray(activeTarget.steps)) {
+        activeTarget.steps = activeTarget.steps.map((s) =>
+          s.status === 'done' ? s : { ...s, status: 'cancelled' }
+        );
+      }
+      return { eventsChanged: true, updatedEvent: activeTarget, ambiguous: false, ambiguousCandidates: [] };
+    }
+
+    // 2. Report explicite ou changement de programme / horaire ("Finalement, on ira demain.", "On reporte à demain 15h")
+    const isPostpone =
+      /\b(?:on\s+reporte|c\s+est\s+reporte|reporte\s+(?:a|pour)|remis\s+(?:a|pour)|decale\s+(?:a|pour)|(?:finalement\s*,?\s*)?(?:on\s+|je\s+)?(?:ira|y\s+va|vais|remet\s+(?:ca\s+)?(?:a|pour)?|fera\s+ca)\s+(?:demain|apres\s+demain|plus\s+tard|ce\s+soir|lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)|finalement\s+plutot\s+demain)\b/i.test(
+        norm
+      );
+    if (isPostpone) {
+      if (!activeTarget) {
+        return {
+          eventsChanged: false,
+          updatedEvent: null,
+          ambiguous: targetResolution.ambiguous,
+          ambiguousCandidates: targetResolution.candidates,
+        };
+      }
+      const timing = extractFrenchTimingFromText(clean, nowMs);
+      activeTarget.status = 'postponed';
+      if (timing.scheduledDate) activeTarget.scheduledDate = timing.scheduledDate;
+      if (timing.scheduledTime) activeTarget.scheduledTime = timing.scheduledTime;
+      if (timing.scheduledPeriod) activeTarget.scheduledPeriod = timing.scheduledPeriod;
+      if (timing.scheduledAtMs) activeTarget.scheduledAtMs = timing.scheduledAtMs;
+      else activeTarget.scheduledAtMs = null;
+      activeTarget.lastConfirmedAt = nowMs;
+      activeTarget.lastConfirmedNote = 'Reporté : ' + clean.slice(0, 120);
+      activeTarget.updatedAt = nowMs;
+      return { eventsChanged: true, updatedEvent: activeTarget, ambiguous: false, ambiguousCandidates: [] };
+    }
+
+    const programChangeMatch = clean.match(
+      /\b(?:changement\s+de\s+programme|finalement\s+(?:on|je)\s+(?:va|passe|fait)\s+d['’]abord)\b[^.!?\n]*/i
+    );
+    if (programChangeMatch) {
+      if (!activeTarget) {
+        return {
+          eventsChanged: false,
+          updatedEvent: null,
+          ambiguous: targetResolution.ambiguous,
+          ambiguousCandidates: targetResolution.candidates,
+        };
+      }
+      const detourMatch = clean.match(
+        /\b(?:on|je)\s+(?:va|passe|fait)\s+d['’]abord\s+([^.!?\n,]+?)(?:\s+avant\b|$)/i
+      );
+      if (detourMatch && Array.isArray(activeTarget.steps) && activeTarget.steps.length > 0) {
+        const rawDetour = cleanStepFragment('Passer ' + detourMatch[1]);
+        if (rawDetour && !activeTarget.steps.some((s) => normalizeText(s.label) === normalizeText(rawDetour))) {
+          const insertIdx = activeTarget.steps.findIndex((s) => s.status !== 'done' && s.status !== 'skipped');
+          const newStep = {
+            id: 'step-detour-' + (activeTarget.steps.length + 1),
+            label: rawDetour.charAt(0).toUpperCase() + rawDetour.slice(1),
+            status: 'pending',
+            confirmedAt: null,
+          };
+          if (insertIdx >= 0) {
+            activeTarget.steps.splice(insertIdx, 0, newStep);
+          } else {
+            activeTarget.steps.push(newStep);
+          }
+          activeTarget.status = reconcileEventStatusFromSteps(activeTarget, activeTarget.status, nowMs);
+        }
+      }
+      activeTarget.details =
+        (activeTarget.details ? activeTarget.details + ' | ' : '') +
+        'Changement : ' +
+        clean.slice(0, 180);
+      activeTarget.lastConfirmedAt = nowMs;
+      activeTarget.lastConfirmedNote = clean.slice(0, 140);
+      activeTarget.updatedAt = nowMs;
+      return { eventsChanged: true, updatedEvent: activeTarget, ambiguous: false, ambiguousCandidates: [] };
+    }
+
+    const hasNegatedOrFutureCue =
+      /\b(?:pas\s+encore|pas\s+tout\s+de\s+suite|toujours\s+pas|tout\s+a\s+l\s+heure|bientot|plus\s+tard|demain|ce\s+soir|dans\s+\d+\s*(?:min|minutes?|h|heures?)|a\s+\d{1,2}\s*h)\b/i.test(
+        norm
+      );
+
+    // 3. Progression sur événement actif
+    if (!hasNegatedOrFutureCue) {
+      const steps = activeTarget && Array.isArray(activeTarget.steps) ? activeTarget.steps : [];
+
+      // 3a. Achèvement explicite ("On a terminé les courses", "On vient de terminer.", "Je suis rentré")
+      const isComplete =
+        /\b(?:on\s+a\s+termine|j\s+ai\s+termine|on\s+vient\s+de\s+terminer|je\s+viens\s+de\s+terminer|on\s+a\s+fini|j\s+ai\s+fini|on\s+vient\s+de\s+finir|je\s+viens\s+de\s+finir|on\s+a\s+fait\s+les\s+courses|les\s+courses\s+sont\s+faites|de\s+retour\s+a\s+la\s+maison|je\s+suis\s+rentre\w*|on\s+est\s+rentre\w*|c\s+est\s+termine|c\s+est\s+fini)\b/i.test(
+          norm
+        );
+      if (isComplete) {
+        if (!activeTarget) {
+          return {
+            eventsChanged: false,
+            updatedEvent: null,
+            ambiguous: targetResolution.ambiguous,
+            ambiguousCandidates: targetResolution.candidates,
+          };
+        }
+        if (steps.length > 0) {
+          const idx = findMatchingStepIndex(steps, clean, 'active_or_next');
+          const hasAllDoneCue = /\b(?:rentre|de\s+retour|tout\s+fini|tout\s+termine)\b/i.test(norm);
+          if (hasAllDoneCue) {
+            for (let i = 0; i < steps.length; i += 1) {
+              if (steps[i].status !== 'cancelled' && steps[i].status !== 'postponed') {
+                steps[i].status = 'done';
+                steps[i].confirmedAt = steps[i].confirmedAt || nowMs;
+              }
+            }
+          } else if (idx >= 0) {
+            // Complète l'étape ciblée (ainsi que d'éventuelles sous-étapes antérieures liées)
+            for (let i = 0; i <= idx; i += 1) {
+              if (steps[i].status === 'pending' || steps[i].status === 'in_progress') {
+                steps[i].status = 'done';
+                steps[i].confirmedAt = steps[i].confirmedAt || nowMs;
+              }
+            }
+          }
+          activeTarget.status = reconcileEventStatusFromSteps(activeTarget, 'done', nowMs);
+        } else {
+          activeTarget.status = 'done';
+        }
+        activeTarget.lastConfirmedAt = nowMs;
+        activeTarget.lastConfirmedNote = clean.slice(0, 140);
+        activeTarget.outcome = clean.slice(0, 200);
+        activeTarget.updatedAt = nowMs;
+        return { eventsChanged: true, updatedEvent: activeTarget };
+      }
+
+      // 3b. Confirmation d'arrivée ("On est arrivés", "Je viens d'arriver à Auchan")
+      const isArrival =
+        /\b(?:on\s+est\s+arrive\w*|je\s+suis\s+arrive\w*|on\s+vient\s+d\s+arriver|je\s+viens\s+d\s+arriver|bien\s+arrive\w*)\b/i.test(
+          norm
+        );
+      if (isArrival) {
+        if (!activeTarget) {
+          return {
+            eventsChanged: false,
+            updatedEvent: null,
+            ambiguous: targetResolution.ambiguous,
+            ambiguousCandidates: targetResolution.candidates,
+          };
+        }
+        if (steps.length > 0) {
+          const idx = findMatchingStepIndex(steps, clean, 'arrival');
+          if (idx >= 0) {
+            for (let i = 0; i <= idx; i += 1) {
+              if (steps[i].status === 'pending' || steps[i].status === 'in_progress') {
+                steps[i].status = 'done';
+                steps[i].confirmedAt = steps[i].confirmedAt || nowMs;
+              }
+            }
+            activeTarget.status = reconcileEventStatusFromSteps(activeTarget, 'partial', nowMs);
+          }
+        } else {
+          activeTarget.status = 'done';
+        }
+        activeTarget.lastConfirmedAt = nowMs;
+        activeTarget.lastConfirmedNote = clean.slice(0, 140);
+        activeTarget.updatedAt = nowMs;
+        return { eventsChanged: true, updatedEvent: activeTarget, ambiguous: false, ambiguousCandidates: [] };
+      }
+
+      // 3c. Récupération / étape intermédiaire accomplie ("Je viens de la récupérer", "Ça y est, je l'ai récupérée.")
+      const isPickupDone =
+        /\b(?:je\s+viens\s+de\s+(?:la|le|les)\s+recuperer|je\s+l\s+ai\s+recupere\w*|j\s+ai\s+recupere\b|maman\s+est\s+(?:avec\s+moi|dans\s+la\s+voiture|prete)|elle\s+est\s+(?:avec\s+moi|montee)|je\s+suis\s+avec\s+(?:maman|ma\s+mere))\b/i.test(
+          norm
+        );
+      if (isPickupDone) {
+        if (!activeTarget) {
+          return {
+            eventsChanged: false,
+            updatedEvent: null,
+            ambiguous: targetResolution.ambiguous,
+            ambiguousCandidates: targetResolution.candidates,
+          };
+        }
+        if (steps.length > 0) {
+          const idx = findMatchingStepIndex(steps, clean, 'pickup');
+          if (idx >= 0) {
+            steps[idx].status = 'done';
+            steps[idx].confirmedAt = nowMs;
+          }
+          activeTarget.status = reconcileEventStatusFromSteps(activeTarget, 'partial', nowMs);
+        } else {
+          activeTarget.status = 'partial';
+        }
+        activeTarget.lastConfirmedAt = nowMs;
+        activeTarget.lastConfirmedNote = clean.slice(0, 140);
+        activeTarget.updatedAt = nowMs;
+        return { eventsChanged: true, updatedEvent: activeTarget, ambiguous: false, ambiguousCandidates: [] };
+      }
+
+      // 3d. Confirmation de départ / prise de route ("Je suis parti", "On est en route.", "On prend la route pour Auchan")
+      const isDeparture =
+        /\b(?:je\s+suis\s+parti\w*|on\s+est\s+parti\w*|c\s+est\s+parti|je\s+pars(?:\s+maintenant|\s+la|\s+pour)?|on\s+prend\s+la\s+route|je\s+prends\s+la\s+route|(?:on\s+est\s+|je\s+suis\s+)?en\s+route(?:\s+pour|\s+vers)?|on\s+part(?:\s+pour|\s+vers)?)\b/i.test(
+          norm
+        );
+      if (isDeparture) {
+        if (!activeTarget) {
+          return {
+            eventsChanged: false,
+            updatedEvent: null,
+            ambiguous: targetResolution.ambiguous,
+            ambiguousCandidates: targetResolution.candidates,
+          };
+        }
+        if (steps.length > 0) {
+          const kws = extractKeywords(clean);
+          let targetIdx = -1;
+          for (let i = 0; i < steps.length; i += 1) {
+            if (steps[i].status === 'done') continue;
+            const normLabel = normalizeText(steps[i].label);
+            if (kws.some((k) => k.length >= 4 && normLabel.includes(k))) {
+              targetIdx = i;
+              break;
+            }
+          }
+          if (targetIdx < 0) {
+            targetIdx = steps.findIndex((s) => s.status === 'pending' || s.status === 'in_progress');
+          }
+          if (targetIdx >= 0) {
+            // Si "On prend la route pour Auchan" cite explicitement une étape ultérieure, les étapes préalables de trajet/récupération qui la précèdent sont supposées faites
+            for (let i = 0; i < targetIdx; i += 1) {
+              if (steps[i].status === 'pending' || steps[i].status === 'in_progress') {
+                steps[i].status = 'done';
+                steps[i].confirmedAt = steps[i].confirmedAt || nowMs;
+              }
+            }
+            steps[targetIdx].status = 'in_progress';
+            steps[targetIdx].confirmedAt = steps[targetIdx].confirmedAt || nowMs;
+            activeTarget.status = reconcileEventStatusFromSteps(activeTarget, 'in_progress', nowMs);
+          }
+        } else {
+          activeTarget.status = 'in_progress';
+        }
+        activeTarget.lastConfirmedAt = nowMs;
+        activeTarget.lastConfirmedNote = clean.slice(0, 140);
+        activeTarget.updatedAt = nowMs;
+        return { eventsChanged: true, updatedEvent: activeTarget, ambiguous: false, ambiguousCandidates: [] };
+      }
+    }
+
+    // 4. Annonce d'un nouveau projet / événement structuré
+    const plan = parseCompositePlanFromFrenchText(clean);
+    if (plan) {
+      const timing = extractFrenchTimingFromText(clean, nowMs);
+      const normTitle = normalizeText(plan.title);
+      const duplicate = state.events.find((e) => {
+        if (!e || e.status === 'done' || e.status === 'cancelled') return false;
+        const nExisting = buildEventSearchHaystack(e);
+        if (normalizeText(e.title) === normTitle) return true;
+        const planKws = expandKeywordsWithSynonyms(plan.title).filter((k) => k.length >= 4);
+        const overlap = planKws.filter((k) => nExisting.includes(k)).length;
+        return planKws.length >= 2 && overlap >= Math.min(2, planKws.length);
+      });
+      if (!duplicate) {
+        const newEv = {
+          id: typeof createIdFn === 'function' ? createIdFn() : 'ev-' + nowMs,
+          title: plan.title.slice(0, 140),
+          status: plan.status,
+          actor: plan.actor,
+          people: plan.people,
+          steps: plan.steps,
+          scheduledDate: timing.scheduledDate,
+          scheduledTime: timing.scheduledTime,
+          scheduledPeriod: timing.scheduledPeriod,
+          scheduledAtMs: timing.scheduledAtMs,
+          durationMinutes: null,
+          details: '',
+          outcome: '',
+          lastConfirmedAt: nowMs,
+          lastConfirmedNote: 'Annoncé : ' + clean.slice(0, 120),
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+        state.events.unshift(newEv);
+        if (state.events.length > 80) {
+          state.events = prioritizeEventsForContext(state.events).slice(0, 80);
+        }
+        return { eventsChanged: true, updatedEvent: newEv, ambiguous: false, ambiguousCandidates: [] };
+      }
+    }
+
+    return {
+      eventsChanged: false,
+      updatedEvent: null,
+      ambiguous: false,
+      ambiguousCandidates: [],
+    };
+  }
+
   function resolveEventTargetMs(ev) {
     if (Number.isFinite(Number(ev.scheduledAtMs)) && Number(ev.scheduledAtMs) > 0) {
       return Number(ev.scheduledAtMs);
@@ -811,7 +1781,7 @@
     return null;
   }
 
-  function formatEventsForPrompt(events, clockInput) {
+  function formatEventsForPrompt(events, clockInput, recentMessages) {
     if (!Array.isArray(events) || events.length === 0) {
       return 'Aucun projet, rendez-vous ou événement spécifique enregistré pour le moment.';
     }
@@ -820,89 +1790,104 @@
         ? clockInput
         : getRealtimeClockContext(null, clockInput);
 
+    const ordered = prioritizeEventsForContext(events);
+
     const intentions = [];
     const planned = [];
-    const inProgress = [];
-    const pastUnconfirmed = [];
+    const inProgressOrPartial = [];
+    const overdueUnconfirmed = [];
     const done = [];
     const cancelledOrPostponed = [];
 
-    for (let i = 0; i < events.length; i += 1) {
-      const ev = events[i];
+    for (let i = 0; i < ordered.length; i += 1) {
+      const ev = ordered[i];
       if (!ev || !ev.title) continue;
+
       if (ev.status === 'done') {
         done.push(ev);
       } else if (ev.status === 'cancelled' || ev.status === 'postponed') {
         cancelledOrPostponed.push(ev);
       } else if (ev.status === 'intention') {
         intentions.push({ ev, tag: 'INTENTION / ENVIE NON DÉCIDÉE' });
-      } else if (ev.status === 'in_progress') {
-        const targetMs = resolveEventTargetMs(ev);
+      } else if (ev.status === 'in_progress' || ev.status === 'partial') {
+        const refMs = Number(ev.lastConfirmedAt || ev.updatedAt || resolveEventTargetMs(ev) || 0);
         const sinceLabel =
-          targetMs !== null && clock.nowMs > targetMs
-            ? ' (depuis ' + formatExactDurationFrench(clock.nowMs - targetMs) + ')'
+          refMs > 0 && clock.nowMs >= refMs
+            ? ' (dernière confirmation il y a ' + formatExactDurationFrench(clock.nowMs - refMs) + ')'
             : '';
-        inProgress.push({
-          ev,
-          tag: 'ACTION EN COURS CONFIRMÉE' + sinceLabel,
-        });
+        const tag =
+          ev.status === 'partial'
+            ? 'ÉTAPE INTERMÉDIAIRE ACCOMPLIE' + sinceLabel
+            : 'EN COURS CONFIRMÉ' + sinceLabel;
+        inProgressOrPartial.push({ ev, tag });
       } else {
+        // RÈGLE CRITIQUE : un événement 'planned' reste TOUJOURS non commencé tant que l'utilisateur n'a pas confirmé !
+        // Le simple écoulement du temps ou la tranche horaire ne doit JAMAIS le promouvoir en 'in_progress' ni 'done'.
         const targetMs = resolveEventTargetMs(ev);
+        const alreadyAsked = detectRecentPaulineFollowUp(ev, recentMessages);
+        const followUpFlag = alreadyAsked ? ' · DÉJÀ DEMANDÉ RÉCEMMENT (NE PAS RÉPÉTER)' : '';
+
         if (targetMs !== null) {
           const diffMs = targetMs - clock.nowMs;
-          const durationMs =
-            Number.isFinite(Number(ev.durationMinutes)) && Number(ev.durationMinutes) > 0
-              ? Number(ev.durationMinutes) * 60000
-              : 0;
-
           if (diffMs > 60000) {
             planned.push({
               ev,
-              tag: 'PRÉVU DANS ' + formatExactDurationFrench(diffMs).toUpperCase(),
-            });
-          } else if (durationMs > 0 && clock.nowMs < targetMs + durationMs) {
-            inProgress.push({
-              ev,
-              tag: 'EN COURS (depuis ' + formatExactDurationFrench(Math.max(0, clock.nowMs - targetMs)) + ')',
-            });
-          } else if (diffMs >= -60000) {
-            inProgress.push({
-              ev,
-              tag: "HEURE PRÉVUE ATTEINTE À L'INSTANT — NON ENCORE CONFIRMÉ",
+              tag: 'PRÉVU DANS ' + formatExactDurationFrench(diffMs).toUpperCase() + ' (NON COMMENCÉ)',
             });
           } else {
-            pastUnconfirmed.push({
+            const elapsedStr =
+              diffMs < -60000
+                ? 'DEPUIS ' + formatExactDurationFrench(-diffMs).toUpperCase()
+                : "À L'INSTANT";
+            overdueUnconfirmed.push({
               ev,
-              tag: 'HORAIRE DÉPASSÉ DEPUIS ' + formatExactDurationFrench(-diffMs).toUpperCase() + ' — NON CONFIRMÉ',
+              tag: 'PRÉVU — HORAIRE DÉPASSÉ ' + elapsedStr + ' SANS CONFIRMATION (TOUJOURS NON COMMENCÉ)' + followUpFlag,
             });
-          }
-          continue;
-        }
-
-        const hasIsoDate = ev.scheduledDate && /^\d{4}-\d{2}-\d{2}$/.test(ev.scheduledDate);
-        if (hasIsoDate && ev.scheduledDate < clock.isoDate) {
-          pastUnconfirmed.push({ ev, tag: 'DATE PASSÉE - NON CONFIRMÉ' });
-        } else if (hasIsoDate && ev.scheduledDate === clock.isoDate) {
-          const evPeriodOrder = PERIOD_ORDER[ev.scheduledPeriod] || 0;
-          const nowPeriodOrder = PERIOD_ORDER[clock.period] || 0;
-          if (
-            evPeriodOrder > 0 &&
-            nowPeriodOrder > 0 &&
-            ev.scheduledPeriod !== 'nuit' &&
-            clock.period !== 'nuit' &&
-            evPeriodOrder < nowPeriodOrder
-          ) {
-            pastUnconfirmed.push({ ev, tag: "MOMENT PASSÉ AUJOURD'HUI - NON CONFIRMÉ" });
-          } else if (evPeriodOrder > 0 && evPeriodOrder === nowPeriodOrder) {
-            inProgress.push({ ev, tag: "AUJOURD'HUI (moment en cours) - NON CONFIRMÉ" });
-          } else {
-            planned.push({ ev, tag: "PRÉVU AUJOURD'HUI" });
           }
         } else {
-          planned.push({ ev, tag: 'PRÉVU' });
+          const announcedAtMs = Number(ev.lastConfirmedAt || ev.createdAt || 0);
+          const sinceAnnounced =
+            announcedAtMs > 0 && clock.nowMs > announcedAtMs + 60000
+              ? ' — annoncé il y a ' + formatExactDurationFrench(clock.nowMs - announcedAtMs)
+              : '';
+          planned.push({
+            ev,
+            tag: 'PRÉVU (NON COMMENCÉ' + sinceAnnounced + ')' + followUpFlag,
+          });
         }
       }
     }
+
+    const formatStepsBlock = (ev) => {
+      if (!Array.isArray(ev.steps) || ev.steps.length === 0) return '';
+      const stepLines = [];
+      let firstUpcoming = null;
+      for (let s = 0; s < ev.steps.length; s += 1) {
+        const st = ev.steps[s];
+        const marker =
+          st.status === 'done' || st.status === 'skipped'
+            ? '✓ [CONFIRMÉ FAIT' + (st.confirmedAt ? ' à ' + formatMessageClockParis(st.confirmedAt) : '') + ']'
+            : st.status === 'in_progress'
+              ? '→ [EN COURS]'
+              : st.status === 'cancelled'
+                ? '✕ [ANNULÉ]'
+                : st.status === 'postponed'
+                  ? '⏸ [REPORTÉ]'
+                  : '○ [À VENIR — NON COMMENCÉ]';
+        if (!firstUpcoming && (st.status === 'in_progress' || st.status === 'pending')) {
+          firstUpcoming = st;
+        }
+        stepLines.push('    ' + (s + 1) + '. ' + marker + ' ' + st.label);
+      }
+      if (firstUpcoming) {
+        stepLines.push(
+          '    ↳ Étape actuelle attendue : « ' +
+            firstUpcoming.label +
+            ' » (NE JAMAIS poser de question sur les étapes suivantes tant que celle-ci n’est pas accomplie !)'
+        );
+      }
+      return '\n' + stepLines.join('\n');
+    };
 
     const formatLine = (ev, tag) => {
       const peopleStr =
@@ -914,6 +1899,9 @@
       if (ev.scheduledTime) whenParts.push('à ' + ev.scheduledTime);
       if (ev.scheduledPeriod) whenParts.push('(' + ev.scheduledPeriod + ')');
       const whenStr = whenParts.join(' ');
+      const confirmedStr = ev.lastConfirmedNote
+        ? ' | Dernier point confirmé : ' + ev.lastConfirmedNote
+        : '';
       const outcomeStr = ev.outcome ? ' | Bilan vécu : ' + ev.outcome : '';
       return (
         '- [' +
@@ -922,41 +1910,47 @@
         ev.title +
         (whenStr ? ' — Quand : ' + whenStr : '') +
         peopleStr +
+        confirmedStr +
         (ev.details ? ' | Détails : ' + ev.details : '') +
-        outcomeStr
+        outcomeStr +
+        formatStepsBlock(ev)
       );
     };
 
     const blocks = [];
-    if (intentions.length > 0) {
-      blocks.push('Intentions ou envies évoquées (NON encore planifiées ni réalisées — reste au conditionnel) :');
-      intentions.slice(0, 8).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
+    if (inProgressOrPartial.length > 0) {
+      blocks.push(
+        "Situations EN COURS ou à ÉTAPE INTERMÉDIAIRE CONFIRMÉE (reprends exactement depuis la dernière étape confirmée ; ne devance JAMAIS les étapes « À VENIR ») :"
+      );
+      inProgressOrPartial.slice(0, 10).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
     }
     if (planned.length > 0) {
-      blocks.push('Actions / trajets / rendez-vous PRÉVUS POUR PLUS TARD (PAS ENCORE RÉALISÉS — ne suppose jamais que c’est déjà fait) :');
+      blocks.push(
+        'Événements PRÉVUS (annoncés mais PAS ENCORE COMMENCÉS — ne suppose jamais qu’ils sont en cours ni finis) :'
+      );
       planned.slice(0, 12).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
     }
-    if (inProgress.length > 0) {
-      blocks.push("Actions EN COURS ou À L'INSTANT PRÉVU (si l'heure vient d'arriver sans confirmation, ne considère jamais que c'est déjà fini ou déjà parti) :");
-      inProgress.slice(0, 6).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
-    }
-    if (pastUnconfirmed.length > 0) {
+    if (overdueUnconfirmed.length > 0) {
       blocks.push(
-        "Actions dont l'horaire prévu est DÉPASSÉ MAIS NON CONFIRMÉES (n'affirme JAMAIS qu'elles ont eu lieu : demande naturellement s'il est bien parti/arrivé ou comment ça s'est passé) :"
+        "Événements PRÉVUS dont l'heure est dépassée SANS confirmation (le temps écoulé ne prouve RIEN ; reste doux, ne harcèle pas et ne prétends jamais que c'est fait) :"
       );
-      pastUnconfirmed.slice(0, 8).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
+      overdueUnconfirmed.slice(0, 8).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
     }
-    if (done.length > 0) {
-      blocks.push('Actions et événements RÉELLEMENT TERMINÉS et confirmés (faits fiables à reprendre ou commenter) :');
-      done.slice(0, 12).forEach((ev) => blocks.push(formatLine(ev, 'RÉALISÉ')));
+    if (intentions.length > 0) {
+      blocks.push('Intentions ou envies évoquées (NON encore décidées ni commencées) :');
+      intentions.slice(0, 8).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
     }
     if (cancelledOrPostponed.length > 0) {
-      blocks.push('Actions annulées, retardées ou reportées :');
+      blocks.push('Changements de programme (annulés ou reportés) :');
       cancelledOrPostponed
-        .slice(0, 6)
+        .slice(0, 8)
         .forEach((ev) =>
           blocks.push(formatLine(ev, ev.status === 'cancelled' ? 'ANNULÉ' : 'REPORTÉ'))
         );
+    }
+    if (done.length > 0) {
+      blocks.push('Événements RÉELLEMENT TERMINÉS et confirmés (historique fiable) :');
+      done.slice(0, 10).forEach((ev) => blocks.push(formatLine(ev, 'TERMINÉ')));
     }
 
     return blocks.join('\n');
@@ -1163,11 +2157,29 @@
             })
             .join('\n');
 
-    const eventsBlock = formatEventsForPrompt(events, clock);
+    const eventsBlock = formatEventsForPrompt(events, clock, messages);
     const weatherBlock = formatWeatherForPrompt(weather, clock.nowMs);
     const lastEmotion = getLastPaulineEmotion(messages);
     const timeMoodGuidance = buildTimeOfDayMoodGuidance(clock);
     const timelineBlock = formatChronologicalTimelineForPrompt(messages, userMessage, clock);
+
+    let ambiguityHint = null;
+    if (userMessage && Array.isArray(events) && events.length >= 2) {
+      const normUser = normalizeText(userMessage);
+      const looksLikeShortConfirmation =
+        /\b(?:arrive\w*|recupere\w*|termine\w*|fini\w*|rentre\w*|en\s+route|je\s+suis\s+parti\w*|on\s+est\s+parti\w*|annule|n\s*y\s+va\s+(?:pas|plus)|reporte|demain)\b/i.test(
+          normUser
+        );
+      if (looksLikeShortConfirmation) {
+        const targetRes = resolveActiveEventTarget(events, userMessage, messages);
+        if (targetRes.ambiguous && targetRes.candidates.length >= 2) {
+          ambiguityHint =
+            '- AMBIGUÏTÉ RÉELLE SUR CE MESSAGE : Plusieurs projets actifs pourraient correspondre (' +
+            targetRes.candidates.map((c) => '« ' + c.title + ' »').join(', ') +
+            '). Ne devine PAS et ne modifie arbitrairement aucun événement : demande gentiment à ton compagnon duquel il parle !';
+        }
+      }
+    }
 
     const lastExchangeLine = clock.lastExchangeTimeStr
       ? clock.lastExchangeTimeStr + ' (temps exact écoulé jusqu’à maintenant : ' + clock.elapsedExactLabel + ')'
@@ -1189,15 +2201,13 @@
       '=== FIL CHRONOLOGIQUE DES MESSAGES RÉCENTS (EUROPE/PARIS) ===',
       timelineBlock,
       '',
-      '=== CHRONOLOGIE FINE & 5 ÉTATS TEMPORELS (RÈGLE CRITIQUE) ===',
-      '- Compare TOUJOURS les horodatages réels (date + HH:MM Europe/Paris) des messages et événements ci-dessus à l’heure réelle actuelle (' + clock.timeStr + ') et aux intervalles exacts calculés.',
-      '- Adapte ta réaction aux vraies pauses entre échanges : après quelques heures (ex. 9 h 00 → 11 h 30 = 2 h 30) ou après une journée entière, retrouve-le naturellement en tenant compte du temps réellement écoulé.',
-      '- Distingue strictement 5 états :',
-      '  1. INTENTION (envie vague, hésitation : « j’aimerais bien », « je vais peut-être ») : pas encore décidé ni planifié.',
-      '  2. ACTION PRÉVUE (trajet/départ/rendez-vous annoncé à un horaire ou délai relatif) : pas encore faite ! Ex. : s’il dit à 14 h 00 « Je pars dans dix minutes », son départ est prévu à 14 h 10. Si tu lui réponds à 14 h 02, il lui reste environ 8 minutes : ne suppose jamais qu’il est déjà parti.',
-      '  3. HEURE ATTEINTE / ACTION EN COURS : à 14 h 10 pile, l’heure prévue est arrivée, mais sans confirmation de sa part ne considère pas automatiquement qu’il est parti. Si une action est confirmée en cours, parle-en au présent.',
-      '  4. HORAIRE DÉPASSÉ NON CONFIRMÉ vs ACTION TERMINÉE ET CONFIRMÉE : à 14 h 25 (15 min après l’heure prévue, sans confirmation), constate qu’un quart d’heure s’est écoulé depuis l’heure prévue et demande-lui naturellement s’il est bien parti ou s’il a été retenu, sans jamais affirmer comme acquis ce qu’il n’a pas confirmé.',
-      '  5. RETARD, REPORT OU ANNULATION : intègre immédiatement tout changement d’horaire, retard ou annulation annoncé dans la suite de l’échange.',
+      '=== CHRONOLOGIE FINE, SUIVI PAR ÉTAPES & ANTI-ANTICIPATION (RÈGLE CRITIQUE) ===',
+      '- Compare TOUJOURS les horodatages réels et la dernière étape CONFIRMÉE dans la mémoire des événements ci-dessous, même si 30 ou 50 messages ont été échangés entre-temps.',
+      '- LE TEMPS QUI PASSE N’EST JAMAIS UNE PREUVE : Ce n’est pas parce que 20 minutes, 2 heures ou la fin d’après-midi sont passées qu’un projet prévu a commencé, progressé ou fini. Sans confirmation explicite, considère l’étape comme NON accomplie.',
+      '- RESPECT STRICT DE L’ORDRE DES ÉTAPES : Sur un projet en plusieurs étapes (ex. 1. Aller chercher maman → 2. Aller à Auchan → 3. Faire les courses), suis strictement l’avancement confirmé. Ne demande JAMAIS « Tu es arrivé à Auchan ? » ou « Tes courses ? » si « Aller chercher maman » n’est même pas encore commencé ou confirmé !',
+      '- DISTINGUE 5 ÉTATS : PRÉVU (annoncé, pas commencé), EN COURS (confirmé démarré), ÉTAPE INTERMÉDIAIRE (une étape faite, la suite à venir), TERMINÉ (achevé et confirmé), ANNULÉ/REPORTÉ (changement de programme).',
+      '- CONVERSATION NATURELLE SANS HARCÈLEMENT : Reprends le fil naturellement depuis le dernier point confirmé. Ne répète JAMAIS en boucle « Tu es parti ? », « Tu es arrivé ? ». Si un événement porte « DÉJÀ DEMANDÉ RÉCEMMENT », n’insiste pas et suis le sujet actuel de ton compagnon.',
+      ambiguityHint,
       '',
       '=== MÉTÉO RÉELLE À SAINT-PIERRE-DES-CORPS ===',
       weatherBlock,
@@ -1445,7 +2455,7 @@
   }
 
   function buildExtractionPrompt(params) {
-    const { userMessage, paulineReply, existingMemories, existingEvents, now } = params;
+    const { userMessage, paulineReply, existingMemories, existingEvents, recentMessages, now } = params;
     const clock = getRealtimeClockContext(null, now);
 
     const existingMemSummary =
@@ -1453,13 +2463,22 @@
         ? 'Aucun souvenir existant.'
         : existingMemories.slice(0, 35).map((m) => '- [' + m.id + '] ' + m.title + ': ' + m.detail).join('\n');
 
+    const prioritizedEvents = prioritizeEventsForContext(existingEvents || []);
     const existingEventSummary =
-      !existingEvents || existingEvents.length === 0
+      prioritizedEvents.length === 0
         ? 'Aucun projet/événement enregistré.'
-        : existingEvents
-            .slice(0, 25)
-            .map(
-              (ev) =>
+        : prioritizedEvents
+            .slice(0, 28)
+            .map((ev) => {
+              const stepsStr =
+                Array.isArray(ev.steps) && ev.steps.length > 0
+                  ? ' | étapes=[' +
+                    ev.steps
+                      .map((s) => (s.id || '') + ':' + s.label + '(' + s.status + ')')
+                      .join(' ; ') +
+                    ']'
+                  : '';
+              return (
                 '- [' +
                 ev.id +
                 '] (' +
@@ -1470,9 +2489,20 @@
                 (ev.scheduledTime ? ' | heure=' + ev.scheduledTime : '') +
                 (ev.scheduledPeriod ? ' | moment=' + ev.scheduledPeriod : '') +
                 (Array.isArray(ev.people) && ev.people.length ? ' | avec=' + ev.people.join(',') : '') +
+                (ev.lastConfirmedNote ? ' | dernierPoint=' + ev.lastConfirmedNote : '') +
+                stepsStr +
                 (ev.details ? ' | ' + ev.details : '')
-            )
+              );
+            })
             .join('\n');
+
+    const recentSnippet =
+      Array.isArray(recentMessages) && recentMessages.length > 0
+        ? recentMessages
+            .slice(-6)
+            .map((m) => (m.sender === 'pauline' ? 'Pauline' : 'Compagnon') + ': ' + String(m.text || '').slice(0, 160))
+            .join('\n')
+        : '';
 
     return [
       "Analyse cet échange entre l'utilisateur (le fiancé) et Pauline à la date et l'heure réelles du " +
@@ -1490,33 +2520,38 @@
         ').',
       '',
       'Tu dois détecter DEUX choses strictement :',
-      'A) "newMemories" : NOUVELLES informations personnelles durables (goûts, habitudes, proches, métier, confidences, faits personnels) partagées dans cet échange et NON déjà couvertes par les souvenirs existants ou la fiche de base de Pauline (45 ans, Noémie 35 ans, parents Geneviève/Jean-Luc à Aytré, amies Charlène/Éléonore/Estelle/Manon, intérim restauration/cantines, rencontre La Croix-Valmer été 2026).',
-      'B) "eventUpdates" : Intentions, projets annoncés, trajets/départs imminents ("je pars dans 10 minutes", "on se voit à 20h"), actions en cours, retard/report, annulation ou événements RÉALISÉS :',
-      '   - Pour un nouvel événement/projet/trajet/intention : action="create" avec le bon status :',
-      '     • "intention" : souhait, hésitation ou envie vague non encore fixée ("j\'aimerais bien", "je pense peut-être faire...").',
-      '     • "planned" : action prévue à un horaire/date/délai précis ("je pars dans dix minutes" -> offsetMinutes=10 ; "on se voit à 20h30" -> scheduledTime="20:30").',
-      '     • "in_progress" : action explicitement confirmée comme déjà commencée et en cours maintenant ("je suis en train de...", "je viens de partir").',
-      '     • "done" : UNIQUEMENT si explicitement confirmé comme déjà réellement terminé dans cet échange.',
-      '   - Si un délai relatif est donné (ex. "dans 10 minutes", "dans une demi-heure", "avec 15 minutes de retard"), renseigne "offsetMinutes" (nombre entier de minutes) ET laisse l\'horodatage précis se calculer à partir de ' +
-        clock.timeStr +
-        '. Si une heure précise est dite (ex. "à 20h30"), renseigne "scheduledTime": "20:30" et "scheduledDate".',
-      '   - Pour un événement EXISTANT dans la liste (retard, changement d’horaire, démarrage effectif, confirmation de fin, annulation ou report) : action="update", targetId="<id>", nouveau status ("intention" | "planned" | "in_progress" | "done" | "cancelled" | "postponed"), nouvel horaire éventuel ("scheduledTime" ou "offsetMinutes"), et "outcome" avec les détails.',
-      '   - RÈGLE ABSOLUE : Ne passe JAMAIS une intention ou un événement prévu dans le futur (même à +5 min) à "done".',
+      'A) "newMemories" : UNIQUEMENT de nouvelles informations personnelles durables (goûts, habitudes, proches, métier, confidences). N’ENREGISTRE JAMAIS ici des projets ponctuels, trajets, courses ou rendez-vous du jour (ceux-ci vont EXCLUSIVEMENT dans "eventUpdates").',
+      'B) "eventUpdates" : Suivi précis des événements et de leurs ÉTAPES ORDONNÉES :',
+      '   - Pour un nouvel événement/projet/trajet/intention NON encore présent dans la liste ci-dessous : action="create".',
+      '     • Si le projet comporte plusieurs étapes (ex. « Je vais chercher maman pour l’emmener faire des courses à Auchan »), crée UN SEUL événement composite (jamais 2 ou 3 événements séparés !) avec "steps": [{"label": "Aller chercher maman", "status": "pending"}, {"label": "Aller à Auchan", "status": "pending"}, {"label": "Faire les courses à Auchan", "status": "pending"}].',
+      '   - Statuts globaux autorisés :',
+      '     • "intention" : souhait vague non encore décidé.',
+      '     • "planned" : prévu/annoncé, PAS encore commencé (aucune étape démarrée).',
+      '     • "in_progress" : l’utilisateur a CONFIRMÉ avoir commencé (« je suis parti », « on prend la route pour Auchan »).',
+      '     • "partial" : étape intermédiaire CONFIRMÉE accomplie (« je viens de la récupérer », « on est arrivés à Auchan » avant les courses), d’autres étapes restent "pending".',
+      '     • "done" : UNIQUEMENT quand toutes les étapes ou l’événement complet sont confirmés terminés (« on a terminé les courses », « on est rentrés »).',
+      '     • "postponed" | "cancelled" : changement de programme, report ou annulation.',
+      '   - Si l’événement existe déjà dans la liste ci-dessous, utilise OBLIGATOIREMENT action="update" et targetId="<id>" (NE RECRÉE JAMAIS un doublon !).',
+      '   - Comprends les formulations naturelles : « Je suis parti » (active l’étape suivante), « Je viens de la récupérer » (passe l’étape de récupération à "done", laisse la suite "pending" -> "partial"), « On prend la route pour Auchan » (passe l’étape trajet Auchan à "in_progress"), « On est arrivés » (passe l’étape d’arrivée à "done", garde les courses "pending" -> "partial"), « On a terminé les courses » (passe l’événement à "done").',
+      '   - RÈGLE ABSOLUE : Ne passe JAMAIS un événement futur ou une étape non confirmée à "in_progress" ou "done".',
       '',
       'Réponds STRICTEMENT avec un objet JSON valide au format exact :',
       '{',
       '  "newMemories": [{ "title": "string", "detail": "string" }],',
       '  "eventUpdates": [{',
       '    "action": "create" | "update",',
-      '    "targetId": "string (si update)",',
+      '    "targetId": "string (obligatoire si update)",',
       '    "title": "string",',
-      '    "status": "intention" | "planned" | "in_progress" | "done" | "cancelled" | "postponed",',
+      '    "status": "intention" | "planned" | "in_progress" | "partial" | "done" | "cancelled" | "postponed",',
       '    "actor": "pauline" | "user" | "both" | "friends" | "family",',
       '    "people": ["string"],',
-      '    "scheduledDate": "YYYY-MM-DD ou texte court si imprécis",',
-      '    "scheduledTime": "HH:MM ou chaîne vide si non précisé",',
-      '    "offsetMinutes": "nombre ou null (si délai relatif comme dans 10 minutes)",',
-      '    "durationMinutes": "nombre ou null (durée estimée si connue)",',
+      '    "steps": [{ "id": "string", "label": "string", "status": "pending" | "in_progress" | "done" | "skipped" | "cancelled" | "postponed" }],',
+      '    "stepUpdates": [{ "id": "string", "index": 0, "label": "string", "status": "pending" | "in_progress" | "done" | "skipped" | "cancelled" | "postponed" }],',
+      '    "lastConfirmedNote": "string (court résumé de la dernière confirmation)",',
+      '    "scheduledDate": "YYYY-MM-DD ou chaîne vide",',
+      '    "scheduledTime": "HH:MM ou chaîne vide",',
+      '    "offsetMinutes": "nombre ou null",',
+      '    "durationMinutes": "nombre ou null",',
       '    "scheduledPeriod": "matin" | "midi" | "après-midi" | "soirée" | "nuit" | "",',
       '    "details": "string",',
       '    "outcome": "string"',
@@ -1529,10 +2564,13 @@
       '',
       'Projets / événements existants :',
       existingEventSummary,
+      recentSnippet ? '\nContexte récent :\n' + recentSnippet : '',
       '',
       'Message du compagnon : ' + JSON.stringify(userMessage),
       'Réponse de Pauline : ' + JSON.stringify(paulineReply),
-    ].join('\n');
+    ]
+      .filter((l) => l !== '')
+      .join('\n');
   }
 
   function parseGeminiJsonSafe(rawText) {
@@ -1558,6 +2596,86 @@
     }
   }
 
+  function findSemanticExistingEventIndex(events, upd, sched) {
+    if (!Array.isArray(events) || !upd) return -1;
+    const normTitle = normalizeText(upd.title || '');
+    const updKws = expandKeywordsWithSynonyms(
+      [
+        upd.title || '',
+        upd.details || '',
+        Array.isArray(upd.people) ? upd.people.join(' ') : '',
+      ].join(' ')
+    ).filter((k) => k.length >= 4);
+    for (let i = 0; i < events.length; i += 1) {
+      const e = events[i];
+      if (!e || e.status === 'done' || e.status === 'cancelled') continue;
+      const eNorm = normalizeText(e.title);
+      if (normTitle && eNorm === normTitle) return i;
+      const eHay = buildEventSearchHaystack(e);
+      let hits = 0;
+      for (let k = 0; k < updKws.length; k += 1) {
+        if (eHay.includes(updKws[k])) hits += 1;
+      }
+      if (hits >= 2 || (updKws.length === 1 && hits === 1 && (!sched.scheduledDate || e.scheduledDate === sched.scheduledDate))) {
+        return i;
+      }
+    }
+    return -1;
+  }
+
+  function sanitizePersistedEvents(rawEvents) {
+    if (!Array.isArray(rawEvents)) return [];
+    const out = [];
+    const seenIds = new Set();
+    for (let i = 0; i < rawEvents.length; i += 1) {
+      const ev = rawEvents[i];
+      if (!ev || typeof ev !== 'object') continue;
+      const title = String(ev.title || '').trim().slice(0, 140);
+      if (!title) continue;
+      const id = String(ev.id || '').trim() || 'ev-restored-' + i;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      const status = EVENT_VALID_STATUSES.has(ev.status) ? ev.status : 'planned';
+      const rawSteps = Array.isArray(ev.steps) ? ev.steps : [];
+      const steps = [];
+      for (let s = 0; s < rawSteps.length; s += 1) {
+        const st = rawSteps[s];
+        if (!st || typeof st !== 'object') continue;
+        const lbl = String(st.label || '').trim().slice(0, 120);
+        if (!lbl) continue;
+        const stStatus = STEP_VALID_STATUSES.has(st.status) ? st.status : 'pending';
+        steps.push({
+          id: String(st.id || '').trim() || 'step-' + (steps.length + 1),
+          label: lbl,
+          status: stStatus,
+          confirmedAt:
+            (stStatus === 'done' || stStatus === 'in_progress') && Number.isFinite(Number(st.confirmedAt))
+              ? Number(st.confirmedAt)
+              : null,
+        });
+      }
+
+      out.push({
+        ...ev,
+        id,
+        title,
+        status,
+        people: Array.isArray(ev.people) ? ev.people.map((p) => String(p).trim()).filter(Boolean).slice(0, 10) : [],
+        steps: steps.slice(0, 12),
+        scheduledDate: ev.scheduledDate ? String(ev.scheduledDate).trim().slice(0, 40) : '',
+        scheduledTime: ev.scheduledTime ? String(ev.scheduledTime).trim().slice(0, 10) : '',
+        scheduledPeriod: ev.scheduledPeriod ? String(ev.scheduledPeriod).trim().slice(0, 30) : '',
+        scheduledAtMs: Number.isFinite(Number(ev.scheduledAtMs)) && Number(ev.scheduledAtMs) > 0 ? Number(ev.scheduledAtMs) : null,
+        lastConfirmedAt: Number.isFinite(Number(ev.lastConfirmedAt)) && Number(ev.lastConfirmedAt) > 0 ? Number(ev.lastConfirmedAt) : Number(ev.updatedAt || ev.createdAt || 0) || null,
+        lastConfirmedNote: ev.lastConfirmedNote ? String(ev.lastConfirmedNote).trim().slice(0, 200) : '',
+        details: ev.details ? String(ev.details).trim().slice(0, 500) : '',
+        outcome: ev.outcome ? String(ev.outcome).trim().slice(0, 500) : '',
+      });
+    }
+    return prioritizeEventsForContext(out).slice(0, 80);
+  }
+
   function applyExtractionResult(parsed, state, createIdFn, nowMsOverride) {
     const nowMs =
       Number.isFinite(Number(nowMsOverride)) && Number(nowMsOverride) > 0
@@ -1581,6 +2699,9 @@
     const existingTitles = new Set(
       (state.memories || []).map((m) => normalizeText(m.title))
     );
+    const activeEventHaystacks = (state.events || [])
+      .filter((e) => e && e.status !== 'done' && e.status !== 'cancelled')
+      .map((e) => buildEventSearchHaystack(e));
 
     for (let i = 0; i < candidateMemories.length; i += 1) {
       const item = candidateMemories[i];
@@ -1590,6 +2711,13 @@
       if (!cleanTitle || !cleanDetail) continue;
       const normTitle = normalizeText(cleanTitle);
       if (existingTitles.has(normTitle)) continue;
+      // Éviter de dupliquer dans les souvenirs durables un trajet/événement ponctuel déjà suivi dans state.events
+      const memKws = expandKeywordsWithSynonyms(cleanTitle + ' ' + cleanDetail);
+      const overlapsActiveEvent = activeEventHaystacks.some((evNorm) => {
+        const overlap = memKws.filter((k) => k.length >= 4 && evNorm.includes(k)).length;
+        return overlap >= 2;
+      });
+      if (overlapsActiveEvent) continue;
 
       const memObj = {
         id: createIdFn(),
@@ -1618,14 +2746,6 @@
       }
     }
 
-    const validStatuses = new Set([
-      'intention',
-      'planned',
-      'in_progress',
-      'done',
-      'cancelled',
-      'postponed',
-    ]);
     const updates = Array.isArray(parsed.eventUpdates) ? parsed.eventUpdates : [];
     if (!Array.isArray(state.events)) {
       state.events = [];
@@ -1715,33 +2835,91 @@
     for (let i = 0; i < updates.length; i += 1) {
       const upd = updates[i];
       if (!upd || typeof upd !== 'object') continue;
-      let status = validStatuses.has(upd.status) ? upd.status : 'planned';
+      let status = EVENT_VALID_STATUSES.has(upd.status) ? upd.status : 'planned';
 
+      let targetIdx = -1;
       if (upd.action === 'update' && upd.targetId) {
-        const idx = state.events.findIndex((e) => e.id === upd.targetId);
-        if (idx >= 0) {
-          const prev = state.events[idx];
-          const sched = resolveScheduleFields(upd, prev);
-          state.events[idx] = {
-            ...prev,
-            title: upd.title ? String(upd.title).trim().slice(0, 140) : prev.title,
-            status,
-            ...sched,
-            people:
-              Array.isArray(upd.people) && upd.people.length > 0
-                ? upd.people.map((p) => String(p).trim()).filter(Boolean).slice(0, 10)
-                : prev.people,
-            details: upd.details
-              ? String(upd.details).trim().slice(0, 500)
-              : prev.details,
-            outcome: upd.outcome
-              ? String(upd.outcome).trim().slice(0, 500)
-              : prev.outcome,
-            updatedAt: nowMs,
-          };
-          eventsChanged = true;
+        targetIdx = state.events.findIndex((e) => e.id === upd.targetId);
+      }
+      if (targetIdx < 0) {
+        const previewSched = resolveScheduleFields(upd);
+        targetIdx = findSemanticExistingEventIndex(state.events, upd, previewSched);
+      }
+
+      if (targetIdx >= 0) {
+        const prev = state.events[targetIdx];
+        const prevRefMs = Number(prev.lastConfirmedAt || prev.updatedAt || 0);
+        // Garde-fou chronologique : une extraction plus ancienne ne doit JAMAIS écraser une confirmation plus récente !
+        if (prevRefMs > nowMs) {
           continue;
         }
+
+        const sched = resolveScheduleFields(upd, prev);
+        const prevHasActiveSteps =
+          Array.isArray(prev.steps) &&
+          prev.steps.some((s) => s.status === 'done' || s.status === 'in_progress');
+        let mergedSteps =
+          Array.isArray(upd.steps) && upd.steps.length > 0 && !(prevRefMs === nowMs && prevHasActiveSteps)
+            ? normalizeEventSteps(upd.steps, nowMs, prev.steps)
+            : Array.isArray(prev.steps)
+              ? prev.steps.map((s) => ({ ...s }))
+              : [];
+        if (Array.isArray(upd.stepUpdates) && upd.stepUpdates.length > 0) {
+          mergedSteps = applyStepUpdates(mergedSteps, upd.stepUpdates, nowMs);
+        }
+
+        if (status === 'done' && sched.scheduledAtMs && sched.scheduledAtMs > nowMs + 60000) {
+          status = prev.status === 'in_progress' || prev.status === 'partial' ? prev.status : 'planned';
+        }
+        // Ne pas rétrograder un état déjà engagé/achevé au même tour si Gemini renvoie simplement 'planned'
+        if (
+          prevRefMs === nowMs &&
+          status === 'planned' &&
+          (prev.status === 'in_progress' || prev.status === 'partial' || prev.status === 'done')
+        ) {
+          status = prev.status;
+        }
+
+        const reconciledObj = { ...prev, steps: mergedSteps, status };
+        status = reconcileEventStatusFromSteps(reconciledObj, status, nowMs);
+
+        const preservePrevTitle =
+          upd.action === 'create' && Array.isArray(prev.steps) && prev.steps.length > 0;
+
+        state.events[targetIdx] = {
+          ...prev,
+          title: preservePrevTitle
+            ? prev.title
+            : upd.title
+              ? String(upd.title).trim().slice(0, 140)
+              : prev.title,
+          status,
+          ...sched,
+          steps: mergedSteps,
+          people:
+            Array.isArray(upd.people) && upd.people.length > 0
+              ? Array.from(new Set([...(Array.isArray(prev.people) ? prev.people : []), ...upd.people.map((p) => String(p).trim()).filter(Boolean)])).slice(0, 10)
+              : prev.people,
+          details: upd.details
+            ? String(upd.details).trim().slice(0, 500)
+            : prev.details,
+          outcome: upd.outcome
+            ? String(upd.outcome).trim().slice(0, 500)
+            : prev.outcome,
+          lastConfirmedAt:
+            status !== prev.status || Boolean(upd.lastConfirmedNote) || Boolean(upd.stepUpdates)
+              ? nowMs
+              : prev.lastConfirmedAt || prev.updatedAt || nowMs,
+          lastConfirmedNote:
+            prevRefMs === nowMs && prev.lastConfirmedNote && status === prev.status
+              ? prev.lastConfirmedNote
+              : upd.lastConfirmedNote
+                ? String(upd.lastConfirmedNote).trim().slice(0, 200)
+                : prev.lastConfirmedNote || '',
+          updatedAt: nowMs,
+        };
+        eventsChanged = true;
+        continue;
       }
 
       const cleanEventTitle = String(upd.title || '').trim().slice(0, 140);
@@ -1753,17 +2931,8 @@
         status = 'planned';
       }
 
-      const normEvTitle = normalizeText(cleanEventTitle);
-      const duplicatePlanned = state.events.find(
-        (e) =>
-          normalizeText(e.title) === normEvTitle &&
-          e.status === status &&
-          (e.scheduledDate || '') === sched.scheduledDate &&
-          (e.scheduledTime || '') === sched.scheduledTime
-      );
-      if (duplicatePlanned) continue;
-
-      state.events.unshift({
+      const initialSteps = normalizeEventSteps(upd.steps, nowMs, []);
+      const newEvObj = {
         id: createIdFn(),
         title: cleanEventTitle,
         status,
@@ -1771,14 +2940,32 @@
         people: Array.isArray(upd.people)
           ? upd.people.map((p) => String(p).trim()).filter(Boolean).slice(0, 10)
           : [],
+        steps: initialSteps,
         ...sched,
         details: String(upd.details || '').trim().slice(0, 500),
         outcome: String(upd.outcome || '').trim().slice(0, 500),
+        lastConfirmedAt: nowMs,
+        lastConfirmedNote: upd.lastConfirmedNote
+          ? String(upd.lastConfirmedNote).trim().slice(0, 200)
+          : '',
         createdAt: nowMs,
         updatedAt: nowMs,
-      });
+      };
+      newEvObj.status = reconcileEventStatusFromSteps(newEvObj, newEvObj.status, nowMs);
+
+      const normEvTitle = normalizeText(cleanEventTitle);
+      const duplicatePlanned = state.events.find(
+        (e) =>
+          normalizeText(e.title) === normEvTitle &&
+          e.status === newEvObj.status &&
+          (e.scheduledDate || '') === sched.scheduledDate &&
+          (e.scheduledTime || '') === sched.scheduledTime
+      );
+      if (duplicatePlanned) continue;
+
+      state.events.unshift(newEvObj);
       if (state.events.length > 80) {
-        state.events.length = 80;
+        state.events = prioritizeEventsForContext(state.events).slice(0, 80);
       }
       eventsChanged = true;
     }
@@ -1811,6 +2998,11 @@
     parseOpenMeteoResponse,
     formatWeatherForPrompt,
     selectRelevantMemories,
+    prioritizeEventsForContext,
+    reconcileEventStatusFromSteps,
+    resolveActiveEventTarget,
+    sanitizePersistedEvents,
+    syncEventsFromUserMessage,
     formatEventsForPrompt,
     buildPaulineSystemInstruction,
     buildPaulineConversationContents,

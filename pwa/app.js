@@ -153,13 +153,23 @@
     activeTab: 'chat',
     messages: loadJson(STORAGE_KEYS.messages, []),
     memories: loadJson(STORAGE_KEYS.memories, []),
-    events: loadJson(STORAGE_KEYS.events, []),
+    events: (() => {
+      const loaded = loadJson(STORAGE_KEYS.events, []);
+      if (
+        window.PaulineContext &&
+        typeof window.PaulineContext.sanitizePersistedEvents === 'function'
+      ) {
+        return window.PaulineContext.sanitizePersistedEvents(loaded);
+      }
+      return Array.isArray(loaded) ? loaded : [];
+    })(),
     weather: loadJson(STORAGE_KEYS.weather, null),
     memoryUsage: loadJson(STORAGE_KEYS.memoryUsage, {}),
     lastExchangeAt: loadJson(STORAGE_KEYS.lastExchangeAt, null),
     settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.settings, {}) },
     isSending: false,
     activeTurnId: 0,
+    pendingExtractionPromise: null,
     isListening: false,
     isSpeaking: false,
     speechRunId: 0,
@@ -3505,35 +3515,44 @@
     }
   }
 
-  async function maybeExtractMemory(userMessage, paulineReply, exchangeNowMs = Date.now()) {
-    try {
-      if (window.PaulineContext) {
-        const prompt = window.PaulineContext.buildExtractionPrompt({
-          userMessage,
-          paulineReply,
-          existingMemories: state.memories,
-          existingEvents: state.events,
-          now: new Date(exchangeNowMs),
-        });
-        const raw = await callGemini(prompt, true);
-        if (!raw) return;
-        const parsed = window.PaulineContext.parseGeminiJsonSafe(raw);
-        const { addedMemories, eventsChanged, usageChanged } =
-          window.PaulineContext.applyExtractionResult(parsed, state, createId, exchangeNowMs);
+  function maybeExtractMemory(
+    userMessage,
+    paulineReply,
+    exchangeNowMs = Date.now(),
+    priorMessagesSnapshot = null
+  ) {
+    const task = (async () => {
+      try {
+        if (window.PaulineContext) {
+          const prompt = window.PaulineContext.buildExtractionPrompt({
+            userMessage,
+            paulineReply,
+            existingMemories: state.memories,
+            existingEvents: state.events,
+            recentMessages: Array.isArray(priorMessagesSnapshot)
+              ? priorMessagesSnapshot
+              : state.messages.slice(-6),
+            now: new Date(exchangeNowMs),
+          });
+          const raw = await callGemini(prompt, true);
+          if (!raw) return;
+          const parsed = window.PaulineContext.parseGeminiJsonSafe(raw);
+          const { addedMemories, eventsChanged, usageChanged } =
+            window.PaulineContext.applyExtractionResult(parsed, state, createId, exchangeNowMs);
 
-        if (addedMemories.length > 0) {
-          saveJson(STORAGE_KEYS.memories, state.memories);
-          renderMemories();
-          showMemoryNotice(addedMemories[0].title);
+          if (addedMemories.length > 0) {
+            saveJson(STORAGE_KEYS.memories, state.memories);
+            renderMemories();
+            showMemoryNotice(addedMemories[0].title);
+          }
+          if (eventsChanged) {
+            saveJson(STORAGE_KEYS.events, state.events);
+          }
+          if (usageChanged) {
+            saveJson(STORAGE_KEYS.memoryUsage, state.memoryUsage);
+          }
+          return;
         }
-        if (eventsChanged) {
-          saveJson(STORAGE_KEYS.events, state.events);
-        }
-        if (usageChanged) {
-          saveJson(STORAGE_KEYS.memoryUsage, state.memoryUsage);
-        }
-        return;
-      }
 
       const existingSummary =
         state.memories.length === 0
@@ -3570,9 +3589,16 @@
         renderMemories();
         showMemoryNotice(newMemory.title);
       }
-    } catch {
-      // Ne bloque pas la discussion si l'extraction échoue
-    }
+      } catch {
+        // Ne bloque pas la discussion si l'extraction échoue
+      } finally {
+        if (state.pendingExtractionPromise === task) {
+          state.pendingExtractionPromise = null;
+        }
+      }
+    })();
+    state.pendingExtractionPromise = task;
+    return task;
   }
 
   async function processConversationTurn(cleanText, options = {}) {
@@ -3618,9 +3644,35 @@
     renderMessages();
 
     try {
+      if (state.pendingExtractionPromise) {
+        await Promise.race([
+          state.pendingExtractionPromise,
+          new Promise((resolve) => setTimeout(resolve, 1500)),
+        ]);
+        if (isTurnStale()) {
+          throw createTurnAbortError();
+        }
+      }
+
       await refreshWeatherIfNeeded({ timeoutMs: 3000, signal });
       if (isTurnStale()) {
         throw createTurnAbortError();
+      }
+
+      if (
+        window.PaulineContext &&
+        typeof window.PaulineContext.syncEventsFromUserMessage === 'function'
+      ) {
+        const preSync = window.PaulineContext.syncEventsFromUserMessage(
+          cleanText,
+          state,
+          createId,
+          exchangeNow,
+          priorMessages.slice(-6)
+        );
+        if (preSync && preSync.eventsChanged) {
+          saveJson(STORAGE_KEYS.events, state.events);
+        }
       }
 
       const chatPayload = buildPaulineChatPayload(cleanText, {
@@ -3671,7 +3723,7 @@
         hideError();
       }
 
-      maybeExtractMemory(cleanText, parsedReply.reply, exchangeNow);
+      maybeExtractMemory(cleanText, parsedReply.reply, exchangeNow, priorMessages.slice(-6));
       return {
         reply: parsedReply.reply,
         emotion: parsedReply.emotion,
@@ -3720,6 +3772,16 @@
     updateStatusLine();
 
     try {
+      if (state.pendingExtractionPromise) {
+        await Promise.race([
+          state.pendingExtractionPromise,
+          new Promise((resolve) => setTimeout(resolve, 1200)),
+        ]);
+        if (isStale()) {
+          throw createTurnAbortError();
+        }
+      }
+
       await refreshWeatherIfNeeded({ timeoutMs: 2500, signal });
       if (isStale()) {
         throw createTurnAbortError();
