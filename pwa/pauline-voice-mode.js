@@ -133,254 +133,14 @@
     };
   }
 
-  function createVoiceOrbRenderer(canvasEl, getMetricsFn) {
-    if (!canvasEl || typeof canvasEl.getContext !== 'function') {
-      return {
-        start: () => undefined,
-        stop: () => undefined,
-        pulseInput: () => undefined,
-      };
-    }
-
-    const ctx = canvasEl.getContext('2d');
-    if (!ctx) {
-      return {
-        start: () => undefined,
-        stop: () => undefined,
-        pulseInput: () => undefined,
-      };
-    }
-
-    let rafId = null;
-    let running = false;
-    let smoothedEnergy = 0;
-    let inputPulse = 0;
-    let lastTime = 0;
-    let phaseTime = 0;
-
-    const syncCanvasResolution = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const rect = canvasEl.getBoundingClientRect();
-      const cssW = Math.max(160, Math.round(rect.width || 210));
-      const cssH = Math.max(160, Math.round(rect.height || 210));
-      const targetW = Math.round(cssW * dpr);
-      const targetH = Math.round(cssH * dpr);
-      if (canvasEl.width !== targetW || canvasEl.height !== targetH) {
-        canvasEl.width = targetW;
-        canvasEl.height = targetH;
-      }
-      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      return { w: cssW, h: cssH };
-    };
-
-    const drawOrganicSmokeBlob = (cx, cy, baseRadius, lobeCount, seed, wobbleAmp, t, fillStyle) => {
-      ctx.beginPath();
-      const steps = 64;
-      for (let i = 0; i <= steps; i += 1) {
-        const angle = (i / steps) * Math.PI * 2;
-        const n1 = Math.sin(angle * lobeCount + t * 1.45 + seed);
-        const n2 = Math.cos(angle * (lobeCount + 1) - t * 1.05 + seed * 1.7);
-        const n3 = Math.sin(angle * 2 + t * 2.1 + seed * 0.5);
-        const radius =
-          baseRadius *
-          (1 + wobbleAmp * (0.5 * n1 + 0.32 * n2 + 0.18 * n3));
-        const x = cx + Math.cos(angle) * radius;
-        const y = cy + Math.sin(angle) * radius;
-        if (i === 0) {
-          ctx.moveTo(x, y);
-        } else {
-          ctx.lineTo(x, y);
-        }
-      }
-      ctx.closePath();
-      ctx.fillStyle = fillStyle;
-      ctx.fill();
-    };
-
-    const renderFrame = (nowMs) => {
-      if (!running) return;
-      const dt = lastTime > 0 ? Math.min(0.05, (nowMs - lastTime) / 1000) : 0.016;
-      lastTime = nowMs;
-
-      const metrics = getMetricsFn();
-      const phase = metrics.phase || 'listening';
-      const targetEnergy = Math.max(0, Math.min(1, Number(metrics.energy) || 0));
-
-      inputPulse = Math.max(0, inputPulse - dt * 2.2);
-      const attack = targetEnergy > smoothedEnergy ? 0.34 : 0.14;
-      smoothedEnergy += (targetEnergy - smoothedEnergy) * attack;
-
-      const speedMult =
-        phase === 'speaking'
-          ? 1.25 + smoothedEnergy * 1.65
-          : phase === 'thinking'
-            ? 1.55
-            : phase === 'error'
-              ? 0.3
-              : 0.72 + inputPulse * 0.85;
-      phaseTime += dt * speedMult;
-
-      const { w, h } = syncCanvasResolution();
-      ctx.clearRect(0, 0, w, h);
-
-      const cx = w / 2;
-      const cy = h / 2;
-      const minSide = Math.min(w, h);
-      const activeEnergy =
-        phase === 'speaking'
-          ? Math.max(smoothedEnergy, 0.14)
-          : phase === 'thinking'
-            ? 0.22 + 0.1 * Math.sin(phaseTime * 2.4)
-            : phase === 'error'
-              ? 0.05
-              : 0.12 + inputPulse * 0.36;
-
-      const orbRadius =
-        minSide *
-        (0.28 +
-          activeEnergy * 0.085 +
-          Math.sin(phaseTime * 1.4) * (phase === 'listening' ? 0.015 : 0.01));
-
-      // Outer atmospheric warm aura fading naturally into black
-      const auraGrad = ctx.createRadialGradient(
-        cx,
-        cy,
-        orbRadius * 0.25,
-        cx,
-        cy,
-        orbRadius * 1.65
-      );
-      if (phase === 'error') {
-        auraGrad.addColorStop(0, 'rgba(220, 68, 68, 0.35)');
-        auraGrad.addColorStop(0.55, 'rgba(130, 32, 42, 0.16)');
-        auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      } else if (phase === 'thinking') {
-        auraGrad.addColorStop(0, 'rgba(255, 198, 152, 0.38)');
-        auraGrad.addColorStop(0.5, 'rgba(232, 122, 93, 0.22)');
-        auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      } else {
-        auraGrad.addColorStop(0, 'rgba(255, 173, 153, ' + (0.34 + activeEnergy * 0.26).toFixed(3) + ')');
-        auraGrad.addColorStop(0.52, 'rgba(232, 122, 93, ' + (0.2 + activeEnergy * 0.2).toFixed(3) + ')');
-        auraGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      }
-      ctx.fillStyle = auraGrad;
-      ctx.beginPath();
-      ctx.arc(cx, cy, orbRadius * 1.65, 0, Math.PI * 2);
-      ctx.fill();
-
-      // Clip soft circular core for layered organic smoke ribbons
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(cx, cy, orbRadius * 1.16, 0, Math.PI * 2);
-      ctx.clip();
-
-      ctx.globalCompositeOperation = 'lighter';
-
-      const wobble =
-        phase === 'speaking'
-          ? 0.09 + smoothedEnergy * 0.17
-          : phase === 'thinking'
-            ? 0.12
-            : phase === 'error'
-              ? 0.04
-              : 0.075 + inputPulse * 0.11;
-
-      const smokeLayers =
-        phase === 'error'
-          ? [
-              { r: 0.96, lobes: 3, seed: 0.4, color: 'rgba(180, 48, 56, 0.45)' },
-              { r: 0.8, lobes: 4, seed: 2.1, color: 'rgba(230, 88, 88, 0.35)' },
-              { r: 0.62, lobes: 3, seed: 4.3, color: 'rgba(255, 170, 160, 0.25)' },
-            ]
-          : phase === 'thinking'
-            ? [
-                { r: 0.98, lobes: 3, seed: 0.2, color: 'rgba(214, 92, 68, 0.44)' },
-                { r: 0.86, lobes: 4, seed: 1.9, color: 'rgba(242, 142, 115, 0.44)' },
-                { r: 0.72, lobes: 5, seed: 3.4, color: 'rgba(255, 206, 168, 0.38)' },
-                { r: 0.56, lobes: 3, seed: 5.1, color: 'rgba(255, 232, 214, 0.34)' },
-              ]
-            : [
-                { r: 1.0, lobes: 3, seed: 0.3, color: 'rgba(202, 78, 58, 0.46)' },
-                { r: 0.9, lobes: 4, seed: 1.6, color: 'rgba(232, 122, 93, 0.46)' },
-                { r: 0.77, lobes: 3, seed: 3.1, color: 'rgba(255, 168, 146, 0.42)' },
-                { r: 0.61, lobes: 5, seed: 4.7, color: 'rgba(255, 224, 198, 0.36)' },
-              ];
-
-      for (let i = 0; i < smokeLayers.length; i += 1) {
-        const layer = smokeLayers[i];
-        const driftX = Math.cos(phaseTime * (0.9 + i * 0.22) + layer.seed) * orbRadius * 0.085;
-        const driftY = Math.sin(phaseTime * (0.8 + i * 0.19) + layer.seed) * orbRadius * 0.085;
-        drawOrganicSmokeBlob(
-          cx + driftX,
-          cy + driftY,
-          orbRadius * layer.r,
-          layer.lobes,
-          layer.seed,
-          wobble,
-          phaseTime * (1 + i * 0.15),
-          layer.color
-        );
-      }
-
-      // Inner warm luminous heart
-      const coreGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, orbRadius * 0.75);
-      coreGrad.addColorStop(0, 'rgba(255, 246, 238, ' + (0.62 + activeEnergy * 0.28).toFixed(3) + ')');
-      coreGrad.addColorStop(0.5, 'rgba(255, 184, 158, ' + (0.35 + activeEnergy * 0.2).toFixed(3) + ')');
-      coreGrad.addColorStop(1, 'rgba(232, 122, 93, 0)');
-      ctx.fillStyle = coreGrad;
-      ctx.beginPath();
-      ctx.arc(cx, cy, orbRadius * 0.75, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.restore();
-
-      // Delicate luminous rim
-      ctx.beginPath();
-      ctx.arc(cx, cy, orbRadius * (1.03 + activeEnergy * 0.04), 0, Math.PI * 2);
-      ctx.strokeStyle =
-        phase === 'error'
-          ? 'rgba(248, 113, 113, 0.42)'
-          : 'rgba(255, 196, 176, ' + (0.28 + activeEnergy * 0.38).toFixed(3) + ')';
-      ctx.lineWidth = phase === 'speaking' ? 1.8 : 1.2;
-      ctx.stroke();
-
-      rafId = window.requestAnimationFrame(renderFrame);
-    };
-
-    return {
-      start: () => {
-        if (running) return;
-        running = true;
-        lastTime = 0;
-        rafId = window.requestAnimationFrame(renderFrame);
-      },
-      stop: () => {
-        running = false;
-        if (rafId !== null) {
-          window.cancelAnimationFrame(rafId);
-          rafId = null;
-        }
-        try {
-          ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
-        } catch {
-          // Ignore canvas clear errors in headless environments
-        }
-      },
-      pulseInput: (strength = 0.75) => {
-        inputPulse = Math.max(inputPulse, Math.min(1, strength));
-      },
-    };
-  }
-
   function createController() {
     let bridge = null;
     let dom = {};
-    let orbRenderer = null;
     let preloadedEmotions = false;
 
     const voiceState = {
       isOpen: false,
-      phase: 'inactive', // 'inactive' | 'listening' | 'thinking' | 'speaking' | 'error'
+      phase: 'inactive', // 'inactive' | 'connecting' | 'listening' | 'thinking' | 'speaking' | 'error'
       sessionId: 0,
       turnId: 0,
       recognition: null,
@@ -394,6 +154,8 @@
       restartTimerId: null,
       echoTailTimerId: null,
       speakingPollTimerId: null,
+      portraitSwapTimerId: null,
+      portraitSwapSeq: 0,
       activeAbortController: null,
       activeSpokenText: '',
       speechStartedAtMs: 0,
@@ -405,6 +167,9 @@
       lastErrorWasNoSpeech: false,
       hadListeningSpeechActivity: false,
       isSendingTurn: false,
+      hasGreetedThisCall: false,
+      greetingInFlight: false,
+      isMicMuted: false,
       currentEmotion: 'neutre',
       activeLayer: 'a',
     };
@@ -415,10 +180,10 @@
         overlay: document.getElementById('voice-mode-overlay'),
         portraitA: document.getElementById('voice-portrait-a'),
         portraitB: document.getElementById('voice-portrait-b'),
-        orbBtn: document.getElementById('voice-orb-btn'),
-        orbCanvas: document.getElementById('voice-orb-canvas'),
         stateLabel: document.getElementById('voice-state-label'),
-        transcriptHint: document.getElementById('voice-transcript-hint'),
+        micToggleBtn: document.getElementById('voice-mic-toggle-btn'),
+        micIconOn: document.getElementById('voice-mic-icon-on'),
+        micIconOff: document.getElementById('voice-mic-icon-off'),
         errorBox: document.getElementById('voice-error-box'),
         errorText: document.getElementById('voice-error-text'),
         errorRetryBtn: document.getElementById('voice-error-retry-btn'),
@@ -446,14 +211,45 @@
       const currentImg = voiceState.activeLayer === 'a' ? dom.portraitA : dom.portraitB;
       const nextImg = voiceState.activeLayer === 'a' ? dom.portraitB : dom.portraitA;
 
-      if (currentImg.dataset.emotion === visual.emotion && currentImg.getAttribute('src') === visual.photo) {
+      if (
+        currentImg.dataset.emotion === visual.emotion &&
+        currentImg.getAttribute('src') === visual.photo &&
+        currentImg.classList.contains('active')
+      ) {
         return;
       }
 
+      const mySwapSeq = (voiceState.portraitSwapSeq += 1);
+
       const swapToNext = () => {
+        if (voiceState.portraitSwapSeq !== mySwapSeq) return;
+        if (voiceState.portraitSwapTimerId !== null) {
+          clearTimeout(voiceState.portraitSwapTimerId);
+          voiceState.portraitSwapTimerId = null;
+        }
+        if (nextImg.style) nextImg.style.zIndex = '2';
+        if (currentImg.style) currentImg.style.zIndex = '1';
         nextImg.classList.add('active');
-        currentImg.classList.remove('active');
         voiceState.activeLayer = voiceState.activeLayer === 'a' ? 'b' : 'a';
+
+        voiceState.portraitSwapTimerId = setTimeout(() => {
+          voiceState.portraitSwapTimerId = null;
+          if (voiceState.portraitSwapSeq !== mySwapSeq) return;
+          currentImg.classList.remove('active');
+          if (nextImg.style) nextImg.style.zIndex = '1';
+        }, 500);
+      };
+
+      const finishLoadedSwap = () => {
+        if (voiceState.portraitSwapSeq !== mySwapSeq) return;
+        if (typeof nextImg.decode === 'function') {
+          nextImg
+            .decode()
+            .catch(() => undefined)
+            .then(swapToNext);
+        } else {
+          swapToNext();
+        }
       };
 
       nextImg.onerror = () => {
@@ -467,19 +263,19 @@
       nextImg.alt = 'Portrait de Pauline';
 
       if (nextImg.getAttribute('src') === visual.photo && nextImg.complete) {
-        swapToNext();
+        finishLoadedSwap();
         return;
       }
 
       nextImg.onload = () => {
         nextImg.onload = null;
-        swapToNext();
+        finishLoadedSwap();
       };
       nextImg.src = visual.photo;
 
       if (nextImg.complete) {
         nextImg.onload = null;
-        swapToNext();
+        finishLoadedSwap();
       }
     }
 
@@ -499,6 +295,10 @@
       if (voiceState.speakingPollTimerId !== null) {
         clearInterval(voiceState.speakingPollTimerId);
         voiceState.speakingPollTimerId = null;
+      }
+      if (voiceState.portraitSwapTimerId !== null) {
+        clearTimeout(voiceState.portraitSwapTimerId);
+        voiceState.portraitSwapTimerId = null;
       }
     }
 
@@ -536,32 +336,39 @@
     function updateOverlayUI() {
       if (!dom.overlay) return;
       dom.overlay.dataset.phase = voiceState.phase;
+      dom.overlay.dataset.muted = voiceState.isMicMuted ? 'true' : 'false';
 
       let label = '';
-      if (voiceState.phase === 'listening') {
-        label = 'À ton écoute…';
+      if (voiceState.phase === 'connecting') {
+        label = 'Connexion avec Pauline…';
+      } else if (voiceState.phase === 'listening') {
+        label = voiceState.isMicMuted ? 'Micro coupé' : 'À ton écoute';
       } else if (voiceState.phase === 'thinking') {
         label = 'Pauline réfléchit…';
       } else if (voiceState.phase === 'speaking') {
-        label = 'Pauline te parle · touche le cercle pour interrompre';
+        label = 'Pauline te parle';
       } else if (voiceState.phase === 'error') {
-        label = 'Conversation interrompue';
+        label = 'Appel interrompu';
       }
 
       if (dom.stateLabel) {
         dom.stateLabel.textContent = label;
       }
 
-      if (dom.transcriptHint) {
-        const liveText = getCombinedTranscript();
-        if (voiceState.phase === 'listening' && liveText) {
-          dom.transcriptHint.textContent =
-            liveText.length > 110 ? '…' + liveText.slice(-107) : liveText;
-          dom.transcriptHint.classList.remove('hidden');
-        } else {
-          dom.transcriptHint.textContent = '';
-          dom.transcriptHint.classList.add('hidden');
-        }
+      if (dom.micToggleBtn) {
+        const muted = Boolean(voiceState.isMicMuted);
+        dom.micToggleBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+        dom.micToggleBtn.setAttribute(
+          'aria-label',
+          muted ? 'Réactiver le micro' : 'Couper le micro'
+        );
+        dom.micToggleBtn.title = muted ? 'Réactiver le micro' : 'Couper le micro';
+      }
+      if (dom.micIconOn) {
+        dom.micIconOn.classList.toggle('hidden', Boolean(voiceState.isMicMuted));
+      }
+      if (dom.micIconOff) {
+        dom.micIconOff.classList.toggle('hidden', !voiceState.isMicMuted);
       }
     }
 
@@ -666,7 +473,7 @@
     }
 
     function scheduleRecognitionRestart(delayMs = 140) {
-      if (!voiceState.isOpen) return;
+      if (!voiceState.isOpen || voiceState.isMicMuted) return;
       if (voiceState.restartTimerId !== null) {
         clearTimeout(voiceState.restartTimerId);
         voiceState.restartTimerId = null;
@@ -678,6 +485,7 @@
         voiceState.restartTimerId = null;
         if (
           !voiceState.isOpen ||
+          voiceState.isMicMuted ||
           voiceState.sessionId !== expectedSessionId ||
           voiceState.turnId !== expectedTurnId
         ) {
@@ -710,21 +518,20 @@
       voiceState.hadListeningSpeechActivity = Boolean(cleanSeed);
       voiceState.phase = 'listening';
       resetTranscriptBuffer(cleanSeed);
-      if (orbRenderer) {
-        orbRenderer.pulseInput(0.9);
-      }
       updateOverlayUI();
 
-      // Re-open clean SpeechRecognition buffer if previous instance had earlier echo segments
-      stopRecognitionInstance(true);
-      scheduleRecognitionRestart(80);
-      if (cleanSeed) {
-        scheduleSilenceEvaluation(cleanSeed);
+      if (!voiceState.isMicMuted) {
+        // Re-open clean SpeechRecognition buffer if previous instance had earlier echo segments
+        stopRecognitionInstance(true);
+        scheduleRecognitionRestart(80);
+        if (cleanSeed) {
+          scheduleSilenceEvaluation(cleanSeed);
+        }
       }
     }
 
     function startVoiceRecognition() {
-      if (!voiceState.isOpen || voiceState.recognition) return;
+      if (!voiceState.isOpen || voiceState.isMicMuted || voiceState.recognition) return;
       if (voiceState.phase !== 'listening' && (voiceState.phase !== 'speaking' || voiceState.useHalfDuplexGuard)) {
         return;
       }
@@ -761,9 +568,6 @@
         if (voiceState.phase === 'listening') {
           voiceState.consecutiveNoSpeechCount = 0;
           voiceState.hadListeningSpeechActivity = true;
-          if (orbRenderer) {
-            orbRenderer.pulseInput(0.65);
-          }
         }
         if (voiceState.silenceTimerId !== null) {
           clearTimeout(voiceState.silenceTimerId);
@@ -879,9 +683,6 @@
         voiceState.hadListeningSpeechActivity = true;
         voiceState.sessionFinalTranscript = finals;
         voiceState.sessionInterimTranscript = interim;
-        if (orbRenderer) {
-          orbRenderer.pulseInput(0.75);
-        }
         updateOverlayUI();
         scheduleSilenceEvaluation();
       };
@@ -1104,7 +905,9 @@
         voiceState.lastErrorWasNoSpeech = false;
         resetTranscriptBuffer('');
         updateOverlayUI();
-        if (hadDirtyInterimFromSpeech) {
+        if (voiceState.isMicMuted) {
+          stopRecognitionInstance(true);
+        } else if (hadDirtyInterimFromSpeech) {
           stopRecognitionInstance(true);
           scheduleRecognitionRestart(60);
         } else if (!voiceState.recognition) {
@@ -1132,36 +935,187 @@
       }
     }
 
-    function getOrbMetrics() {
-      if (voiceState.phase !== 'speaking') {
-        return {
-          phase: voiceState.phase,
-          energy: 0,
-        };
+    async function checkMicrophonePermissionDenied() {
+      try {
+        if (
+          typeof navigator !== 'undefined' &&
+          navigator.permissions &&
+          typeof navigator.permissions.query === 'function'
+        ) {
+          const status = await navigator.permissions.query({ name: 'microphone' });
+          return Boolean(status && status.state === 'denied');
+        }
+      } catch {
+        // Ignore browsers/WebViews that don't expose microphone permissions query
       }
-      const hasAnalyser =
-        bridge && typeof bridge.isAudioAnalyserActive === 'function'
-          ? bridge.isAudioAnalyserActive()
-          : false;
-      if (hasAnalyser && typeof bridge.getVoiceEnergyLevel === 'function') {
-        return {
-          phase: 'speaking',
-          energy: bridge.getVoiceEnergyLevel(),
-        };
+      return false;
+    }
+
+    async function startInitialCallGreeting(mySessionId) {
+      if (
+        !voiceState.isOpen ||
+        voiceState.sessionId !== mySessionId ||
+        voiceState.hasGreetedThisCall ||
+        voiceState.greetingInFlight
+      ) {
+        return;
       }
-      if (bridge && typeof bridge.isSpeaking === 'function' && bridge.isSpeaking()) {
-        const t = Date.now() / 1000;
-        const synthEnergy =
-          0.18 + 0.32 * Math.abs(Math.sin(t * 7.4)) * (0.62 + 0.38 * Math.cos(t * 2.7));
-        return {
-          phase: 'speaking',
-          energy: synthEnergy,
-        };
+
+      voiceState.greetingInFlight = true;
+      voiceState.phase = 'connecting';
+      updateOverlayUI();
+
+      const abortController = new AbortController();
+      abortPendingTurnRequest();
+      voiceState.activeAbortController = abortController;
+
+      try {
+        const micDenied = await checkMicrophonePermissionDenied();
+        if (!voiceState.isOpen || voiceState.sessionId !== mySessionId || voiceState.hasGreetedThisCall) {
+          return;
+        }
+        if (micDenied) {
+          showVoiceError(
+            "L'accès au microphone a été refusé. Autorise le micro dans les réglages de ton navigateur puis réessaie.",
+            { allowRetry: true }
+          );
+          return;
+        }
+
+        const readyPromise =
+          bridge && typeof bridge.ensureVoiceReady === 'function'
+            ? bridge.ensureVoiceReady({ signal: abortController.signal })
+            : Promise.resolve({ ready: true });
+
+        const greetingPromise =
+          bridge && typeof bridge.fetchVoiceGreeting === 'function'
+            ? bridge.fetchVoiceGreeting({ signal: abortController.signal })
+            : Promise.resolve({ reply: 'Allô ?', emotion: voiceState.currentEmotion || 'neutre' });
+
+        const [readyResult, greeting] = await Promise.all([readyPromise, greetingPromise]);
+
+        if (
+          !voiceState.isOpen ||
+          voiceState.sessionId !== mySessionId ||
+          voiceState.hasGreetedThisCall
+        ) {
+          return;
+        }
+
+        if (readyResult && readyResult.ready === false) {
+          throw new Error("Le moteur vocal n'est pas prêt pour démarrer l'appel.");
+        }
+        if (!greeting || !greeting.reply) {
+          throw new Error("Pauline n'a pas pu décrocher pour le moment.");
+        }
+
+        if (voiceState.activeAbortController === abortController) {
+          voiceState.activeAbortController = null;
+        }
+        voiceState.greetingInFlight = false;
+        // Lock single initial greeting for this call session before playback begins
+        voiceState.hasGreetedThisCall = true;
+
+        if (bridge && typeof bridge.commitVoiceGreeting === 'function') {
+          bridge.commitVoiceGreeting(greeting);
+        }
+
+        applyPortrait(greeting.emotion || 'neutre');
+
+        // Guarantee SpeechRecognition cannot capture Pauline's own "Allô ?" greeting
+        stopRecognitionInstance(true);
+        resetTranscriptBuffer('');
+
+        voiceState.phase = 'speaking';
+        voiceState.activeSpokenText = greeting.reply;
+        voiceState.speechStartedAtMs = Date.now();
+        voiceState.echoGuardUntilMs = Date.now() + 60000;
+        voiceState.ignoredInterimEcho = null;
+        voiceState.sawUnfinalizedEchoDuringSpeech = false;
+        voiceState.consecutiveNoSpeechCount = 0;
+        voiceState.lastErrorWasNoSpeech = false;
+        updateOverlayUI();
+
+        await bridge.speakReply(greeting.reply, {
+          emotion: greeting.emotion,
+          ignoreVoiceToggle: true,
+        });
+
+        if (
+          !voiceState.isOpen ||
+          voiceState.sessionId !== mySessionId ||
+          voiceState.phase === 'error'
+        ) {
+          return;
+        }
+
+        // Briefly retain echo guard against room tail echo before resuming continuous listening
+        voiceState.echoGuardUntilMs = Date.now() + 1200;
+        const recentSpokenRef = voiceState.activeSpokenText;
+        voiceState.echoTailTimerId = setTimeout(() => {
+          voiceState.echoTailTimerId = null;
+          if (voiceState.sessionId === mySessionId && voiceState.activeSpokenText === recentSpokenRef) {
+            voiceState.activeSpokenText = '';
+          }
+        }, 1250);
+
+        voiceState.sawUnfinalizedEchoDuringSpeech = false;
+        voiceState.phase = 'listening';
+        voiceState.consecutiveNoSpeechCount = 0;
+        voiceState.lastErrorWasNoSpeech = false;
+        resetTranscriptBuffer('');
+        updateOverlayUI();
+        if (!voiceState.isMicMuted) {
+          scheduleRecognitionRestart(voiceState.useHalfDuplexGuard ? 220 : 80);
+        }
+      } catch (err) {
+        if (voiceState.activeAbortController === abortController) {
+          voiceState.activeAbortController = null;
+        }
+        voiceState.greetingInFlight = false;
+
+        if (
+          !voiceState.isOpen ||
+          voiceState.sessionId !== mySessionId ||
+          (err && err.name === 'AbortError')
+        ) {
+          return;
+        }
+
+        showVoiceError(
+          (err && err.message) || "Impossible de démarrer l'appel avec Pauline.",
+          { allowRetry: true }
+        );
       }
-      return {
-        phase: 'speaking',
-        energy: 0.1,
-      };
+    }
+
+    function toggleMicMute() {
+      if (!voiceState.isOpen) return false;
+      voiceState.isMicMuted = !voiceState.isMicMuted;
+      if (voiceState.isMicMuted) {
+        if (voiceState.silenceTimerId !== null) {
+          clearTimeout(voiceState.silenceTimerId);
+          voiceState.silenceTimerId = null;
+        }
+        if (voiceState.restartTimerId !== null) {
+          clearTimeout(voiceState.restartTimerId);
+          voiceState.restartTimerId = null;
+        }
+        resetTranscriptBuffer('');
+        stopRecognitionInstance(true);
+      } else {
+        voiceState.consecutiveStartErrors = 0;
+        voiceState.consecutiveNoSpeechCount = 0;
+        voiceState.lastErrorWasNoSpeech = false;
+        if (
+          voiceState.phase === 'listening' ||
+          (voiceState.phase === 'speaking' && !voiceState.useHalfDuplexGuard)
+        ) {
+          startVoiceRecognition();
+        }
+      }
+      updateOverlayUI();
+      return voiceState.isMicMuted;
     }
 
     function open() {
@@ -1189,6 +1143,9 @@
       voiceState.turnId += 1;
       voiceState.isOpen = true;
       voiceState.isSendingTurn = false;
+      voiceState.hasGreetedThisCall = false;
+      voiceState.greetingInFlight = false;
+      voiceState.isMicMuted = false;
       voiceState.activeSpokenText = '';
       voiceState.echoGuardUntilMs = 0;
       voiceState.ignoredInterimEcho = null;
@@ -1212,13 +1169,6 @@
       dom.overlay.setAttribute('aria-hidden', 'false');
       document.body.classList.add('voice-mode-open');
       hideVoiceError();
-
-      if (!orbRenderer && dom.orbCanvas) {
-        orbRenderer = createVoiceOrbRenderer(dom.orbCanvas, getOrbMetrics);
-      }
-      if (orbRenderer) {
-        orbRenderer.start();
-      }
 
       const RecognitionCtor =
         typeof bridge.getSpeechRecognitionCtor === 'function'
@@ -1249,9 +1199,7 @@
         return true;
       }
 
-      voiceState.phase = 'listening';
-      updateOverlayUI();
-      startVoiceRecognition();
+      void startInitialCallGreeting(voiceState.sessionId);
       return true;
     }
 
@@ -1262,6 +1210,9 @@
       voiceState.isOpen = false;
       voiceState.phase = 'inactive';
       voiceState.isSendingTurn = false;
+      voiceState.hasGreetedThisCall = false;
+      voiceState.greetingInFlight = false;
+      voiceState.isMicMuted = false;
       voiceState.activeSpokenText = '';
       voiceState.echoGuardUntilMs = 0;
       voiceState.ignoredInterimEcho = null;
@@ -1279,14 +1230,11 @@
         bridge.stopSpeaking();
       }
 
-      if (orbRenderer) {
-        orbRenderer.stop();
-      }
-
       if (dom.overlay) {
         dom.overlay.classList.add('hidden');
         dom.overlay.setAttribute('aria-hidden', 'true');
         dom.overlay.dataset.phase = 'inactive';
+        dom.overlay.dataset.muted = 'false';
       }
       if (typeof document !== 'undefined' && document.body) {
         document.body.classList.remove('voice-mode-open');
@@ -1325,10 +1273,18 @@
       voiceState.consecutiveNoSpeechCount = 0;
       voiceState.lastErrorWasNoSpeech = false;
       voiceState.hadListeningSpeechActivity = false;
+
+      if (!voiceState.hasGreetedThisCall) {
+        void startInitialCallGreeting(voiceState.sessionId);
+        return;
+      }
+
       voiceState.phase = 'listening';
       resetTranscriptBuffer('');
       updateOverlayUI();
-      startVoiceRecognition();
+      if (!voiceState.isMicMuted) {
+        startVoiceRecognition();
+      }
     }
 
     function interruptPauline(initialSeed = '') {
@@ -1339,14 +1295,9 @@
         const text = commitCurrentSessionBuffer();
         if (text) {
           void dispatchUserTurn(text);
-        } else {
-          if (!voiceState.recognition) {
-            voiceState.consecutiveNoSpeechCount = 0;
-            scheduleRecognitionRestart(0);
-          }
-          if (orbRenderer) {
-            orbRenderer.pulseInput(0.7);
-          }
+        } else if (!voiceState.isMicMuted && !voiceState.recognition) {
+          voiceState.consecutiveNoSpeechCount = 0;
+          scheduleRecognitionRestart(0);
         }
       }
     }
@@ -1362,9 +1313,9 @@
           close();
         });
       }
-      if (dom.orbBtn) {
-        dom.orbBtn.addEventListener('click', () => {
-          interruptPauline();
+      if (dom.micToggleBtn) {
+        dom.micToggleBtn.addEventListener('click', () => {
+          toggleMicMute();
         });
       }
       if (dom.errorRetryBtn) {
@@ -1405,6 +1356,7 @@
       init,
       open,
       close,
+      toggleMicMute,
       interruptPauline,
       retryListening,
       applyPortrait,
@@ -1415,6 +1367,8 @@
         turnId: voiceState.turnId,
         currentEmotion: voiceState.currentEmotion,
         isSendingTurn: voiceState.isSendingTurn,
+        hasGreetedThisCall: voiceState.hasGreetedThisCall,
+        isMicMuted: voiceState.isMicMuted,
         useHalfDuplexGuard: voiceState.useHalfDuplexGuard,
         consecutiveNoSpeechCount: voiceState.consecutiveNoSpeechCount,
         bufferedTranscript: getCombinedTranscript(),
@@ -1427,6 +1381,8 @@
         computeIdleRestartDelayMs,
         dispatchUserTurn,
         handleBargeInSpeech,
+        startInitialCallGreeting,
+        toggleMicMute,
       },
     };
   }

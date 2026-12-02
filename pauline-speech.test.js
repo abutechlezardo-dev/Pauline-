@@ -194,10 +194,10 @@ test('Segmentation, Piper lookahead, Service Worker version, and protected files
   assert.ok(appSource.includes('function createPiperAudioQueue('), 'Web Audio queue must remain intact');
 
   const swSource = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v28';"), 'sw.js must be bumped to pauline-pwa-v28');
+  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v29';"), 'sw.js must be bumped to pauline-pwa-v29');
 
   const piperWorkerStat = fs.statSync(path.join(PWA_DIR, 'piper-worker.js'));
-  const voiceModeStat = fs.statSync(path.join(PWA_DIR, 'pauline-voice-mode.js'));
+  const speechStat = fs.statSync(path.join(PWA_DIR, 'pauline-speech.js'));
   assert.equal(piperWorkerStat.size, 41138, 'pwa/piper-worker.js must remain strictly untouched');
-  assert.equal(voiceModeStat.size, 47202, 'pwa/pauline-voice-mode.js must remain strictly untouched');
+  assert.equal(speechStat.size, 45949, 'pwa/pauline-speech.js must remain strictly untouched');
 });

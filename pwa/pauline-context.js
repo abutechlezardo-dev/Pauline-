@@ -1074,27 +1074,29 @@
     }
 
     const cleanCurrent = String(userMessage || '').replace(/\s+/g, ' ').trim();
-    const clippedCurrent =
-      cleanCurrent.length > 240 ? cleanCurrent.slice(0, 237) + '…' : cleanCurrent;
-    let currentInterval = '';
-    if (prevValidMs !== null && clock.nowMs >= prevValidMs) {
-      const deltaNow = clock.nowMs - prevValidMs;
-      currentInterval =
-        deltaNow < 60000
-          ? ' (+moins d’1 min depuis le message précédent)'
-          : ' (+' + formatExactDurationFrench(deltaNow) + ' depuis le message précédent)';
+    if (cleanCurrent) {
+      const clippedCurrent =
+        cleanCurrent.length > 240 ? cleanCurrent.slice(0, 237) + '…' : cleanCurrent;
+      let currentInterval = '';
+      if (prevValidMs !== null && clock.nowMs >= prevValidMs) {
+        const deltaNow = clock.nowMs - prevValidMs;
+        currentInterval =
+          deltaNow < 60000
+            ? ' (+moins d’1 min depuis le message précédent)'
+            : ' (+' + formatExactDurationFrench(deltaNow) + ' depuis le message précédent)';
+      }
+      lines.push(
+        '- [MAINTENANT · ' +
+          clock.isoDate +
+          ' · ' +
+          clock.timeStr +
+          ' ' +
+          clock.timeZone +
+          currentInterval +
+          '] Compagnon (nouveau message) : ' +
+          JSON.stringify(clippedCurrent)
+      );
     }
-    lines.push(
-      '- [MAINTENANT · ' +
-        clock.isoDate +
-        ' · ' +
-        clock.timeStr +
-        ' ' +
-        clock.timeZone +
-        currentInterval +
-        '] Compagnon (nouveau message) : ' +
-        JSON.stringify(clippedCurrent)
-    );
 
     return lines.join('\n');
   }
@@ -1111,6 +1113,7 @@
       memoryUsage,
       now,
       voiceMode,
+      voiceGreeting,
     } = params;
 
     const firstName = String(userName || '').trim();
@@ -1219,6 +1222,11 @@
       voiceMode
         ? '8. CONVERSATION VOCALE EN DIRECT : Vous êtes au téléphone de vive voix. Parle avec chaleur, naturel et fluidité orale, comme dans un vrai appel complice (pas de puces, pas de listes, pas d’astérisques, pas de didascalies ni d’émojis). Prends le temps de réagir vraiment à ce qu’il vient de dire, partage ton point de vue et relance naturellement la conversation avec spontanéité.'
         : null,
+      voiceGreeting
+        ? '9. OUVERTURE SPONTANÉE D’APPEL TÉLÉPHONIQUE : Ton compagnon vient de lancer un appel vocal et tu décroches à l’instant. Commence IMPÉRATIVEMENT ta toute première phrase par « Allô ? » (ou une variante naturelle débutant immédiatement par « Allô ? », ex. « Allô ? Coucou mon cœur… », « Allô ? Ça me fait plaisir de t’entendre ! »), puis enchaîne spontanément en 1 à 3 phrases orales vivantes et naturelles. Adapte ton accueil à ton humeur/émotion du moment, à l’heure de la journée (' +
+          clock.period +
+          '), au temps écoulé depuis votre dernier échange, à la météo ou à un souvenir/projet récent si cela vient naturellement — sans réciter l’heure ni tes souvenirs, et sans réutiliser une formule figée d’un appel à l’autre.'
+        : null,
       '',
       '=== EXPRESSION ÉMOTIONNELLE & FORMAT JSON OBLIGATOIRE ===',
       '- Expression affichée sur ton dernier message : ' + lastEmotion,
@@ -1315,6 +1323,60 @@
     return {
       systemInstruction: buildPaulineSystemInstruction(params),
       contents: buildPaulineConversationContents(params),
+    };
+  }
+
+  function ensureAlloGreetingPrefix(rawReply) {
+    const clean = String(rawReply || '').trim();
+    if (!clean) return '';
+    if (/^\s*all[oô]+(?:$|[?!.,;:\s—–-])/i.test(clean)) {
+      return clean;
+    }
+    return 'Allô ? ' + clean;
+  }
+
+  function buildPaulineVoiceGreetingPayload(params) {
+    const clock = getRealtimeClockContext(params && params.previousExchangeAt, params && params.now);
+    const messages = params && Array.isArray(params.messages) ? params.messages : [];
+    let lastValidHistoryMs = null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const ms = resolveMessageEpochMs(messages[i]);
+      if (ms !== null) {
+        lastValidHistoryMs = ms;
+        break;
+      }
+    }
+    let elapsedNote = '';
+    if (lastValidHistoryMs !== null && clock.nowMs >= lastValidHistoryMs) {
+      const deltaMs = clock.nowMs - lastValidHistoryMs;
+      elapsedNote =
+        deltaMs < 60000
+          ? ' · +moins d’1 min depuis le dernier échange'
+          : ' · +' + formatExactDurationFrench(deltaMs) + ' depuis le dernier échange';
+    }
+    const greetingTriggerText =
+      '[' +
+      clock.isoDate +
+      ' (' +
+      clock.weekday +
+      ') · ' +
+      clock.timeStr +
+      ' ' +
+      clock.timeZone +
+      elapsedNote +
+      '] (Ton compagnon vient d’appuyer pour t’appeler de vive voix. Tu décroches le téléphone maintenant : commence naturellement par « Allô ? » selon ton humeur, le moment de la journée et votre histoire.)';
+
+    return {
+      systemInstruction: buildPaulineSystemInstruction({
+        ...(params || {}),
+        userMessage: '',
+        voiceMode: true,
+        voiceGreeting: true,
+      }),
+      contents: buildPaulineConversationContents({
+        ...(params || {}),
+        userMessage: greetingTriggerText,
+      }),
     };
   }
 
@@ -1753,6 +1815,8 @@
     buildPaulineSystemInstruction,
     buildPaulineConversationContents,
     buildPaulineGeminiPayload,
+    buildPaulineVoiceGreetingPayload,
+    ensureAlloGreetingPrefix,
     buildPaulinePrompt,
     parsePaulineChatResponse,
     buildExtractionPrompt,

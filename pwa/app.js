@@ -3065,6 +3065,69 @@
     });
   }
 
+  async function ensureVoiceAudioReady(options = {}) {
+    const signal = options && options.signal ? options.signal : null;
+    if (signal && signal.aborted) {
+      throw createTurnAbortError();
+    }
+
+    const hadSuspendedOrNoCtx = !state.audioCtx || state.audioCtx.state !== 'running';
+    unlockAudioForSpeech();
+    if (state.audioCtx && state.audioCtx.state === 'suspended' && typeof state.audioCtx.resume === 'function') {
+      await Promise.race([
+        state.audioCtx.resume().catch(() => undefined),
+        new Promise((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    }
+    if (signal && signal.aborted) {
+      throw createTurnAbortError();
+    }
+
+    if (wantsPiperAsPreferredEngine(options) && isPiperBrowserSupported()) {
+      if (state.piper.status === 'ready' && state.piper.worker && state.piper.workerReady) {
+        try {
+          const pingRes = await callPiperWorker('ping', {}, { timeoutMs: 2500 });
+          if (!pingRes || !pingRes.alive || !pingRes.hasSession || !pingRes.hasPhonemizer) {
+            state.piper.workerReady = false;
+            await refreshPiperStoredStatus({ forceReload: true });
+          }
+        } catch {
+          terminatePiperWorker('[Web Worker] Reprise avant appel vocal.');
+          await refreshPiperStoredStatus({ forceReload: true });
+        }
+      } else if (state.piper.status !== 'downloading' && state.piper.status !== 'error') {
+        await Promise.race([
+          refreshPiperStoredStatus().catch(() => undefined),
+          new Promise((resolve) => setTimeout(resolve, PIPER_STARTUP_WAIT_TIMEOUT_MS)),
+        ]);
+      }
+
+      if (signal && signal.aborted) {
+        throw createTurnAbortError();
+      }
+      if (state.piper.status === 'ready') {
+        await ensurePiperWorkerReady({ voiceId: getActivePiperVoiceId() }).catch(() => undefined);
+      }
+    }
+
+    if (signal && signal.aborted) {
+      throw createTurnAbortError();
+    }
+
+    // Small settle delay when audio hardware was just woken from idle so first syllable is never clipped
+    if (hadSuspendedOrNoCtx && state.audioCtx && state.audioCtx.state === 'running') {
+      await new Promise((resolve) => setTimeout(resolve, 75));
+      if (signal && signal.aborted) {
+        throw createTurnAbortError();
+      }
+    }
+
+    return {
+      ready: true,
+      engine: wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready' ? 'piper' : 'browser',
+    };
+  }
+
   async function speakText(rawText, options = {}) {
     const ignoreVoiceToggle = Boolean(options.ignoreVoiceToggle);
     if (!ignoreVoiceToggle && !state.settings.voiceEnabled) return;
@@ -3627,6 +3690,115 @@
     }
   }
 
+  async function fetchVoiceCallGreeting(options = {}) {
+    const signal = options && options.signal ? options.signal : null;
+    if (signal && signal.aborted) {
+      throw createTurnAbortError();
+    }
+
+    const turnId = (state.activeTurnId += 1);
+    const isStale = () =>
+      turnId !== state.activeTurnId || Boolean(signal && signal.aborted);
+
+    const exchangeNow = Date.now();
+    const priorMessages = state.messages.slice();
+    let previousExchangeAt = null;
+    if (priorMessages.length > 0) {
+      for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
+        const candidateMs = resolveMsgEpochMs(priorMessages[i]);
+        if (candidateMs !== null) {
+          previousExchangeAt = candidateMs;
+          break;
+        }
+      }
+    } else {
+      previousExchangeAt = resolveMsgEpochMs(state.lastExchangeAt);
+    }
+
+    state.isSending = true;
+    updateSendButtonState();
+    updateStatusLine();
+
+    try {
+      await refreshWeatherIfNeeded({ timeoutMs: 2500, signal });
+      if (isStale()) {
+        throw createTurnAbortError();
+      }
+
+      const greetingPayload =
+        window.PaulineContext && typeof window.PaulineContext.buildPaulineVoiceGreetingPayload === 'function'
+          ? window.PaulineContext.buildPaulineVoiceGreetingPayload({
+              userName: state.settings.userName,
+              messages: priorMessages,
+              previousExchangeAt,
+              memories: state.memories,
+              events: state.events,
+              weather: state.weather,
+              memoryUsage: state.memoryUsage,
+              now: new Date(exchangeNow),
+            })
+          : buildPaulinePrompt(
+              'Ton compagnon vient de lancer un appel vocal. Décroche spontanément en commençant par « Allô ? ».',
+              {
+                messages: priorMessages,
+                previousExchangeAt,
+                nowMs: exchangeNow,
+              }
+            );
+
+      const rawReply = await callGemini(greetingPayload, window.PaulineContext ? 'chat' : false, {
+        signal,
+      });
+      if (isStale()) {
+        throw createTurnAbortError();
+      }
+
+      const parsedReply = window.PaulineContext
+        ? window.PaulineContext.parsePaulineChatResponse(rawReply)
+        : { reply: String(rawReply || '').trim(), emotion: 'neutre' };
+
+      const withAllo =
+        window.PaulineContext && typeof window.PaulineContext.ensureAlloGreetingPrefix === 'function'
+          ? window.PaulineContext.ensureAlloGreetingPrefix(parsedReply.reply)
+          : /^\s*all[oô]+(?:$|[?!.,;:\s—–-])/i.test(parsedReply.reply || '')
+            ? String(parsedReply.reply || '').trim()
+            : 'Allô ? ' + String(parsedReply.reply || '').trim();
+
+      if (!withAllo) {
+        throw new Error("Pauline n'a pas pu décrocher pour le moment.");
+      }
+
+      return {
+        reply: withAllo,
+        emotion: parsedReply.emotion || 'neutre',
+      };
+    } finally {
+      if (turnId === state.activeTurnId) {
+        state.isSending = false;
+        updateSendButtonState();
+        updateStatusLine();
+      }
+    }
+  }
+
+  function commitVoiceCallGreeting(greetingResult) {
+    if (!greetingResult || !greetingResult.reply) return;
+    const replyNow = Date.now();
+    const botMsg = {
+      id: createId(),
+      sender: 'pauline',
+      text: String(greetingResult.reply).trim(),
+      emotion: greetingResult.emotion || 'neutre',
+      ...buildMsgTimestampFields(replyNow),
+    };
+    state.messages.push(botMsg);
+    saveJson(STORAGE_KEYS.messages, state.messages);
+    state.lastExchangeAt = replyNow;
+    saveJson(STORAGE_KEYS.lastExchangeAt, replyNow);
+    renderMessages();
+    updateStatusLine();
+  }
+
   async function sendMessage(rawText) {
     const cleanText = (rawText || '').trim();
     if (!cleanText || state.isSending) return;
@@ -4102,6 +4274,9 @@
             : 'assets/emotions/neutre.jpg',
         sendVoiceTurn: (cleanText, opts) =>
           processConversationTurn(cleanText, { ...opts, voiceMode: true }),
+        ensureVoiceReady: (opts) => ensureVoiceAudioReady(opts),
+        fetchVoiceGreeting: (opts) => fetchVoiceCallGreeting(opts),
+        commitVoiceGreeting: (greeting) => commitVoiceCallGreeting(greeting),
         speakReply: (replyText, opts) =>
           speakText(replyText, { ...(opts || {}), ignoreVoiceToggle: true }),
         stopSpeaking: () => stopSpeaking(),
