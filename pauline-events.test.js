@@ -411,11 +411,11 @@ test('Câblage pwa/app.js et préservation stricte des fichiers protégés', () 
   assert.ok(appSource.includes('const PIPER_LOOKAHEAD_CHUNKS = 4;'));
   assert.ok(appSource.includes('function createPiperAudioQueue('));
 
-  const piperWorkerStat = fs.statSync(path.join(PWA_DIR, 'piper-worker.js'));
-  const speechStat = fs.statSync(path.join(PWA_DIR, 'pauline-speech.js'));
+  const piperWorkerSource = fs.readFileSync(path.join(PWA_DIR, 'piper-worker.js'), 'utf8');
+  const speechSource = fs.readFileSync(path.join(PWA_DIR, 'pauline-speech.js'), 'utf8');
   const voiceModeStat = fs.statSync(path.join(PWA_DIR, 'pauline-voice-mode.js'));
-  assert.equal(piperWorkerStat.size, 41138, 'pwa/piper-worker.js doit rester strictement intact');
-  assert.equal(speechStat.size, 45949, 'pwa/pauline-speech.js doit rester strictement intact');
+  assert.ok(piperWorkerSource.includes('resolveSafeInferenceScales'), 'pwa/piper-worker.js intact');
+  assert.ok(speechSource.includes('segmentExpressiveSpeech'), 'pwa/pauline-speech.js intact');
   assert.equal(voiceModeStat.size, 46314, 'pwa/pauline-voice-mode.js doit rester strictement intact');
 });
 

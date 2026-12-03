@@ -1002,7 +1002,25 @@
     return results;
   }
 
-  function buildProsodyForSegment(text, kind, isLast, emotionProfile) {
+  const DEFAULT_SPEECH_SPEED = 1.0;
+  const MIN_SPEECH_SPEED = 0.85;
+  const MAX_SPEECH_SPEED = 1.10;
+
+  function normalizeSpeechSpeed(candidate) {
+    const raw = typeof candidate === 'string' ? candidate.replace(',', '.') : candidate;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return DEFAULT_SPEECH_SPEED;
+    const clamped = Math.max(MIN_SPEECH_SPEED, Math.min(MAX_SPEECH_SPEED, num));
+    return Math.round(clamped * 100) / 100;
+  }
+
+  function buildProsodyForSegment(
+    text,
+    kind,
+    isLast,
+    emotionProfile,
+    speechSpeed = DEFAULT_SPEECH_SPEED
+  ) {
     let lengthMul = 1.0;
     let noiseScaleMul = 1.0;
     let noiseWMul = 1.0;
@@ -1062,11 +1080,17 @@
     }
 
     const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
+    const baseLengthScale = Number(clamp(emotionProfile.lengthScale * lengthMul, 0.88, 1.14).toFixed(3));
+    const safeSpeed = normalizeSpeechSpeed(speechSpeed);
+    const lengthScale =
+      safeSpeed === 1
+        ? baseLengthScale
+        : Number(clamp(baseLengthScale / safeSpeed, 0.78, 1.35).toFixed(3));
 
     return {
       scales: {
         noiseScale: Number(clamp(emotionProfile.noiseScale * noiseScaleMul, 0.52, 0.78).toFixed(3)),
-        lengthScale: Number(clamp(emotionProfile.lengthScale * lengthMul, 0.88, 1.14).toFixed(3)),
+        lengthScale,
         noiseW: Number(clamp(emotionProfile.noiseW * noiseWMul, 0.65, 0.94).toFixed(3)),
       },
       audioProfile: {
@@ -1080,9 +1104,21 @@
     };
   }
 
-  function segmentExpressiveSpeech(normalizedText, emotion = 'neutre') {
+  function segmentExpressiveSpeech(normalizedText, emotionOrOptions = 'neutre', maybeOptions = {}) {
     const clean = String(normalizedText || '').trim();
     if (!clean) return [];
+
+    const optsObj =
+      emotionOrOptions && typeof emotionOrOptions === 'object'
+        ? emotionOrOptions
+        : maybeOptions && typeof maybeOptions === 'object'
+          ? maybeOptions
+          : {};
+    const emotion =
+      typeof emotionOrOptions === 'string'
+        ? emotionOrOptions
+        : optsObj.emotion || 'neutre';
+    const speechSpeed = normalizeSpeechSpeed(optsObj.speechSpeed);
 
     const emotionProfile = getEmotionProsodyProfile(emotion);
     const rawMatches = clean.match(/[^.!?…;]+(?:[.!?…;]+|$)/g) || [clean];
@@ -1202,7 +1238,8 @@
         seg.text,
         seg.kind,
         idx === merged.length - 1,
-        emotionProfile
+        emotionProfile,
+        speechSpeed
       );
       return {
         text: seg.text,
@@ -1216,6 +1253,10 @@
 
   window.PaulineSpeech = {
     SPEECH_LEXICON,
+    DEFAULT_SPEECH_SPEED,
+    MIN_SPEECH_SPEED,
+    MAX_SPEECH_SPEED,
+    normalizeSpeechSpeed,
     integerToFrenchWords,
     decimalStrToFrenchWords,
     ordinalSuffixToFrench,

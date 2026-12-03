@@ -898,7 +898,7 @@ function resolveSafeInferenceScales(modelConfig, customScales) {
     ? clamp(customScales.noiseScale, defaultNoiseScale, 0.45, 0.85)
     : defaultNoiseScale;
   const lengthScale = customScales
-    ? clamp(customScales.lengthScale, defaultLengthScale, 0.82, 1.24)
+    ? clamp(customScales.lengthScale, defaultLengthScale, 0.76, 1.36)
     : defaultLengthScale;
   const noiseW = customScales
     ? clamp(customScales.noiseW, defaultNoiseW, 0.55, 1.00)

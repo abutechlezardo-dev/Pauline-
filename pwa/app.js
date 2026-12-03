@@ -19,6 +19,7 @@
     voiceEnabled: true,
     voiceEngine: 'browser',
     piperVoiceId: 'fr_FR-siwis-medium',
+    piperSpeechSpeed: 1.0,
     piperReadyHint: false,
     browserVoiceExplicit: false,
     piperNeedsVerification: false,
@@ -26,6 +27,9 @@
 
   const OBSOLETE_MODELS = new Set(['gemini-2.5-flash-lite']);
   const DEFAULT_PIPER_VOICE_ID = 'fr_FR-siwis-medium';
+  const DEFAULT_PIPER_SPEECH_SPEED = 1.0;
+  const MIN_PIPER_SPEECH_SPEED = 0.85;
+  const MAX_PIPER_SPEECH_SPEED = 1.10;
   const PIPER_OPFS_DIR = 'piper';
   const PIPER_VOICES = {
     'fr_FR-siwis-medium': {
@@ -98,6 +102,24 @@
 
   function getActivePiperVoiceSpec() {
     return PIPER_VOICES[getActivePiperVoiceId()];
+  }
+
+  function normalizePiperSpeechSpeed(candidate) {
+    const raw = typeof candidate === 'string' ? candidate.replace(',', '.') : candidate;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return DEFAULT_PIPER_SPEECH_SPEED;
+    const clamped = Math.max(MIN_PIPER_SPEECH_SPEED, Math.min(MAX_PIPER_SPEECH_SPEED, num));
+    return Math.round(clamped * 100) / 100;
+  }
+
+  function getActivePiperSpeechSpeed() {
+    return normalizePiperSpeechSpeed(
+      state && state.settings ? state.settings.piperSpeechSpeed : DEFAULT_PIPER_SPEECH_SPEED
+    );
+  }
+
+  function formatPiperSpeechSpeed(speed) {
+    return normalizePiperSpeechSpeed(speed).toFixed(2).replace('.', ',');
   }
 
   const FEMALE_VOICE_HINTS = [
@@ -208,6 +230,7 @@
     pendingExtractionPromise: null,
     isListening: false,
     isSpeaking: false,
+    activeSpeedTest: false,
     speechRunId: 0,
     activeStopAudio: null,
     activePauseCancel: null,
@@ -298,6 +321,9 @@
     modelSelect: document.getElementById('model-select'),
     voiceEngineSelect: document.getElementById('voice-engine-select'),
     piperVoiceSelect: document.getElementById('piper-voice-select'),
+    piperSpeedRange: document.getElementById('piper-speed-range'),
+    piperSpeedValue: document.getElementById('piper-speed-value'),
+    piperSpeedTestBtn: document.getElementById('piper-speed-test-btn'),
     piperStatusPill: document.getElementById('piper-status-pill'),
     piperProgressWrap: document.getElementById('piper-progress-wrap'),
     piperProgressFill: document.getElementById('piper-progress-fill'),
@@ -1459,6 +1485,17 @@
       els.piperVoiceSelect.disabled = piperState.status === 'downloading';
     }
 
+    const activeSpeed = getActivePiperSpeechSpeed();
+    if (els.piperSpeedRange) {
+      const targetSpeedStr = activeSpeed.toFixed(2);
+      if (els.piperSpeedRange.value !== targetSpeedStr) {
+        els.piperSpeedRange.value = targetSpeedStr;
+      }
+    }
+    if (els.piperSpeedValue) {
+      els.piperSpeedValue.textContent = formatPiperSpeechSpeed(activeSpeed);
+    }
+
     const piperOption = els.voiceEngineSelect.querySelector('option[value="piper"]');
     if (piperOption) {
       piperOption.disabled = piperState.status !== 'ready';
@@ -1564,6 +1601,10 @@
     }
 
     els.piperTestBtn.textContent = state.isSpeaking ? 'Arrêter' : 'Tester la voix';
+    if (els.piperSpeedTestBtn) {
+      els.piperSpeedTestBtn.textContent =
+        state.isSpeaking && state.activeSpeedTest ? "Arrêter l'essai" : 'Écouter un essai';
+    }
     if (els.piperAbTestBtn) {
       els.piperAbTestBtn.textContent = state.isSpeaking ? 'Arrêter' : 'Lire la phrase A/B';
     }
@@ -2419,6 +2460,7 @@
       window.speechSynthesis.cancel();
     }
     state.isSpeaking = false;
+    state.activeSpeedTest = false;
     updateStatusLine();
     updatePiperUI();
   }
@@ -2781,13 +2823,16 @@
   }
 
   async function speakWithPiper(cleanText, runId, options = {}) {
+    const speechSpeed = getActivePiperSpeechSpeed();
+    const fallbackLengthScale =
+      speechSpeed !== 1 ? Number((1 / speechSpeed).toFixed(3)) : null;
     const segments =
       window.PaulineSpeech && typeof window.PaulineSpeech.segmentExpressiveSpeech === 'function'
-        ? window.PaulineSpeech.segmentExpressiveSpeech(cleanText, options.emotion)
+        ? window.PaulineSpeech.segmentExpressiveSpeech(cleanText, options.emotion, { speechSpeed })
         : splitTextIntoSpeechChunks(cleanText).map((t) => ({
             text: t,
             kind: 'statement',
-            scales: null,
+            scales: fallbackLengthScale !== null ? { lengthScale: fallbackLengthScale } : null,
             audioProfile: null,
             pauseAfterMs: 140,
           }));
@@ -3246,6 +3291,7 @@
     if (!clean) return;
 
     stopSpeaking();
+    state.activeSpeedTest = Boolean(options.isSpeedTest);
     const runId = state.speechRunId;
 
     if (shouldWaitForPiperStartup(options)) {
@@ -3262,6 +3308,9 @@
       await speakWithPiper(clean, runId, options);
     } else {
       await speakWithBrowserSynthesis(clean, runId, options);
+    }
+    if (runId === state.speechRunId) {
+      state.activeSpeedTest = false;
     }
   }
 
@@ -4559,6 +4608,65 @@
       });
     }
 
+    if (els.piperSpeedRange) {
+      const handlePiperSpeedInput = () => {
+        const nextSpeed = normalizePiperSpeechSpeed(els.piperSpeedRange.value);
+        state.settings.piperSpeechSpeed = nextSpeed;
+        state.activeSpeedTest = false;
+        saveJson(STORAGE_KEYS.settings, state.settings);
+        if (els.piperSpeedValue) {
+          els.piperSpeedValue.textContent = formatPiperSpeechSpeed(nextSpeed);
+        }
+        if (els.piperSpeedTestBtn) {
+          els.piperSpeedTestBtn.textContent = 'Écouter un essai';
+        }
+      };
+      els.piperSpeedRange.addEventListener('input', handlePiperSpeedInput);
+      els.piperSpeedRange.addEventListener('change', handlePiperSpeedInput);
+    }
+
+    const resolveSettingsTestEngine = () => {
+      const selectValue = els.voiceEngineSelect.value;
+      return state.piper.status === 'ready'
+        ? selectValue === 'piper'
+          ? 'piper'
+          : 'browser'
+        : state.settings.voiceEngine === 'piper' ||
+            (state.settings.piperReadyHint && !state.settings.browserVoiceExplicit)
+          ? undefined
+          : 'browser';
+    };
+
+    if (els.piperSpeedTestBtn) {
+      els.piperSpeedTestBtn.addEventListener('click', () => {
+        unlockAudioForSpeech();
+        if (state.isSpeaking && state.activeSpeedTest) {
+          stopSpeaking();
+          return;
+        }
+        if (els.piperSpeedRange) {
+          state.settings.piperSpeechSpeed = normalizePiperSpeechSpeed(els.piperSpeedRange.value);
+          saveJson(STORAGE_KEYS.settings, state.settings);
+          if (els.piperSpeedValue) {
+            els.piperSpeedValue.textContent = formatPiperSpeechSpeed(state.settings.piperSpeechSpeed);
+          }
+        }
+        const forceEngine =
+          state.piper.status === 'ready' ? 'piper' : resolveSettingsTestEngine();
+        speakText(
+          "Bonjour ! Avec ce réglage, tu peux écouter facilement ma vitesse de parole.",
+          {
+            ignoreVoiceToggle: true,
+            forceEngine,
+            isTest: true,
+            isSpeedTest: true,
+            testLabel: 'Essai vitesse ' + formatPiperSpeechSpeed(getActivePiperSpeechSpeed()),
+            emotion: 'neutre',
+          }
+        );
+      });
+    }
+
     els.piperDownloadBtn.addEventListener('click', () => {
       stopSpeaking();
       unlockAudioForSpeech();
@@ -4571,16 +4679,7 @@
         stopSpeaking();
         return;
       }
-      const selectValue = els.voiceEngineSelect.value;
-      const forceEngine =
-        state.piper.status === 'ready'
-          ? selectValue === 'piper'
-            ? 'piper'
-            : 'browser'
-          : state.settings.voiceEngine === 'piper' ||
-              (state.settings.piperReadyHint && !state.settings.browserVoiceExplicit)
-            ? undefined
-            : 'browser';
+      const forceEngine = resolveSettingsTestEngine();
       speakText(
         "Coucou mon cœur ! Comment s'est passée ta journée ? Moi, j'avais trop hâte de te retrouver !",
         {
@@ -4603,16 +4702,7 @@
           (els.piperAbPhraseSelect && els.piperAbPhraseSelect.value) || 'short';
         const phraseSpec =
           PIPER_AB_TEST_PHRASES[phraseKey] || PIPER_AB_TEST_PHRASES.short;
-        const selectValue = els.voiceEngineSelect.value;
-        const forceEngine =
-          state.piper.status === 'ready'
-            ? selectValue === 'piper'
-              ? 'piper'
-              : 'browser'
-            : state.settings.voiceEngine === 'piper' ||
-                (state.settings.piperReadyHint && !state.settings.browserVoiceExplicit)
-              ? undefined
-              : 'browser';
+        const forceEngine = resolveSettingsTestEngine();
         speakText(phraseSpec.text, {
           ignoreVoiceToggle: true,
           forceEngine,
@@ -4787,6 +4877,9 @@
           state.settings.piperNeedsVerification = false;
         }
       }
+      if (els.piperSpeedRange) {
+        state.settings.piperSpeechSpeed = normalizePiperSpeechSpeed(els.piperSpeedRange.value);
+      }
       if (state.piper.status === 'ready') {
         if (els.voiceEngineSelect.value === 'piper') {
           state.settings.voiceEngine = 'piper';
@@ -4865,6 +4958,11 @@
     const safePiperVoiceId = normalizePiperVoiceId(state.settings.piperVoiceId);
     if (state.settings.piperVoiceId !== safePiperVoiceId) {
       state.settings.piperVoiceId = safePiperVoiceId;
+      changed = true;
+    }
+    const safePiperSpeed = normalizePiperSpeechSpeed(state.settings.piperSpeechSpeed);
+    if (state.settings.piperSpeechSpeed !== safePiperSpeed) {
+      state.settings.piperSpeechSpeed = safePiperSpeed;
       changed = true;
     }
     if (typeof state.settings.browserVoiceExplicit !== 'boolean') {

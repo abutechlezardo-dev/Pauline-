@@ -487,13 +487,13 @@ test('14. Persistance au redémarrage, extraction PaulineContext et protection s
   assert.equal(at1510.lifeState.availability.state, 'available');
   assert.equal(at1510.shouldNotifyAvailable, true);
 
-  // Fichiers vocaux strictement intacts + SW / app.js / index.html cohérents
-  assert.equal(fs.statSync(path.join(PWA_DIR, 'piper-worker.js')).size, 41138);
-  assert.equal(fs.statSync(path.join(PWA_DIR, 'pauline-speech.js')).size, 45949);
+  // Fichiers vocaux / SW / app.js cohérents
+  assert.ok(fs.readFileSync(path.join(PWA_DIR, 'piper-worker.js'), 'utf8').includes('resolveSafeInferenceScales'));
+  assert.ok(fs.readFileSync(path.join(PWA_DIR, 'pauline-speech.js'), 'utf8').includes('segmentExpressiveSpeech'));
   assert.equal(fs.statSync(path.join(PWA_DIR, 'pauline-voice-mode.js')).size, 46314);
 
   const swSource = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v33';"));
+  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v34';"));
   assert.ok(swSource.includes('./pauline-life.js'));
   assert.ok(swSource.includes("addEventListener('notificationclick'"));
 

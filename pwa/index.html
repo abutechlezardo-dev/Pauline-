@@ -365,6 +365,35 @@
               <option value="fr_FR-siwis-low">fr_FR-siwis-low (~28 Mo, 16 kHz — test léger)</option>
             </select>
 
+            <div class="piper-speed-control" id="piper-speed-control">
+              <div class="piper-speed-header">
+                <label class="field-label" for="piper-speed-range">Vitesse de parole</label>
+                <span id="piper-speed-value" class="piper-speed-value">1,00</span>
+              </div>
+              <div class="piper-speed-slider-row">
+                <span class="piper-speed-bound" aria-hidden="true">0,85</span>
+                <input
+                  id="piper-speed-range"
+                  class="piper-speed-range"
+                  type="range"
+                  min="0.85"
+                  max="1.10"
+                  step="0.01"
+                  value="1.00"
+                  aria-label="Vitesse de parole"
+                />
+                <span class="piper-speed-bound" aria-hidden="true">1,10</span>
+              </div>
+              <div class="piper-speed-footer">
+                <p class="field-hint">
+                  1,00 par défaut · réglage direct Piper sans rechargement.
+                </p>
+                <button type="button" id="piper-speed-test-btn" class="ghost-btn mini-btn">
+                  Écouter un essai
+                </button>
+              </div>
+            </div>
+
             <div id="piper-progress-wrap" class="piper-progress-wrap hidden" aria-live="polite">
               <div class="piper-progress-track">
                 <div id="piper-progress-fill" class="piper-progress-fill" style="width: 0%"></div>

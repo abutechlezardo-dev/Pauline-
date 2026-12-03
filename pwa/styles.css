@@ -1097,6 +1097,63 @@ body {
   gap: 8px;
 }
 
+.piper-speed-control {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.piper-speed-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.piper-speed-value {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: rgba(232, 122, 93, 0.2);
+  color: var(--primary-strong);
+  border: 1px solid rgba(232, 122, 93, 0.45);
+}
+
+.piper-speed-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.piper-speed-bound {
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.piper-speed-range {
+  flex: 1;
+  min-width: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+  min-height: 32px;
+}
+
+.piper-speed-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .danger-ghost-btn {
   border-color: rgba(255, 138, 138, 0.35);
   color: #ffb4b4;
