@@ -3572,7 +3572,7 @@
     if (!window.PaulineLife || !state.paulineLife) return;
     if (state.isSending || state.isFlushingPending) return;
     const avail = getEffectiveAvailability();
-    if (avail.state === 'sleeping' || (!avail.canSms && avail.state !== 'available')) return;
+    if (avail.state === 'sleeping' || !avail.canSms) return;
     if (!navigator.onLine) return;
     if (!state.settings.apiKey || !state.settings.apiKey.trim()) return;
     if (!Array.isArray(state.paulineLife.pendingMessages) || state.paulineLife.pendingMessages.length === 0) {
@@ -3581,21 +3581,46 @@
 
     state.isFlushingPending = true;
     try {
-      const drained = window.PaulineLife.consumePendingUserMessages(state.paulineLife);
-      saveJson(STORAGE_KEYS.life, state.paulineLife);
-      updateLifeAvailabilityUI();
-      if (drained.length === 0) return;
+      const pendingSnapshot = state.paulineLife.pendingMessages.slice();
+      if (pendingSnapshot.length === 0) return;
 
-      const priorBeforeQueued = state.messages.slice(0, Math.max(0, state.messages.length - drained.length));
-      const combinedUserText = drained.map((d) => d.text).join('\n');
+      let trailingUserCount = 0;
+      for (
+        let i = state.messages.length - 1;
+        i >= 0 && trailingUserCount < pendingSnapshot.length;
+        i -= 1
+      ) {
+        if (state.messages[i] && state.messages[i].sender === 'user') {
+          trailingUserCount += 1;
+        } else {
+          break;
+        }
+      }
+      const priorBeforeQueued = state.messages.slice(
+        0,
+        Math.max(0, state.messages.length - trailingUserCount)
+      );
+      const combinedUserText = pendingSnapshot.map((d) => d.text).join('\n');
       const result = await processConversationTurn(combinedUserText, {
         voiceMode: false,
         skipAddingUserMessage: true,
         priorMessagesOverride: priorBeforeQueued,
       });
+
+      const flushedIds = new Set(pendingSnapshot.map((d) => d.id));
+      if (typeof window.PaulineLife.consumePendingUserMessages === 'function') {
+        window.PaulineLife.consumePendingUserMessages(state.paulineLife, flushedIds);
+      } else {
+        state.paulineLife.pendingMessages = state.paulineLife.pendingMessages.filter(
+          (pm) => !flushedIds.has(pm.id)
+        );
+      }
+      saveJson(STORAGE_KEYS.life, state.paulineLife);
+      updateLifeAvailabilityUI();
+      updateStatusLine();
       speakText(result.reply, { emotion: result.emotion });
     } catch {
-      // Reste silencieux si réseau coupé au moment de la reprise
+      // Reste silencieux si réseau coupé au moment de la reprise : la file reste intacte pour la prochaine tentative
     } finally {
       state.isFlushingPending = false;
     }
@@ -3632,7 +3657,7 @@
       !options.skipFlushPending &&
       avail &&
       avail.state !== 'sleeping' &&
-      (avail.state === 'available' || avail.canSms) &&
+      avail.canSms &&
       state.paulineLife.pendingMessages.length > 0
     ) {
       void flushPendingMessagesIfPossible();
@@ -4221,7 +4246,7 @@
       return;
     }
 
-    if (avail.state === 'unavailable') {
+    if (avail.state === 'unavailable' || !avail.canSms) {
       const queuedNow = Date.now();
       const userMsg = {
         id: createId(),
@@ -4255,8 +4280,25 @@
     els.chatInput.value = '';
     resizeChatInput();
 
+    const pendingBeforeSend =
+      state.paulineLife && Array.isArray(state.paulineLife.pendingMessages)
+        ? state.paulineLife.pendingMessages.slice()
+        : [];
+
     try {
       const result = await processConversationTurn(cleanText, { voiceMode: false });
+      if (pendingBeforeSend.length > 0 && state.paulineLife) {
+        const flushedIds = new Set(pendingBeforeSend.map((d) => d.id));
+        if (window.PaulineLife && typeof window.PaulineLife.consumePendingUserMessages === 'function') {
+          window.PaulineLife.consumePendingUserMessages(state.paulineLife, flushedIds);
+        } else {
+          state.paulineLife.pendingMessages = state.paulineLife.pendingMessages.filter(
+            (pm) => !flushedIds.has(pm.id)
+          );
+        }
+        saveJson(STORAGE_KEYS.life, state.paulineLife);
+        updateLifeAvailabilityUI();
+      }
       speakText(result.reply, { emotion: result.emotion });
     } catch (err) {
       showError(
@@ -4645,6 +4687,7 @@
       }
       updateApiKeyBanner();
       updatePiperUI();
+      syncPaulineLifeAndNotify({ suppressNotification: true });
       closeModal(els.settingsModal);
     });
 

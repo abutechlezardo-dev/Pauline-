@@ -6,6 +6,9 @@
   const AVAILABILITY_NOTIFICATION_BODY =
     "Pauline est de nouveau disponible ❤️ Tu peux l'appeler si tu le souhaites.";
 
+  const DEFAULT_MANUAL_BUSY_MINUTES = 60;
+  const DEFAULT_MANUAL_UNAVAILABLE_MINUTES = 90;
+
   const VALID_AVAILABILITY_STATES = new Set([
     'available',
     'busy',
@@ -160,6 +163,75 @@
     return p.hour >= 0 && p.hour < 5;
   }
 
+  function isBedtimeOnlyReason(reasonStr) {
+    const norm = normalizeText(reasonStr);
+    if (!norm) return false;
+    return /\b(?:me\s+coucher|vais\s+(?:me\s+)?coucher|aller\s+(?:au\s+lit|dormir)|vais\s+dormir|je\s+dors|dodo|bonne\s+nuit|m\s*endors|faire\s+dodo|extinction\s+des\s+feux|eteint?\s+(?:mon|le)\s+telephone\s+pour\s+(?:la\s+nuit|dormir))\b/i.test(
+      norm
+    );
+  }
+
+  function computeNextParisMidnightMs(refMs) {
+    const p = getParisParts(refMs);
+    const nextUtc = new Date(Date.UTC(p.year, p.month - 1, p.day + 1, 0, 0, 0));
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const nextIso =
+      nextUtc.getUTCFullYear() +
+      '-' +
+      pad2(nextUtc.getUTCMonth() + 1) +
+      '-' +
+      pad2(nextUtc.getUTCDate());
+    return parisDateTimeToEpochMs(nextIso, '00:00');
+  }
+
+  function computeBoundedManualUntilMs(refMs, targetState) {
+    const p = getParisParts(refMs);
+    const fallbackMinutes =
+      targetState === 'unavailable'
+        ? DEFAULT_MANUAL_UNAVAILABLE_MINUTES
+        : DEFAULT_MANUAL_BUSY_MINUTES;
+    const rawEnd = refMs + fallbackMinutes * 60000;
+    const capMs =
+      p.hour < 5
+        ? parisDateTimeToEpochMs(p.isoDate, '05:00')
+        : computeNextParisMidnightMs(refMs);
+    return capMs && capMs > refMs ? Math.min(rawEnd, capMs) : rawEnd;
+  }
+
+  function shouldPurgeAutoBoundedManual(manual, nowMs, savedDateIso) {
+    if (!manual || typeof manual !== 'object') return true;
+    const setAtMs =
+      Number.isFinite(Number(manual.setAtMs)) && Number(manual.setAtMs) > 0
+        ? Number(manual.setAtMs)
+        : 0;
+    const untilMs =
+      Number.isFinite(Number(manual.untilMs)) && Number(manual.untilMs) > 0
+        ? Number(manual.untilMs)
+        : null;
+    const explicitUntil = Boolean(manual.explicitUntil);
+
+    if (isBedtimeOnlyReason(manual.reason) && !explicitUntil) {
+      return true;
+    }
+
+    if (untilMs !== null && nowMs >= untilMs) {
+      return true;
+    }
+
+    const pNow = getParisParts(nowMs);
+    const setDateIso = setAtMs > 0 ? getParisParts(setAtMs).isoDate : savedDateIso || '';
+
+    if (!explicitUntil) {
+      if (untilMs === null && !setAtMs) return true;
+      if (setDateIso && setDateIso !== pNow.isoDate) return true;
+      if (pNow.hour >= 5 && setAtMs > 0 && getParisParts(setAtMs).hour < 5) {
+        return true;
+      }
+    }
+
+    return untilMs === null && !setAtMs;
+  }
+
   function inferVenueLabel(rawVenueOrText) {
     const norm = normalizeText(rawVenueOrText);
     for (let i = 0; i < VENUE_CATALOG.length; i += 1) {
@@ -226,6 +298,8 @@
   function createEmptyLifeState(nowInput) {
     const nowMs = resolveNowMs(nowInput);
     const p = getParisParts(nowMs);
+    const sleeping = isSleepWindow(nowMs);
+    const earlyMorningBusy = p.hour === 5 && p.minute < 30;
     return {
       version: 1,
       dateIso: p.isoDate,
@@ -240,16 +314,22 @@
       missions: [],
       manualAvailability: null,
       availability: {
-        state: isSleepWindow(nowMs) ? 'sleeping' : 'available',
-        canSms: !isSleepWindow(nowMs),
-        canCall: !isSleepWindow(nowMs),
-        phaseId: isSleepWindow(nowMs) ? 'sleeping' : 'free_day',
-        phaseLabel: isSleepWindow(nowMs) ? 'Mode sommeil (00 h – 05 h)' : 'Disponible',
-        reason: isSleepWindow(nowMs)
+        state: sleeping ? 'sleeping' : earlyMorningBusy ? 'busy' : 'available',
+        canSms: !sleeping,
+        canCall: !sleeping && !earlyMorningBusy,
+        phaseId: sleeping ? 'sleeping' : earlyMorningBusy ? 'waking_up' : 'free_day',
+        phaseLabel: sleeping
+          ? 'Mode sommeil (00 h – 05 h)'
+          : earlyMorningBusy
+            ? 'Réveil, douche & préparation'
+            : 'Disponible',
+        reason: sleeping
           ? 'Le téléphone de Pauline est en mode sommeil jusqu’à 05 h 00.'
-          : 'Disponible pour discuter ou s’appeler.',
+          : earlyMorningBusy
+            ? 'Réveil matinal (salle de bain, douche, préparation) — petits SMS possibles, appel impossible avant 05 h 30.'
+            : 'Disponible pour discuter ou s’appeler.',
         updatedAtMs: nowMs,
-        lastNonSleepingState: 'available',
+        lastNonSleepingState: earlyMorningBusy ? 'busy' : 'available',
         transitionId: '',
       },
       pendingMessages: [],
@@ -323,12 +403,28 @@
     if (raw.manualAvailability && typeof raw.manualAvailability === 'object') {
       const mState = raw.manualAvailability.state;
       if (mState === 'busy' || mState === 'unavailable' || mState === 'available') {
-        const untilMs =
+        const rawUntilMs =
           Number.isFinite(Number(raw.manualAvailability.untilMs)) &&
           Number(raw.manualAvailability.untilMs) > 0
             ? Number(raw.manualAvailability.untilMs)
             : null;
-        manualAvailability = {
+        const rawSetAtMs =
+          Number.isFinite(Number(raw.manualAvailability.setAtMs)) &&
+          Number(raw.manualAvailability.setAtMs) > 0
+            ? Number(raw.manualAvailability.setAtMs)
+            : 0;
+        const explicitUntil =
+          typeof raw.manualAvailability.explicitUntil === 'boolean'
+            ? raw.manualAvailability.explicitUntil
+            : Boolean(rawUntilMs);
+        const reason = String(raw.manualAvailability.reason || '').trim().slice(0, 180);
+
+        let effectiveUntilMs = rawUntilMs;
+        if (effectiveUntilMs === null && rawSetAtMs > 0) {
+          effectiveUntilMs = computeBoundedManualUntilMs(rawSetAtMs, mState);
+        }
+
+        const candidate = {
           state: mState,
           canSms:
             typeof raw.manualAvailability.canSms === 'boolean'
@@ -338,10 +434,15 @@
             typeof raw.manualAvailability.canCall === 'boolean'
               ? raw.manualAvailability.canCall
               : mState === 'available',
-          reason: String(raw.manualAvailability.reason || '').trim().slice(0, 180),
-          untilMs,
-          setAtMs: Number(raw.manualAvailability.setAtMs) || nowMs,
+          reason,
+          untilMs: effectiveUntilMs,
+          explicitUntil,
+          setAtMs: rawSetAtMs,
         };
+
+        if (!shouldPurgeAutoBoundedManual(candidate, nowMs, savedDateIso)) {
+          manualAvailability = candidate;
+        }
       }
     }
 
@@ -588,25 +689,26 @@
       };
     }
 
-    if (p.hour === 5) {
+    if (p.hour === 5 && p.minute < 30) {
       return {
         phaseId: 'waking_up',
         phaseLabel: 'Réveil, douche & préparation',
         defaultState: 'busy',
         canSms: true,
         canCall: false,
-        reason: 'Réveil matinal (salle de bain, douche, coiffure) — pas encore libre pour un appel.',
+        reason:
+          'Réveil matinal (salle de bain, douche, préparation) — petits SMS possibles, appel impossible avant 05 h 30.',
       };
     }
 
-    if (p.hour === 6 || (p.hour === 7 && p.minute < 30)) {
+    if ((p.hour === 5 && p.minute >= 30) || p.hour === 6 || (p.hour === 7 && p.minute < 30)) {
       return {
         phaseId: 'breakfast',
         phaseLabel: 'Café & petit-déjeuner',
         defaultState: 'available',
         canSms: true,
         canCall: true,
-        reason: 'Prend son café et son petit-déjeuner calmement.',
+        reason: 'Réveillée, prend son café et son petit-déjeuner calmement.',
       };
     }
 
@@ -673,6 +775,7 @@
     const prevAvailability = { ...lifeState.availability };
 
     // Nouveau jour Europe/Paris : rafraîchir le bilan du jour sans effacer les missions futures
+    const prevSavedDateIso = lifeState.dateIso;
     if (lifeState.dateIso !== p.isoDate) {
       lifeState.dateIso = p.isoDate;
       lifeState.dayBrief = {
@@ -690,15 +793,13 @@
       );
     }
 
-    // Expire une indisponibilité manuelle temporaire si son échéance est passée
+    // Expire ou purge toute indisponibilité manuelle périmée, sans échéance valide ou de la veille non planifiée
     let expiredManual = null;
-    if (
-      lifeState.manualAvailability &&
-      lifeState.manualAvailability.untilMs &&
-      nowMs >= lifeState.manualAvailability.untilMs
-    ) {
-      expiredManual = { ...lifeState.manualAvailability };
-      lifeState.manualAvailability = null;
+    if (lifeState.manualAvailability) {
+      if (shouldPurgeAutoBoundedManual(lifeState.manualAvailability, nowMs, prevSavedDateIso)) {
+        expiredManual = { ...lifeState.manualAvailability };
+        lifeState.manualAvailability = null;
+      }
     }
 
     const missionSync = syncMissionsWithClock(lifeState, nowMs);
@@ -996,19 +1097,32 @@
           changed = true;
         }
       } else if (act === 'set_busy' || act === 'set_unavailable') {
-        const targetState = act === 'set_unavailable' ? 'unavailable' : 'busy';
-        const durMin = Number(ov.durationMinutes);
-        const untilMs =
-          Number.isFinite(durMin) && durMin > 0 ? nowMs + Math.round(durMin * 60000) : null;
-        lifeState.manualAvailability = {
-          state: targetState,
-          canSms: targetState !== 'unavailable',
-          canCall: false,
-          reason: String(ov.reason || '').trim().slice(0, 180),
-          untilMs,
-          setAtMs: nowMs,
-        };
-        changed = true;
+        const reason = String(ov.reason || '').trim().slice(0, 180);
+        // Une simple annonce de coucher / sommeil ne crée jamais de verrouillage manuel : la plage 00h–05h gère la nuit
+        if (!isBedtimeOnlyReason(reason)) {
+          const targetState = act === 'set_unavailable' ? 'unavailable' : 'busy';
+          const durMin = Number(ov.durationMinutes);
+          const rawUntilMs = Number(ov.untilMs);
+          const hasExplicitUntilMs = Number.isFinite(rawUntilMs) && rawUntilMs > nowMs;
+          const hasExplicitDuration = Number.isFinite(durMin) && durMin > 0;
+          const explicitUntil = hasExplicitUntilMs || hasExplicitDuration;
+          const untilMs = hasExplicitUntilMs
+            ? rawUntilMs
+            : hasExplicitDuration
+              ? nowMs + Math.round(durMin * 60000)
+              : computeBoundedManualUntilMs(nowMs, targetState);
+
+          lifeState.manualAvailability = {
+            state: targetState,
+            canSms: targetState !== 'unavailable',
+            canCall: false,
+            reason,
+            untilMs,
+            explicitUntil,
+            setAtMs: nowMs,
+          };
+          changed = true;
+        }
       }
     }
 
@@ -1066,9 +1180,24 @@
     return entry;
   }
 
-  function consumePendingUserMessages(lifeState) {
+  function consumePendingUserMessages(lifeState, onlyIds) {
     if (!lifeState || !Array.isArray(lifeState.pendingMessages) || lifeState.pendingMessages.length === 0) {
       return [];
+    }
+    if (onlyIds && (onlyIds instanceof Set || Array.isArray(onlyIds))) {
+      const idSet = onlyIds instanceof Set ? onlyIds : new Set(onlyIds);
+      const drained = [];
+      const remaining = [];
+      for (let i = 0; i < lifeState.pendingMessages.length; i += 1) {
+        const item = lifeState.pendingMessages[i];
+        if (item && idSet.has(item.id)) {
+          drained.push(item);
+        } else {
+          remaining.push(item);
+        }
+      }
+      lifeState.pendingMessages = remaining;
+      return drained;
     }
     const drained = lifeState.pendingMessages.slice();
     lifeState.pendingMessages = [];
