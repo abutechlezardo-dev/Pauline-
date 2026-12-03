@@ -152,32 +152,56 @@
 
   const state = {
     activeTab: 'chat',
-    messages: loadJson(STORAGE_KEYS.messages, []),
-    memories: loadJson(STORAGE_KEYS.memories, []),
-    events: (() => {
-      const loaded = loadJson(STORAGE_KEYS.events, []);
-      if (
-        window.PaulineContext &&
-        typeof window.PaulineContext.sanitizePersistedEvents === 'function'
-      ) {
-        return window.PaulineContext.sanitizePersistedEvents(loaded);
-      }
+    messages: (() => {
+      const loaded = loadJson(STORAGE_KEYS.messages, []);
       return Array.isArray(loaded) ? loaded : [];
     })(),
+    memories: (() => {
+      const loaded = loadJson(STORAGE_KEYS.memories, []);
+      return Array.isArray(loaded) ? loaded : [];
+    })(),
+    events: (() => {
+      try {
+        const loaded = loadJson(STORAGE_KEYS.events, []);
+        if (
+          window.PaulineContext &&
+          typeof window.PaulineContext.sanitizePersistedEvents === 'function'
+        ) {
+          return window.PaulineContext.sanitizePersistedEvents(loaded);
+        }
+        return Array.isArray(loaded) ? loaded : [];
+      } catch {
+        return [];
+      }
+    })(),
     weather: loadJson(STORAGE_KEYS.weather, null),
-    memoryUsage: loadJson(STORAGE_KEYS.memoryUsage, {}),
+    memoryUsage: (() => {
+      const loaded = loadJson(STORAGE_KEYS.memoryUsage, {});
+      return loaded && typeof loaded === 'object' && !Array.isArray(loaded) ? loaded : {};
+    })(),
     lastExchangeAt: loadJson(STORAGE_KEYS.lastExchangeAt, null),
     paulineLife: (() => {
-      const loaded = loadJson(STORAGE_KEYS.life, null);
-      if (
-        window.PaulineLife &&
-        typeof window.PaulineLife.sanitizePersistedLifeState === 'function'
-      ) {
-        return window.PaulineLife.sanitizePersistedLifeState(loaded);
+      try {
+        const loaded = loadJson(STORAGE_KEYS.life, null);
+        if (
+          window.PaulineLife &&
+          typeof window.PaulineLife.sanitizePersistedLifeState === 'function'
+        ) {
+          return window.PaulineLife.sanitizePersistedLifeState(loaded);
+        }
+        return loaded && typeof loaded === 'object' ? loaded : null;
+      } catch {
+        return window.PaulineLife && typeof window.PaulineLife.createEmptyLifeState === 'function'
+          ? window.PaulineLife.createEmptyLifeState(Date.now())
+          : null;
       }
-      return loaded || null;
     })(),
-    settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_KEYS.settings, {}) },
+    settings: (() => {
+      const loaded = loadJson(STORAGE_KEYS.settings, {});
+      return loaded && typeof loaded === 'object' && !Array.isArray(loaded)
+        ? { ...DEFAULT_SETTINGS, ...loaded }
+        : { ...DEFAULT_SETTINGS };
+    })(),
     isSending: false,
     isFlushingPending: false,
     activeTurnId: 0,
@@ -244,6 +268,7 @@
     dismissMemoryNotice: document.getElementById('dismiss-memory-notice'),
     lifeAvailabilityBanner: document.getElementById('life-availability-banner'),
     lifeAvailabilityBannerText: document.getElementById('life-availability-banner-text'),
+    lifeUnlockBtn: document.getElementById('life-unlock-btn'),
     chatMessages: document.getElementById('chat-messages'),
     voiceStatusBanner: document.getElementById('voice-status-banner'),
     errorBanner: document.getElementById('error-banner'),
@@ -291,6 +316,7 @@
     notifStatusPill: document.getElementById('notif-status-pill'),
     notifEnableBtn: document.getElementById('notif-enable-btn'),
     notifTestBtn: document.getElementById('notif-test-btn'),
+    lifeResetAvailabilityBtn: document.getElementById('life-reset-availability-btn'),
     notifHintText: document.getElementById('notif-hint-text'),
     voicesCount: document.getElementById('voices-count'),
     voicesListBox: document.getElementById('voices-list-box'),
@@ -477,19 +503,34 @@
     modal.classList.add('hidden');
   }
 
+  const MAX_SAFE_DATE_MS = 8640000000000000;
+
   function resolveMsgEpochMs(msgOrTs) {
     if (window.PaulineContext && typeof window.PaulineContext.resolveMessageEpochMs === 'function') {
       return window.PaulineContext.resolveMessageEpochMs(msgOrTs);
     }
-    if (msgOrTs === null || msgOrTs === undefined || msgOrTs === '') return null;
+    if (
+      msgOrTs === null ||
+      msgOrTs === undefined ||
+      msgOrTs === '' ||
+      typeof msgOrTs === 'boolean'
+    ) {
+      return null;
+    }
+    if (msgOrTs instanceof Date) {
+      const ms = msgOrTs.getTime();
+      return Number.isFinite(ms) && ms > 0 && ms <= MAX_SAFE_DATE_MS ? ms : null;
+    }
     if (typeof msgOrTs === 'number') {
-      return Number.isFinite(msgOrTs) && msgOrTs > 0 ? msgOrTs : null;
+      return Number.isFinite(msgOrTs) && msgOrTs > 0 && msgOrTs <= MAX_SAFE_DATE_MS
+        ? msgOrTs
+        : null;
     }
     if (typeof msgOrTs === 'string') {
       const n = Number(msgOrTs);
-      if (Number.isFinite(n) && n > 0) return n;
+      if (Number.isFinite(n) && n > 0 && n <= MAX_SAFE_DATE_MS) return n;
       const d = Date.parse(msgOrTs);
-      return Number.isFinite(d) && d > 0 ? d : null;
+      return Number.isFinite(d) && d > 0 && d <= MAX_SAFE_DATE_MS ? d : null;
     }
     if (typeof msgOrTs === 'object') {
       return (
@@ -520,26 +561,34 @@
     }
     const ms = resolveMsgEpochMs(msgOrTs);
     if (ms === null) return '';
-    return new Intl.DateTimeFormat('fr-FR', {
-      timeZone: 'Europe/Paris',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).format(new Date(ms));
+    try {
+      return new Intl.DateTimeFormat('fr-FR', {
+        timeZone: 'Europe/Paris',
+        hour: '2-digit',
+        minute: '2-digit',
+        hourCycle: 'h23',
+      }).format(new Date(ms));
+    } catch {
+      return '';
+    }
   }
 
   function getMsgParisIsoDate(msgOrTs) {
     const ms = resolveMsgEpochMs(msgOrTs);
     if (ms === null) return '';
-    if (window.PaulineContext && typeof window.PaulineContext.getParisParts === 'function') {
-      return window.PaulineContext.getParisParts(new Date(ms)).isoDate;
+    try {
+      if (window.PaulineContext && typeof window.PaulineContext.getParisParts === 'function') {
+        return window.PaulineContext.getParisParts(new Date(ms)).isoDate;
+      }
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Paris',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date(ms));
+    } catch {
+      return '';
     }
-    return new Intl.DateTimeFormat('en-CA', {
-      timeZone: 'Europe/Paris',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-    }).format(new Date(ms));
   }
 
   function formatDateSeparatorLabel(msgOrTs) {
@@ -548,24 +597,29 @@
     }
     const ms = resolveMsgEpochMs(msgOrTs);
     if (ms === null) return '';
-    const d = new Date(ms);
-    const weekday = new Intl.DateTimeFormat('fr-FR', {
-      weekday: 'long',
-      timeZone: 'Europe/Paris',
-    }).format(d);
-    const dayNum = Number(
-      new Intl.DateTimeFormat('fr-FR', {
-        day: 'numeric',
+    try {
+      const d = new Date(ms);
+      if (Number.isNaN(d.getTime())) return '';
+      const weekday = new Intl.DateTimeFormat('fr-FR', {
+        weekday: 'long',
         timeZone: 'Europe/Paris',
-      }).format(d)
-    );
-    const monthLong = new Intl.DateTimeFormat('fr-FR', {
-      month: 'long',
-      timeZone: 'Europe/Paris',
-    }).format(d);
-    const capWeekday = weekday ? weekday.charAt(0).toUpperCase() + weekday.slice(1) : '';
-    const dayLabel = dayNum === 1 ? '1er' : String(dayNum);
-    return [capWeekday, dayLabel, monthLong].filter(Boolean).join(' ');
+      }).format(d);
+      const dayNum = Number(
+        new Intl.DateTimeFormat('fr-FR', {
+          day: 'numeric',
+          timeZone: 'Europe/Paris',
+        }).format(d)
+      );
+      const monthLong = new Intl.DateTimeFormat('fr-FR', {
+        month: 'long',
+        timeZone: 'Europe/Paris',
+      }).format(d);
+      const capWeekday = weekday ? weekday.charAt(0).toUpperCase() + weekday.slice(1) : '';
+      const dayLabel = dayNum === 1 ? '1er' : String(dayNum);
+      return [capWeekday, dayLabel, monthLong].filter(Boolean).join(' ');
+    } catch {
+      return '';
+    }
   }
 
   function normalizeStoredMessages() {
@@ -770,7 +824,14 @@
       timeEl.className = 'msg-time';
       const msgMs = resolveMsgEpochMs(options.createdAt);
       if (msgMs !== null) {
-        timeEl.dateTime = new Date(msgMs).toISOString();
+        try {
+          const safeDate = new Date(msgMs);
+          if (!Number.isNaN(safeDate.getTime())) {
+            timeEl.dateTime = safeDate.toISOString();
+          }
+        } catch {
+          // ignore corrupted date
+        }
       }
       timeEl.textContent = timeLabel;
       col.appendChild(timeEl);
@@ -2742,17 +2803,24 @@
     let diagRecorded = false;
     const nowDate = new Date();
     const activeSpec = getActivePiperVoiceSpec();
+    let diagTimeLabel = '';
+    try {
+      diagTimeLabel = new Intl.DateTimeFormat('fr-FR', {
+        timeZone: 'Europe/Paris',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      }).format(nowDate);
+    } catch {
+      diagTimeLabel = '';
+    }
     const diagRun = {
       runId,
       voiceId: activeSpec.id,
       sampleRate: state.piper.sampleRate || activeSpec.sampleRate,
       testLabel: options.testLabel ? String(options.testLabel) : '',
-      timeLabel:
-        String(nowDate.getHours()).padStart(2, '0') +
-        ':' +
-        String(nowDate.getMinutes()).padStart(2, '0') +
-        ':' +
-        String(nowDate.getSeconds()).padStart(2, '0'),
+      timeLabel: diagTimeLabel,
       emotion: String(options.emotion || 'neutre'),
       workerWasReadyBeforeRun,
       workerEnsureMs: 0,
@@ -3411,6 +3479,9 @@
       state.paulineLife && Array.isArray(state.paulineLife.pendingMessages)
         ? state.paulineLife.pendingMessages.length
         : 0;
+    const hasManualOverride = Boolean(
+      state.paulineLife && state.paulineLife.manualAvailability
+    );
 
     if (els.voiceModeBtn) {
       els.voiceModeBtn.classList.toggle('call-blocked', !avail.canCall);
@@ -3434,6 +3505,13 @@
       }
     }
 
+    if (els.lifeUnlockBtn) {
+      els.lifeUnlockBtn.classList.toggle(
+        'hidden',
+        !(avail.state === 'unavailable' && hasManualOverride)
+      );
+    }
+
     if (!els.lifeAvailabilityBanner || !els.lifeAvailabilityBannerText) return;
 
     els.lifeAvailabilityBanner.classList.remove('is-sleeping', 'is-unavailable', 'is-busy');
@@ -3442,7 +3520,7 @@
       els.lifeAvailabilityBanner.classList.add('is-sleeping');
       els.lifeAvailabilityBannerText.textContent =
         'Mode sommeil (00 h 00 – 05 h 00) : le téléphone de Pauline est éteint. Messages et appels reprennent après 5 h.';
-    } else if (avail.state === 'unavailable' || pendingCount > 0) {
+    } else if (avail.state === 'unavailable') {
       els.lifeAvailabilityBanner.classList.remove('hidden');
       els.lifeAvailabilityBanner.classList.add('is-unavailable');
       els.lifeAvailabilityBannerText.textContent =
@@ -3455,10 +3533,47 @@
       els.lifeAvailabilityBanner.classList.remove('hidden');
       els.lifeAvailabilityBanner.classList.add('is-busy');
       els.lifeAvailabilityBannerText.textContent =
-        avail.phaseLabel + ' · petits SMS possibles, appels bloqués pour l’instant.';
+        pendingCount > 0
+          ? avail.phaseLabel +
+            ' · reprise de ' +
+            pendingCount +
+            ' message(s) en attente en cours.'
+          : avail.phaseLabel + ' · petits SMS possibles, appels bloqués pour l’instant.';
+    } else if (pendingCount > 0) {
+      els.lifeAvailabilityBanner.classList.remove('hidden');
+      els.lifeAvailabilityBanner.classList.add('is-busy');
+      els.lifeAvailabilityBannerText.textContent =
+        'Pauline est disponible · reprise de ' + pendingCount + ' message(s) en attente…';
     } else {
       els.lifeAvailabilityBanner.classList.add('hidden');
       els.lifeAvailabilityBannerText.textContent = '';
+    }
+  }
+
+  function unlockManualAvailabilityFallback() {
+    if (!state.paulineLife) return;
+    if (window.PaulineLife && typeof window.PaulineLife.clearManualAvailability === 'function') {
+      const res = window.PaulineLife.clearManualAvailability(state.paulineLife, Date.now());
+      state.paulineLife = res.lifeState;
+      saveJson(STORAGE_KEYS.life, state.paulineLife);
+    } else {
+      state.paulineLife.manualAvailability = null;
+      saveJson(STORAGE_KEYS.life, state.paulineLife);
+    }
+    hideError();
+    syncPaulineLifeAndNotify({ suppressNotification: true });
+    const avail = getEffectiveAvailability();
+    if (els.memoryNotice && els.memoryNoticeText) {
+      if (avail.state === 'sleeping') {
+        els.memoryNoticeText.textContent =
+          'Verrouillage manuel retiré · mode sommeil actif (00 h – 05 h).';
+      } else if (avail.phaseId === 'in_service') {
+        els.memoryNoticeText.textContent =
+          'Verrouillage manuel retiré · mission intérim en cours conservée.';
+      } else {
+        els.memoryNoticeText.textContent = 'Disponibilité de Pauline réinitialisée.';
+      }
+      els.memoryNotice.classList.remove('hidden');
     }
   }
 
@@ -4639,6 +4754,17 @@
       });
     }
 
+    if (els.lifeUnlockBtn) {
+      els.lifeUnlockBtn.addEventListener('click', unlockManualAvailabilityFallback);
+    }
+
+    if (els.lifeResetAvailabilityBtn) {
+      els.lifeResetAvailabilityBtn.addEventListener('click', () => {
+        unlockManualAvailabilityFallback();
+        closeModal(els.settingsModal);
+      });
+    }
+
     els.addMemoryBtn.addEventListener('click', () => openMemoryDialog(null));
 
     els.settingsForm.addEventListener('keydown', (event) => {
@@ -4755,25 +4881,51 @@
   }
 
   function init() {
-    migrateSettings();
-    normalizeStoredMessages();
-    updateInstallButtons();
-    updateConnectivityBanner();
-    updateApiKeyBanner();
-    updateVoiceButtonUI();
-    updateMicButtonUI();
-    updateStatusLine();
-    updateSendButtonState();
-    renderMessages();
-    renderMemories();
-    logAndRenderVoices();
-    updatePiperUI();
-    updateNotificationSettingsUI();
-    refreshPiperStoredStatus();
-    refreshWeatherIfNeeded();
-    syncPaulineLifeAndNotify({ suppressNotification: false });
-    setInterval(() => refreshWeatherIfNeeded(), 60 * 60 * 1000);
-    setInterval(() => syncPaulineLifeAndNotify(), 30 * 1000);
+    const safeRun = (label, fn) => {
+      try {
+        fn();
+      } catch (err) {
+        console.warn('Initialisation partielle (' + label + ') :', err);
+      }
+    };
+
+    safeRun('migrateSettings', () => migrateSettings());
+    safeRun('normalizeStoredMessages', () => normalizeStoredMessages());
+    safeRun('ui', () => {
+      updateInstallButtons();
+      updateConnectivityBanner();
+      updateApiKeyBanner();
+      updateVoiceButtonUI();
+      updateMicButtonUI();
+      updateStatusLine();
+      updateSendButtonState();
+    });
+    safeRun('renderMessages', () => renderMessages());
+    safeRun('renderMemories', () => renderMemories());
+    safeRun('voices', () => {
+      logAndRenderVoices();
+      updatePiperUI();
+      updateNotificationSettingsUI();
+    });
+    safeRun('refreshPiperStoredStatus', () => refreshPiperStoredStatus());
+    safeRun('refreshWeatherIfNeeded', () => refreshWeatherIfNeeded());
+    safeRun('syncPaulineLifeAndNotify', () =>
+      syncPaulineLifeAndNotify({ suppressNotification: false })
+    );
+    setInterval(() => {
+      try {
+        refreshWeatherIfNeeded();
+      } catch {
+        // ignore timer failure
+      }
+    }, 60 * 60 * 1000);
+    setInterval(() => {
+      try {
+        syncPaulineLifeAndNotify();
+      } catch {
+        // ignore timer failure
+      }
+    }, 30 * 1000);
     bindEvents();
     if (window.PaulineVoiceMode && typeof window.PaulineVoiceMode.init === 'function') {
       window.PaulineVoiceMode.init({

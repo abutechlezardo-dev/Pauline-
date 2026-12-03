@@ -209,6 +209,38 @@
   }
 
   const PARIS_TIME_ZONE = 'Europe/Paris';
+  const MAX_DATE_MS = 8640000000000000;
+  const MAX_EVENT_OFFSET_MINUTES = 525600;
+
+  function isValidEpochMs(ms) {
+    return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 && ms <= MAX_DATE_MS;
+  }
+
+  function toSafeDate(dateInput) {
+    if (dateInput instanceof Date) {
+      const ms = dateInput.getTime();
+      return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? dateInput : new Date();
+    }
+    if (dateInput && typeof dateInput === 'object' && dateInput.nowMs !== undefined) {
+      return toSafeDate(dateInput.nowMs);
+    }
+    if (typeof dateInput === 'number') {
+      return Number.isFinite(dateInput) && dateInput !== 0 && Math.abs(dateInput) <= MAX_DATE_MS
+        ? new Date(dateInput)
+        : new Date();
+    }
+    if (typeof dateInput === 'string') {
+      const trimmed = dateInput.trim();
+      if (!trimmed) return new Date();
+      const asNum = Number(trimmed);
+      if (Number.isFinite(asNum)) {
+        return asNum !== 0 && Math.abs(asNum) <= MAX_DATE_MS ? new Date(asNum) : new Date();
+      }
+      const parsed = Date.parse(trimmed);
+      return Number.isFinite(parsed) && Math.abs(parsed) <= MAX_DATE_MS ? new Date(parsed) : new Date();
+    }
+    return new Date();
+  }
 
   function getDayPeriod(hour) {
     if (hour >= 5 && hour < 12) return 'matin';
@@ -219,7 +251,7 @@
   }
 
   function getParisParts(dateInput) {
-    const date = dateInput instanceof Date ? dateInput : new Date(Number(dateInput) || Date.now());
+    const date = toSafeDate(dateInput);
     const parts = new Intl.DateTimeFormat('en-GB', {
       timeZone: PARIS_TIME_ZONE,
       year: 'numeric',
@@ -286,7 +318,7 @@
   }
 
   function getParisUtcOffsetMinutes(dateInput) {
-    const date = dateInput instanceof Date ? dateInput : new Date(Number(dateInput) || Date.now());
+    const date = toSafeDate(dateInput);
     const p = getParisParts(date);
     const parisAsUtcMs = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
     const epochSecMs = Math.floor(date.getTime() / 1000) * 1000;
@@ -310,12 +342,16 @@
     const cleanTime = normalizeTimeHHMM(hhmm);
     if (!cleanTime) return null;
     const [y, m, d] = String(isoDate).trim().split('-').map(Number);
+    if (y < 1900 || y > 2500 || m < 1 || m > 12 || d < 1 || d > 31) return null;
     const [hh, mm] = cleanTime.split(':').map(Number);
     const wallUtcMs = Date.UTC(y, m - 1, d, hh, mm, 0);
+    if (!Number.isFinite(wallUtcMs) || Math.abs(wallUtcMs) > MAX_DATE_MS) return null;
     const offset1 = getParisUtcOffsetMinutes(new Date(wallUtcMs - 60 * 60000));
     const ts1 = wallUtcMs - offset1 * 60000;
+    if (!Number.isFinite(ts1) || Math.abs(ts1) > MAX_DATE_MS) return null;
     const offset2 = getParisUtcOffsetMinutes(new Date(ts1));
-    return wallUtcMs - offset2 * 60000;
+    const finalMs = wallUtcMs - offset2 * 60000;
+    return Number.isFinite(finalMs) && Math.abs(finalMs) <= MAX_DATE_MS ? finalMs : null;
   }
 
   function formatExactDurationFrench(ms) {
@@ -369,7 +405,7 @@
 
   function formatRelativeParisStamp(tsMs, refClockParts) {
     const num = Number(tsMs);
-    if (!Number.isFinite(num) || num <= 0) return '';
+    if (!isValidEpochMs(num)) return '';
     const msgParts = getParisParts(new Date(num));
     if (msgParts.isoDate === refClockParts.isoDate) {
       return "aujourd'hui à " + msgParts.timeStr;
@@ -392,17 +428,17 @@
   function resolveMessageEpochMs(msgOrTs) {
     if (msgOrTs === null || msgOrTs === undefined || msgOrTs === '') return null;
     if (typeof msgOrTs === 'number') {
-      return Number.isFinite(msgOrTs) && msgOrTs > 0 ? msgOrTs : null;
+      return isValidEpochMs(msgOrTs) ? msgOrTs : null;
     }
     if (msgOrTs instanceof Date) {
       const ms = msgOrTs.getTime();
-      return Number.isFinite(ms) && ms > 0 ? ms : null;
+      return isValidEpochMs(ms) ? ms : null;
     }
     if (typeof msgOrTs === 'string') {
       const asNum = Number(msgOrTs);
-      if (Number.isFinite(asNum) && asNum > 0) return asNum;
+      if (isValidEpochMs(asNum)) return asNum;
       const parsed = Date.parse(msgOrTs);
-      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+      return isValidEpochMs(parsed) ? parsed : null;
     }
     if (typeof msgOrTs === 'object') {
       const candidates = [
@@ -445,7 +481,7 @@
     const num = resolveMessageEpochMs(msgOrTs);
     if (num === null) return '';
     const p = getParisParts(new Date(num));
-    const refParts = getParisParts(nowInput instanceof Date ? nowInput : new Date(nowInput || Date.now()));
+    const refParts = getParisParts(toSafeDate(nowInput));
     const capitalizedWeekday = p.weekday
       ? p.weekday.charAt(0).toUpperCase() + p.weekday.slice(1)
       : '';
@@ -473,7 +509,7 @@
   }
 
   function getRealtimeClockContext(lastMessageCreatedAt, nowInput) {
-    const now = nowInput instanceof Date ? nowInput : new Date(nowInput || Date.now());
+    const now = toSafeDate(nowInput);
     const nowMs = now.getTime();
     const parts = getParisParts(now);
     const offsetMinutes = getParisUtcOffsetMinutes(now);
@@ -488,7 +524,7 @@
 
     const period = getDayPeriod(parts.hour);
     const lastMsNum = Number(lastMessageCreatedAt);
-    const hasValidLast = Number.isFinite(lastMsNum) && lastMsNum > 0 && nowMs >= lastMsNum;
+    const hasValidLast = isValidEpochMs(lastMsNum) && nowMs >= lastMsNum;
     const elapsedMs = hasValidLast ? nowMs - lastMsNum : null;
     const lastExchangeTimeStr = hasValidLast ? formatRelativeParisStamp(lastMsNum, parts) : '';
     const elapsedExactLabel = hasValidLast
@@ -1108,14 +1144,16 @@
       }
     }
 
-    if (result.offsetMinutes && result.offsetMinutes > 0) {
+    if (result.offsetMinutes && result.offsetMinutes > 0 && result.offsetMinutes <= MAX_EVENT_OFFSET_MINUTES) {
       const targetMs = nowMs + result.offsetMinutes * 60000;
-      const tp = getParisParts(new Date(targetMs));
-      result.scheduledAtMs = targetMs;
-      result.scheduledDate = tp.isoDate;
-      result.scheduledTime = tp.timeStr;
-      result.scheduledPeriod = getDayPeriod(tp.hour);
-      return result;
+      if (isValidEpochMs(targetMs)) {
+        const tp = getParisParts(new Date(targetMs));
+        result.scheduledAtMs = targetMs;
+        result.scheduledDate = tp.isoDate;
+        result.scheduledTime = tp.timeStr;
+        result.scheduledPeriod = getDayPeriod(tp.hour);
+        return result;
+      }
     }
 
     let baseIsoDate = '';
@@ -2022,6 +2060,10 @@
   }
 
   function formatChronologicalTimelineForPrompt(messages, userMessage, clock) {
+    const safeClock =
+      clock && typeof clock === 'object' && clock.isoDate
+        ? clock
+        : getRealtimeClockContext(null, clock);
     const recent = Array.isArray(messages) ? messages.slice(-24) : [];
     const lines = [];
     let prevValidMs = null;
@@ -2036,7 +2078,7 @@
 
       if (msgMs !== null) {
         const msgParts = getParisParts(new Date(msgMs));
-        const stamp = formatRelativeParisStamp(msgMs, clock);
+        const stamp = formatRelativeParisStamp(msgMs, safeClock);
         let intervalNote = '';
         if (prevValidMs !== null && msgMs >= prevValidMs) {
           const deltaMs = msgMs - prevValidMs;
@@ -2072,8 +2114,8 @@
       const clippedCurrent =
         cleanCurrent.length > 240 ? cleanCurrent.slice(0, 237) + '…' : cleanCurrent;
       let currentInterval = '';
-      if (prevValidMs !== null && clock.nowMs >= prevValidMs) {
-        const deltaNow = clock.nowMs - prevValidMs;
+      if (prevValidMs !== null && safeClock.nowMs >= prevValidMs) {
+        const deltaNow = safeClock.nowMs - prevValidMs;
         currentInterval =
           deltaNow < 60000
             ? ' (+moins d’1 min depuis le message précédent)'
@@ -2081,11 +2123,11 @@
       }
       lines.push(
         '- [MAINTENANT · ' +
-          clock.isoDate +
+          safeClock.isoDate +
           ' · ' +
-          clock.timeStr +
+          safeClock.timeStr +
           ' ' +
-          clock.timeZone +
+          safeClock.timeZone +
           currentInterval +
           '] Compagnon (nouveau message) : ' +
           JSON.stringify(clippedCurrent)
@@ -2702,7 +2744,7 @@
           label: lbl,
           status: stStatus,
           confirmedAt:
-            (stStatus === 'done' || stStatus === 'in_progress') && Number.isFinite(Number(st.confirmedAt))
+            (stStatus === 'done' || stStatus === 'in_progress') && isValidEpochMs(Number(st.confirmedAt))
               ? Number(st.confirmedAt)
               : null,
         });
@@ -2718,8 +2760,14 @@
         scheduledDate: ev.scheduledDate ? String(ev.scheduledDate).trim().slice(0, 40) : '',
         scheduledTime: ev.scheduledTime ? String(ev.scheduledTime).trim().slice(0, 10) : '',
         scheduledPeriod: ev.scheduledPeriod ? String(ev.scheduledPeriod).trim().slice(0, 30) : '',
-        scheduledAtMs: Number.isFinite(Number(ev.scheduledAtMs)) && Number(ev.scheduledAtMs) > 0 ? Number(ev.scheduledAtMs) : null,
-        lastConfirmedAt: Number.isFinite(Number(ev.lastConfirmedAt)) && Number(ev.lastConfirmedAt) > 0 ? Number(ev.lastConfirmedAt) : Number(ev.updatedAt || ev.createdAt || 0) || null,
+        scheduledAtMs: isValidEpochMs(Number(ev.scheduledAtMs)) ? Number(ev.scheduledAtMs) : null,
+        lastConfirmedAt: isValidEpochMs(Number(ev.lastConfirmedAt))
+          ? Number(ev.lastConfirmedAt)
+          : isValidEpochMs(Number(ev.updatedAt))
+            ? Number(ev.updatedAt)
+            : isValidEpochMs(Number(ev.createdAt))
+              ? Number(ev.createdAt)
+              : null,
         lastConfirmedNote: ev.lastConfirmedNote ? String(ev.lastConfirmedNote).trim().slice(0, 200) : '',
         details: ev.details ? String(ev.details).trim().slice(0, 500) : '',
         outcome: ev.outcome ? String(ev.outcome).trim().slice(0, 500) : '',
@@ -2835,14 +2883,18 @@
         upd.offsetMinutes !== undefined &&
         upd.offsetMinutes !== '' &&
         Number.isFinite(offsetNum) &&
-        offsetNum > 0
+        offsetNum > 0 &&
+        offsetNum <= MAX_EVENT_OFFSET_MINUTES
       ) {
-        scheduledAtMs = nowMs + Math.round(offsetNum * 60000);
-        const targetParts = getParisParts(new Date(scheduledAtMs));
-        scheduledDate = targetParts.isoDate;
-        scheduledTime = targetParts.timeStr;
-        if (!scheduledPeriod) {
-          scheduledPeriod = getDayPeriod(targetParts.hour);
+        const candidateMs = nowMs + Math.round(offsetNum * 60000);
+        if (isValidEpochMs(candidateMs)) {
+          scheduledAtMs = candidateMs;
+          const targetParts = getParisParts(new Date(scheduledAtMs));
+          scheduledDate = targetParts.isoDate;
+          scheduledTime = targetParts.timeStr;
+          if (!scheduledPeriod) {
+            scheduledPeriod = getDayPeriod(targetParts.hour);
+          }
         }
       } else if (
         (upd.status === 'cancelled' || upd.status === 'postponed') &&

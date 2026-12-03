@@ -8,6 +8,8 @@
 
   const DEFAULT_MANUAL_BUSY_MINUTES = 60;
   const DEFAULT_MANUAL_UNAVAILABLE_MINUTES = 90;
+  const MAX_DATE_MS = 8640000000000000;
+  const MAX_EXPLICIT_OVERRIDE_MINUTES = 720;
 
   const VALID_AVAILABILITY_STATES = new Set([
     'available',
@@ -77,12 +79,42 @@
     return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
   }
 
+  function isSafeEpochMs(value) {
+    if (value === null || value === undefined || value === '' || typeof value === 'boolean') {
+      return false;
+    }
+    if (typeof value === 'object') return false;
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 && n <= MAX_DATE_MS;
+  }
+
+  function toSafeDate(input) {
+    if (input instanceof Date) {
+      const ms = input.getTime();
+      return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? input : new Date(Date.now());
+    }
+    if (input && typeof input === 'object' && isSafeEpochMs(input.nowMs)) {
+      return new Date(Number(input.nowMs));
+    }
+    if (isSafeEpochMs(input)) {
+      return new Date(Number(input));
+    }
+    if (typeof input === 'string' && input.trim()) {
+      const parsed = Date.parse(input.trim());
+      if (Number.isFinite(parsed) && Math.abs(parsed) <= MAX_DATE_MS) {
+        return new Date(parsed);
+      }
+    }
+    return new Date(Date.now());
+  }
+
   function getParisParts(nowInput) {
+    const safeDate = toSafeDate(nowInput);
     const ctx = getContextHelper();
     if (ctx && typeof ctx.getParisParts === 'function') {
-      return ctx.getParisParts(nowInput);
+      return ctx.getParisParts(safeDate);
     }
-    const date = nowInput instanceof Date ? nowInput : new Date(Number(nowInput) || Date.now());
+    const date = safeDate;
     const parts = new Intl.DateTimeFormat('en-GB', {
       timeZone: 'Europe/Paris',
       year: 'numeric',
@@ -119,7 +151,7 @@
   }
 
   function getParisUtcOffsetMinutes(dateInput) {
-    const date = dateInput instanceof Date ? dateInput : new Date(Number(dateInput) || Date.now());
+    const date = toSafeDate(dateInput);
     const p = getParisParts(date);
     const parisAsUtcMs = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
     const epochSecMs = Math.floor(date.getTime() / 1000) * 1000;
@@ -136,23 +168,36 @@
     if (!cleanTime) return null;
     const [y, m, d] = String(isoDate).trim().split('-').map(Number);
     const [hh, mm] = cleanTime.split(':').map(Number);
+    if (!Number.isFinite(y) || y < 1970 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) {
+      return null;
+    }
     const wallUtcMs = Date.UTC(y, m - 1, d, hh, mm, 0);
+    if (!Number.isFinite(wallUtcMs) || Math.abs(wallUtcMs) > MAX_DATE_MS) return null;
     const offset1 = getParisUtcOffsetMinutes(new Date(wallUtcMs - 60 * 60000));
     const ts1 = wallUtcMs - offset1 * 60000;
     const offset2 = getParisUtcOffsetMinutes(new Date(ts1));
-    return wallUtcMs - offset2 * 60000;
+    const result = wallUtcMs - offset2 * 60000;
+    return Number.isFinite(result) && Math.abs(result) <= MAX_DATE_MS ? result : null;
   }
 
   function resolveNowMs(nowInput) {
     if (nowInput instanceof Date) {
       const ms = nowInput.getTime();
-      return Number.isFinite(ms) ? ms : Date.now();
+      return Number.isFinite(ms) && Math.abs(ms) <= MAX_DATE_MS ? ms : Date.now();
     }
-    if (nowInput && typeof nowInput === 'object' && Number.isFinite(Number(nowInput.nowMs))) {
+    if (nowInput && typeof nowInput === 'object' && isSafeEpochMs(nowInput.nowMs)) {
       return Number(nowInput.nowMs);
     }
-    const n = Number(nowInput);
-    return Number.isFinite(n) && n > 0 ? n : Date.now();
+    if (isSafeEpochMs(nowInput)) {
+      return Number(nowInput);
+    }
+    if (typeof nowInput === 'string' && nowInput.trim()) {
+      const parsed = Date.parse(nowInput.trim());
+      if (Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_DATE_MS) {
+        return parsed;
+      }
+    }
+    return Date.now();
   }
 
   /**
@@ -166,7 +211,7 @@
   function isBedtimeOnlyReason(reasonStr) {
     const norm = normalizeText(reasonStr);
     if (!norm) return false;
-    return /\b(?:me\s+coucher|vais\s+(?:me\s+)?coucher|aller\s+(?:au\s+lit|dormir)|vais\s+dormir|je\s+dors|dodo|bonne\s+nuit|m\s*endors|faire\s+dodo|extinction\s+des\s+feux|eteint?\s+(?:mon|le)\s+telephone\s+pour\s+(?:la\s+nuit|dormir))\b/i.test(
+    return /\b(?:me\s+coucher|vais\s+(?:me\s+)?coucher|aller\s+(?:au\s+lit|dormir)|vais\s+dormir|je\s+(?:file\s+|vais\s+)?dorm(?:s|ir)|au\s+lit|dodo|bonne\s+nuit|m\s*endors|faire\s+dodo|me\s+repose(?:r)?\s+(?:pour\s+la\s+nuit|ce\s+soir)|extinction\s+des\s+feux|mode\s+avion(?:\s+pour\s+(?:la\s+nuit|dormir))?|telephone\s+(?:eteint|coupe|en\s+mode\s+avion)|(?:eteint?|coupe|pose)\s+(?:mon|le|son)\s+telephone\s+pour\s+(?:la\s+nuit|dormir))\b/i.test(
       norm
     );
   }
@@ -200,36 +245,39 @@
 
   function shouldPurgeAutoBoundedManual(manual, nowMs, savedDateIso) {
     if (!manual || typeof manual !== 'object') return true;
-    const setAtMs =
-      Number.isFinite(Number(manual.setAtMs)) && Number(manual.setAtMs) > 0
-        ? Number(manual.setAtMs)
-        : 0;
-    const untilMs =
-      Number.isFinite(Number(manual.untilMs)) && Number(manual.untilMs) > 0
-        ? Number(manual.untilMs)
-        : null;
-    const explicitUntil = Boolean(manual.explicitUntil);
+    const setAtMs = isSafeEpochMs(manual.setAtMs) ? Number(manual.setAtMs) : 0;
+    const untilMs = isSafeEpochMs(manual.untilMs) ? Number(manual.untilMs) : null;
+    const explicitUntil = manual.explicitUntil === true;
 
-    if (isBedtimeOnlyReason(manual.reason) && !explicitUntil) {
+    if (isBedtimeOnlyReason(manual.reason)) {
       return true;
     }
 
     if (untilMs !== null && nowMs >= untilMs) {
       return true;
     }
+    if (untilMs === null && !setAtMs) {
+      return true;
+    }
+
+    const maxRemainingMs = MAX_EXPLICIT_OVERRIDE_MINUTES * 60000;
+    const hasReasonableExplicitUntil =
+      explicitUntil && untilMs !== null && untilMs - nowMs <= maxRemainingMs;
+
+    if (hasReasonableExplicitUntil) {
+      return false;
+    }
 
     const pNow = getParisParts(nowMs);
     const setDateIso = setAtMs > 0 ? getParisParts(setAtMs).isoDate : savedDateIso || '';
 
-    if (!explicitUntil) {
-      if (untilMs === null && !setAtMs) return true;
-      if (setDateIso && setDateIso !== pNow.isoDate) return true;
-      if (pNow.hour >= 5 && setAtMs > 0 && getParisParts(setAtMs).hour < 5) {
-        return true;
-      }
+    if (untilMs === null) return true;
+    if (setDateIso && setDateIso !== pNow.isoDate) return true;
+    if (pNow.hour >= 5 && setAtMs > 0 && getParisParts(setAtMs).hour < 5) {
+      return true;
     }
 
-    return untilMs === null && !setAtMs;
+    return false;
   }
 
   function inferVenueLabel(rawVenueOrText) {
@@ -258,14 +306,12 @@
     const status = VALID_MISSION_STATUSES.has(raw.status) ? raw.status : 'proposed';
     const startTime = normalizeTimeHHMM(raw.startTime) || defaults.startTime;
     const endTime = normalizeTimeHHMM(raw.endTime) || defaults.endTime;
-    const startMs =
-      Number.isFinite(Number(raw.startMs)) && Number(raw.startMs) > 0
-        ? Number(raw.startMs)
-        : parisDateTimeToEpochMs(dateIso, startTime);
-    const endMs =
-      Number.isFinite(Number(raw.endMs)) && Number(raw.endMs) > 0
-        ? Number(raw.endMs)
-        : parisDateTimeToEpochMs(dateIso, endTime);
+    const startMs = isSafeEpochMs(raw.startMs)
+      ? Number(raw.startMs)
+      : parisDateTimeToEpochMs(dateIso, startTime);
+    const endMs = isSafeEpochMs(raw.endMs)
+      ? Number(raw.endMs)
+      : parisDateTimeToEpochMs(dateIso, endTime);
 
     const inferred = inferVenueLabel(raw.venue || '');
     return {
@@ -279,19 +325,13 @@
       endTime,
       startMs,
       endMs,
-      proposedAtMs: Number.isFinite(Number(raw.proposedAtMs)) && Number(raw.proposedAtMs) > 0 ? Number(raw.proposedAtMs) : null,
-      acceptedAtMs: Number.isFinite(Number(raw.acceptedAtMs)) && Number(raw.acceptedAtMs) > 0 ? Number(raw.acceptedAtMs) : null,
-      confirmedStartedAtMs:
-        Number.isFinite(Number(raw.confirmedStartedAtMs)) && Number(raw.confirmedStartedAtMs) > 0
-          ? Number(raw.confirmedStartedAtMs)
-          : null,
-      confirmedEndedAtMs:
-        Number.isFinite(Number(raw.confirmedEndedAtMs)) && Number(raw.confirmedEndedAtMs) > 0
-          ? Number(raw.confirmedEndedAtMs)
-          : null,
+      proposedAtMs: isSafeEpochMs(raw.proposedAtMs) ? Number(raw.proposedAtMs) : null,
+      acceptedAtMs: isSafeEpochMs(raw.acceptedAtMs) ? Number(raw.acceptedAtMs) : null,
+      confirmedStartedAtMs: isSafeEpochMs(raw.confirmedStartedAtMs) ? Number(raw.confirmedStartedAtMs) : null,
+      confirmedEndedAtMs: isSafeEpochMs(raw.confirmedEndedAtMs) ? Number(raw.confirmedEndedAtMs) : null,
       canBriefSmsDuringService: raw.canBriefSmsDuringService !== false,
       notes: String(raw.notes || '').trim().slice(0, 220),
-      updatedAtMs: Number.isFinite(Number(raw.updatedAtMs)) ? Number(raw.updatedAtMs) : Date.now(),
+      updatedAtMs: isSafeEpochMs(raw.updatedAtMs) ? Number(raw.updatedAtMs) : Date.now(),
     };
   }
 
@@ -386,8 +426,12 @@
                   ? rawDayBrief.chosenActivity.status
                   : 'planned',
               basedOnWeather: String(rawDayBrief.chosenActivity.basedOnWeather || '').slice(0, 120),
-              startedAtMs: Number(rawDayBrief.chosenActivity.startedAtMs) || null,
-              completedAtMs: Number(rawDayBrief.chosenActivity.completedAtMs) || null,
+              startedAtMs: isSafeEpochMs(rawDayBrief.chosenActivity.startedAtMs)
+                ? Number(rawDayBrief.chosenActivity.startedAtMs)
+                : null,
+              completedAtMs: isSafeEpochMs(rawDayBrief.chosenActivity.completedAtMs)
+                ? Number(rawDayBrief.chosenActivity.completedAtMs)
+                : null,
             }
           : null,
       eveningMealDone: Boolean(rawDayBrief.eveningMealDone),
@@ -403,20 +447,13 @@
     if (raw.manualAvailability && typeof raw.manualAvailability === 'object') {
       const mState = raw.manualAvailability.state;
       if (mState === 'busy' || mState === 'unavailable' || mState === 'available') {
-        const rawUntilMs =
-          Number.isFinite(Number(raw.manualAvailability.untilMs)) &&
-          Number(raw.manualAvailability.untilMs) > 0
-            ? Number(raw.manualAvailability.untilMs)
-            : null;
-        const rawSetAtMs =
-          Number.isFinite(Number(raw.manualAvailability.setAtMs)) &&
-          Number(raw.manualAvailability.setAtMs) > 0
-            ? Number(raw.manualAvailability.setAtMs)
-            : 0;
-        const explicitUntil =
-          typeof raw.manualAvailability.explicitUntil === 'boolean'
-            ? raw.manualAvailability.explicitUntil
-            : Boolean(rawUntilMs);
+        const rawUntilMs = isSafeEpochMs(raw.manualAvailability.untilMs)
+          ? Number(raw.manualAvailability.untilMs)
+          : null;
+        const rawSetAtMs = isSafeEpochMs(raw.manualAvailability.setAtMs)
+          ? Number(raw.manualAvailability.setAtMs)
+          : 0;
+        const explicitUntil = raw.manualAvailability.explicitUntil === true;
         const reason = String(raw.manualAvailability.reason || '').trim().slice(0, 180);
 
         let effectiveUntilMs = rawUntilMs;
@@ -453,7 +490,7 @@
       .map((pm, idx) => ({
         id: String(pm.id || 'pending-' + idx).slice(0, 80),
         text: String(pm.text).trim().slice(0, 2000),
-        createdAtMs: Number(pm.createdAtMs) || nowMs,
+        createdAtMs: isSafeEpochMs(pm.createdAtMs) ? Number(pm.createdAtMs) : nowMs,
         reason: String(pm.reason || 'unavailable').slice(0, 40),
       }));
 
@@ -465,7 +502,7 @@
           ? rawNotif.permission
           : 'default',
       lastNotifiedTransitionKey: String(rawNotif.lastNotifiedTransitionKey || '').slice(0, 160),
-      lastNotifiedAtMs: Number(rawNotif.lastNotifiedAtMs) || 0,
+      lastNotifiedAtMs: isSafeEpochMs(rawNotif.lastNotifiedAtMs) ? Number(rawNotif.lastNotifiedAtMs) : 0,
       lastObservedState: VALID_AVAILABILITY_STATES.has(rawNotif.lastObservedState)
         ? rawNotif.lastObservedState
         : null,
@@ -479,7 +516,7 @@
       phaseId: String(rawAvail.phaseId || base.availability.phaseId).slice(0, 50),
       phaseLabel: String(rawAvail.phaseLabel || base.availability.phaseLabel).slice(0, 90),
       reason: String(rawAvail.reason || base.availability.reason).slice(0, 200),
-      updatedAtMs: Number(rawAvail.updatedAtMs) || nowMs,
+      updatedAtMs: isSafeEpochMs(rawAvail.updatedAtMs) ? Number(rawAvail.updatedAtMs) : nowMs,
       lastNonSleepingState:
         rawAvail.lastNonSleepingState === 'busy' ||
         rawAvail.lastNonSleepingState === 'unavailable' ||
@@ -621,14 +658,12 @@
         continue;
       }
 
-      const startMs =
-        Number.isFinite(Number(m.startMs)) && Number(m.startMs) > 0
-          ? Number(m.startMs)
-          : parisDateTimeToEpochMs(m.dateIso, m.startTime);
-      const endMs =
-        Number.isFinite(Number(m.endMs)) && Number(m.endMs) > 0
-          ? Number(m.endMs)
-          : parisDateTimeToEpochMs(m.dateIso, m.endTime);
+      const startMs = isSafeEpochMs(m.startMs)
+        ? Number(m.startMs)
+        : parisDateTimeToEpochMs(m.dateIso, m.startTime);
+      const endMs = isSafeEpochMs(m.endMs)
+        ? Number(m.endMs)
+        : parisDateTimeToEpochMs(m.dateIso, m.endTime);
 
       if (m.status === 'accepted' && startMs && endMs) {
         if (nowMs >= endMs) {
@@ -647,9 +682,12 @@
           justStartedMission = m;
           changed = true;
         }
-      } else if (m.status === 'in_service' && endMs && nowMs >= endMs) {
+      } else if (
+        m.status === 'in_service' &&
+        ((endMs && nowMs >= endMs) || (!endMs && m.dateIso && m.dateIso < p.isoDate))
+      ) {
         m.status = 'completed';
-        m.confirmedEndedAtMs = m.confirmedEndedAtMs || endMs;
+        m.confirmedEndedAtMs = m.confirmedEndedAtMs || endMs || nowMs;
         m.updatedAtMs = nowMs;
         justCompletedMission = m;
         changed = true;
@@ -1103,12 +1141,15 @@
           const targetState = act === 'set_unavailable' ? 'unavailable' : 'busy';
           const durMin = Number(ov.durationMinutes);
           const rawUntilMs = Number(ov.untilMs);
-          const hasExplicitUntilMs = Number.isFinite(rawUntilMs) && rawUntilMs > nowMs;
-          const hasExplicitDuration = Number.isFinite(durMin) && durMin > 0;
-          const explicitUntil = hasExplicitUntilMs || hasExplicitDuration;
-          const untilMs = hasExplicitUntilMs
+          const maxUntilMs = nowMs + MAX_EXPLICIT_OVERRIDE_MINUTES * 60000;
+          const hasValidExplicitUntilMs =
+            isSafeEpochMs(rawUntilMs) && rawUntilMs > nowMs && rawUntilMs <= maxUntilMs;
+          const hasValidExplicitDuration =
+            Number.isFinite(durMin) && durMin > 0 && durMin <= MAX_EXPLICIT_OVERRIDE_MINUTES;
+          const explicitUntil = hasValidExplicitUntilMs || hasValidExplicitDuration;
+          const untilMs = hasValidExplicitUntilMs
             ? rawUntilMs
-            : hasExplicitDuration
+            : hasValidExplicitDuration
               ? nowMs + Math.round(durMin * 60000)
               : computeBoundedManualUntilMs(nowMs, targetState);
 
@@ -1303,7 +1344,8 @@
         '- Messages reçus pendant son indisponibilité à reprendre maintenant avec naturel :'
       );
       life.pendingMessages.forEach((pm) => {
-        const tp = getParisParts(pm.createdAtMs);
+        const safePmMs = isSafeEpochMs(pm && pm.createdAtMs) ? Number(pm.createdAtMs) : nowMs;
+        const tp = getParisParts(safePmMs);
         lines.push('  • [' + tp.timeStr + '] « ' + pm.text + ' »');
       });
     }
@@ -1318,17 +1360,32 @@
     return lines.join('\n');
   }
 
+  function clearManualAvailability(lifeStateInput, nowInput) {
+    const nowMs = resolveNowMs(nowInput);
+    const lifeState = sanitizePersistedLifeState(lifeStateInput, nowMs);
+    const hadManual = Boolean(lifeState.manualAvailability);
+    lifeState.manualAvailability = null;
+    const synced = syncLifeState(lifeState, { now: nowMs });
+    return {
+      ...synced,
+      clearedManual: hadManual,
+    };
+  }
+
   const exported = {
     STORAGE_KEY,
     AVAILABILITY_NOTIFICATION_TITLE,
     AVAILABILITY_NOTIFICATION_BODY,
     MISSION_SLOT_DEFAULTS,
+    isSafeEpochMs,
+    toSafeDate,
     isSleepWindow,
     inferVenueLabel,
     createEmptyLifeState,
     sanitizePersistedLifeState,
     selectCoherentDailyActivity,
     syncLifeState,
+    clearManualAvailability,
     markNotificationDelivered,
     proposeOrUpdateMission,
     applyLifeExtractionUpdates,

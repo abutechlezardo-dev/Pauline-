@@ -493,7 +493,7 @@ test('14. Persistance au redémarrage, extraction PaulineContext et protection s
   assert.equal(fs.statSync(path.join(PWA_DIR, 'pauline-voice-mode.js')).size, 46314);
 
   const swSource = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v32';"));
+  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v33';"));
   assert.ok(swSource.includes('./pauline-life.js'));
   assert.ok(swSource.includes("addEventListener('notificationclick'"));
 
@@ -708,7 +708,14 @@ test('17. V32 Exception explicite valide dépassant minuit et vraie mission mati
   assert.equal(duringBakery.lifeState.availability.canCall, false);
 });
 
-test('18. V32 App.js intégration : reprise des messages en attente dès canSms=true (y compris busy 05h00-05h29), blocage sommeil et appels', async () => {
+function createAppTestHarness({
+  nowIso,
+  nowHHMM,
+  initialLife,
+  initialMessages,
+  initialEvents,
+  failGemini = false,
+}) {
   const appCode = fs.readFileSync(path.join(PWA_DIR, 'app.js'), 'utf8');
   const contextCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-context.js'), 'utf8');
   const lifeCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-life.js'), 'utf8');
@@ -791,32 +798,40 @@ test('18. V32 App.js intégration : reprise des messages en attente dès canSms=
     return el;
   }
 
-  function createAppHarness({ nowIso, nowHHMM, initialLife, failGemini = false }) {
-    let currentNowMs = parisTime(nowIso, nowHHMM).getTime();
-    const RealDate = Date;
-    function MockDate(...args) {
-      if (!(this instanceof MockDate)) {
-        return args.length === 0 ? new RealDate(currentNowMs).toString() : RealDate(...args);
-      }
-      if (args.length === 0) return new RealDate(currentNowMs);
-      return new RealDate(...args);
+  let currentNowMs = parisTime(nowIso, nowHHMM).getTime();
+  const RealDate = Date;
+  function MockDate(...args) {
+    if (!(this instanceof MockDate)) {
+      return args.length === 0 ? new RealDate(currentNowMs).toString() : RealDate(...args);
     }
-    MockDate.now = () => currentNowMs;
-    MockDate.UTC = RealDate.UTC;
-    MockDate.parse = RealDate.parse;
-    MockDate.prototype = RealDate.prototype;
+    if (args.length === 0) return new RealDate(currentNowMs);
+    return new RealDate(...args);
+  }
+  MockDate.now = () => currentNowMs;
+  MockDate.UTC = RealDate.UTC;
+  MockDate.parse = RealDate.parse;
+  MockDate.prototype = RealDate.prototype;
 
-    const storageMap = new Map();
-    storageMap.set('pauline_pwa_settings_v1', JSON.stringify({ apiKey: 'test-key', userName: 'Marc', voiceEnabled: false }));
-    if (initialLife) {
-      storageMap.set('pauline_pwa_life_v1', JSON.stringify(initialLife));
-    }
+  const storageMap = new Map();
+  storageMap.set(
+    'pauline_pwa_settings_v1',
+    JSON.stringify({ apiKey: 'test-key', userName: 'Marc', voiceEnabled: false })
+  );
+  if (initialLife !== undefined) {
+    storageMap.set('pauline_pwa_life_v1', JSON.stringify(initialLife));
+  }
+  if (initialMessages !== undefined) {
+    storageMap.set('pauline_pwa_messages_v1', JSON.stringify(initialMessages));
+  }
+  if (initialEvents !== undefined) {
+    storageMap.set('pauline_pwa_events_v1', JSON.stringify(initialEvents));
+  }
 
-    const domMap = new Map();
-    const getEl = (id) => {
-      if (!domMap.has(id)) domMap.set(id, makeDomEl(id));
-      return domMap.get(id);
-    };
+  const domMap = new Map();
+  const getEl = (id) => {
+    if (!domMap.has(id)) domMap.set(id, makeDomEl(id));
+    return domMap.get(id);
+  };
 
     const geminiCalls = [];
     const notificationsSent = [];
@@ -932,28 +947,29 @@ test('18. V32 App.js intégration : reprise des messages en attente dès canSms=
     vm.runInContext(speechCode, ctx, { filename: 'pwa/pauline-speech.js' });
     vm.runInContext(appCode, ctx, { filename: 'pwa/app.js' });
 
-    return {
-      dom: getEl,
-      storageMap,
-      geminiCalls,
-      notificationsSent,
-      intervalCbs,
-      setNow: (iso, hhmm) => {
-        currentNowMs = parisTime(iso, hhmm).getTime();
-      },
-      setFailGemini: (v) => {
-        failGemini = v;
-      },
-      getLife: () => JSON.parse(storageMap.get('pauline_pwa_life_v1') || 'null'),
-      getMessages: () => JSON.parse(storageMap.get('pauline_pwa_messages_v1') || '[]'),
-    };
-  }
+  return {
+    dom: getEl,
+    storageMap,
+    geminiCalls,
+    notificationsSent,
+    intervalCbs,
+    setNow: (iso, hhmm) => {
+      currentNowMs = parisTime(iso, hhmm).getTime();
+    },
+    setFailGemini: (v) => {
+      failGemini = v;
+    },
+    getLife: () => JSON.parse(storageMap.get('pauline_pwa_life_v1') || 'null'),
+    getMessages: () => JSON.parse(storageMap.get('pauline_pwa_messages_v1') || '[]'),
+  };
+}
 
+test('18. V32 App.js intégration : reprise des messages en attente dès canSms=true (y compris busy 05h00-05h29), blocage sommeil et appels', async () => {
   const dec2 = '2026-12-02';
   const dec3 = '2026-12-03';
 
   // 1) À 04:59 (sleeping) : envoi SMS bloqué, appel bloqué, 0 requête Gemini
-  const sleepHarness = createAppHarness({ nowIso: dec3, nowHHMM: '04:59' });
+  const sleepHarness = createAppTestHarness({ nowIso: dec3, nowHHMM: '04:59' });
   await new Promise((r) => setTimeout(r, 25));
   sleepHarness.dom('chat-input').value = 'Tu dors ?';
   sleepHarness.dom('chat-form').dispatch('submit');
@@ -983,7 +999,7 @@ test('18. V32 App.js intégration : reprise des messages en attente dès canSms=
     notifications: { enabled: true, permission: 'granted', lastObservedState: 'sleeping', lastNotifiedTransitionKey: '' },
   };
 
-  const retryHarness = createAppHarness({
+  const retryHarness = createAppTestHarness({
     nowIso: dec3,
     nowHHMM: '05:15',
     initialLife: queuedSeed,
@@ -1016,5 +1032,318 @@ test('18. V32 App.js intégration : reprise des messages en attente dès canSms=
   assert.equal(retryHarness.getLife().availability.state, 'available');
   assert.equal(retryHarness.getLife().availability.canCall, true);
   assert.equal(retryHarness.dom('voice-mode-btn').classList.contains('call-blocked'), false);
+});
+
+test('19. V33 Transitions minuit/05h/05h30, migration V31 avec untilMs nocturne, garde-fou Gemini et préservation des missions', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  const dec2 = '2026-12-02';
+  const dec3 = '2026-12-03';
+
+  // Transition continue 23:59 -> 00:00 -> 04:59 -> 05:00 -> 05:29 -> 05:30
+  let life = PaulineLife.createEmptyLifeState(parisTime(dec2, '23:59'));
+  life = PaulineLife.syncLifeState(life, { now: parisTime(dec2, '23:59') }).lifeState;
+  assert.equal(life.availability.state, 'available');
+  assert.equal(life.availability.canSms, true);
+  assert.equal(life.availability.canCall, true);
+
+  life = PaulineLife.syncLifeState(life, { now: parisTime(dec3, '00:00') }).lifeState;
+  assert.equal(life.availability.state, 'sleeping');
+  assert.equal(life.availability.canSms, false);
+  assert.equal(life.availability.canCall, false);
+
+  life = PaulineLife.syncLifeState(life, { now: parisTime(dec3, '04:59') }).lifeState;
+  assert.equal(life.availability.state, 'sleeping');
+  assert.equal(life.availability.canSms, false);
+
+  life = PaulineLife.syncLifeState(life, { now: parisTime(dec3, '05:00') }).lifeState;
+  assert.equal(life.availability.state, 'busy');
+  assert.equal(life.availability.canSms, true);
+  assert.equal(life.availability.canCall, false);
+
+  life = PaulineLife.syncLifeState(life, { now: parisTime(dec3, '05:29') }).lifeState;
+  assert.equal(life.availability.state, 'busy');
+  assert.equal(life.availability.canSms, true);
+  assert.equal(life.availability.canCall, false);
+
+  life = PaulineLife.syncLifeState(life, { now: parisTime(dec3, '05:30') }).lifeState;
+  assert.equal(life.availability.state, 'available');
+  assert.equal(life.availability.canSms, true);
+  assert.equal(life.availability.canCall, true);
+
+  // Migration V31 : ancienne entrée avec untilMs renseigné (sans explicitUntil boolean) + mission acceptée aujourd'hui
+  const legacyV31WithUntil = {
+    version: 1,
+    dateIso: dec2,
+    missions: [
+      {
+        id: 'm-legit',
+        dateIso: dec3,
+        slot: 'lunch',
+        venue: 'Flunch',
+        status: 'accepted',
+        startTime: '11:00',
+        endTime: '15:00',
+      },
+    ],
+    manualAvailability: {
+      state: 'unavailable',
+      canSms: false,
+      canCall: false,
+      reason: 'Pas de téléphone ce soir',
+      untilMs: parisTime(dec3, '12:00').getTime(),
+      setAtMs: parisTime(dec2, '22:00').getTime(),
+    },
+    pendingMessages: [
+      { id: 'pm-v31', text: 'Bonne nuit', createdAtMs: parisTime(dec2, '22:10').getTime(), reason: 'unavailable' },
+    ],
+  };
+
+  const migratedAt0544 = PaulineLife.syncLifeState(legacyV31WithUntil, {
+    now: parisTime(dec3, '05:44'),
+  }).lifeState;
+  assert.equal(migratedAt0544.manualAvailability, null);
+  assert.equal(migratedAt0544.availability.state, 'available');
+  assert.equal(migratedAt0544.availability.canSms, true);
+  assert.equal(migratedAt0544.availability.canCall, true);
+  assert.equal(migratedAt0544.missions.length, 1);
+  assert.equal(migratedAt0544.missions[0].status, 'accepted');
+
+  // Garde-fou Gemini : une durée démesurée (999999 min) ne doit jamais créer un blocage multi-jours
+  let guardedLife = PaulineLife.createEmptyLifeState(parisTime(dec3, '10:00'));
+  PaulineLife.applyLifeExtractionUpdates(
+    {
+      availabilityOverride: {
+        action: 'set_unavailable',
+        reason: 'Rendez-vous',
+        durationMinutes: 999999,
+      },
+    },
+    guardedLife,
+    parisTime(dec3, '10:00')
+  );
+  assert.equal(guardedLife.manualAvailability.explicitUntil, false);
+  const nextDay0500 = PaulineLife.syncLifeState(guardedLife, {
+    now: parisTime('2026-12-04', '05:00'),
+  }).lifeState;
+  assert.equal(nextDay0500.manualAvailability, null);
+  assert.equal(nextDay0500.availability.state, 'busy');
+
+  // clearManualAvailability retire le verrouillage manuel sans toucher aux missions acceptées
+  const cleared = PaulineLife.clearManualAvailability(
+    {
+      ...migratedAt0544,
+      manualAvailability: {
+        state: 'unavailable',
+        canSms: false,
+        canCall: false,
+        reason: 'Batterie vide',
+        untilMs: parisTime(dec3, '09:00').getTime(),
+        explicitUntil: true,
+        setAtMs: parisTime(dec3, '07:00').getTime(),
+      },
+    },
+    parisTime(dec3, '07:30')
+  );
+  assert.equal(cleared.clearedManual, true);
+  assert.equal(cleared.lifeState.manualAvailability, null);
+  assert.equal(cleared.lifeState.availability.state, 'available');
+  assert.equal(cleared.lifeState.missions.length, 1);
+  assert.equal(cleared.lifeState.missions[0].id, 'm-legit');
+});
+
+test('20. V33 Sécurisation complète des dates et timestamps contre Invalid time value', () => {
+  const { PaulineContext, PaulineLife } = loadLifeAndContextHarness();
+  const dec3Ms = parisTime('2026-12-03', '09:15').getTime();
+
+  const badInputs = [
+    new Date('invalid-date'),
+    NaN,
+    Infinity,
+    -Infinity,
+    1e20,
+    -1e20,
+    'not-a-date',
+    { nowMs: dec3Ms },
+    null,
+    undefined,
+  ];
+
+  for (const bad of badInputs) {
+    assert.doesNotThrow(() => {
+      const p = PaulineContext.getParisParts(bad);
+      assert.match(p.isoDate, /^\d{4}-\d{2}-\d{2}$/);
+      assert.match(p.timeStr, /^\d{2}:\d{2}$/);
+      PaulineContext.getParisUtcOffsetMinutes(bad);
+      PaulineContext.formatMessageClockParis(bad);
+      PaulineContext.formatMessageTimestampParis(bad, bad);
+      PaulineContext.formatFrenchDateSeparatorParis(bad, bad);
+      const clockFromBad = PaulineContext.getRealtimeClockContext(bad, bad);
+      PaulineContext.formatChronologicalTimelineForPrompt(
+        [{ sender: 'user', text: 'Test', createdAt: bad }],
+        'Coucou',
+        clockFromBad
+      );
+      PaulineContext.formatChronologicalTimelineForPrompt(
+        [{ sender: 'user', text: 'Test', createdAt: bad }],
+        'Coucou'
+      );
+      PaulineContext.syncEventsFromUserMessage('Demain à 10h je vais au sport', [], () => 'ev-bad', bad);
+    });
+  }
+
+  assert.equal(PaulineContext.resolveMessageEpochMs(1e20), null);
+  assert.equal(PaulineContext.resolveMessageEpochMs(Infinity), null);
+  assert.equal(PaulineContext.resolveMessageEpochMs('Invalid Date'), null);
+  assert.equal(PaulineContext.parisDateTimeToEpochMs('2026-99-99', '10:00'), null);
+
+  const sanitizedEvents = PaulineContext.sanitizePersistedEvents(
+    [
+      {
+        id: 'evt-bad',
+        title: 'Course',
+        targetDateIso: 'not-a-date',
+        remindAtMs: 1e20,
+        createdAt: 'bad-date',
+        updatedAt: NaN,
+      },
+    ],
+    dec3Ms
+  );
+  assert.equal(sanitizedEvents.length, 1);
+
+  const corruptedLife = {
+    version: 1,
+    dateIso: 'invalid',
+    dayBrief: {
+      dateIso: 'bad',
+      chosenActivity: { label: 'Lecture', startedAtMs: 1e20, completedAtMs: 'bad' },
+    },
+    missions: [
+      {
+        id: 'm-corrupt',
+        dateIso: '2026-12-02',
+        slot: 'lunch',
+        venue: 'Cantine',
+        status: 'in_service',
+        startMs: NaN,
+        endMs: 'bad',
+        updatedAtMs: 1e20,
+      },
+    ],
+    manualAvailability: {
+      state: 'unavailable',
+      canSms: false,
+      canCall: false,
+      reason: 'Mode avion',
+      untilMs: 1e20,
+      setAtMs: 'invalid',
+      explicitUntil: true,
+    },
+    pendingMessages: [
+      { id: 'pm-corrupt', text: 'Coucou', createdAtMs: 1e20, reason: 'unavailable' },
+    ],
+    notifications: {
+      enabled: true,
+      permission: 'granted',
+      lastNotifiedAtMs: Infinity,
+      lastObservedState: 'unavailable',
+    },
+    availability: {
+      state: 'unavailable',
+      updatedAtMs: 'oops',
+    },
+  };
+
+  assert.doesNotThrow(() => {
+    const res = PaulineLife.syncLifeState(corruptedLife, { now: dec3Ms });
+    assert.equal(res.lifeState.manualAvailability, null);
+    assert.equal(res.lifeState.availability.state, 'available');
+    assert.equal(res.lifeState.missions[0].status, 'completed');
+    const promptBlock = PaulineLife.formatLifeStateForPrompt(res.lifeState, null, dec3Ms);
+    assert.ok(promptBlock.includes('DISPONIBLE'));
+  });
+});
+
+test('21. V33 App.js résilience localStorage corrompu + déblocage manuel + conservation des missions', async () => {
+  const dec3 = '2026-12-03';
+  const harness = createAppTestHarness({
+    nowIso: dec3,
+    nowHHMM: '10:00',
+    initialMessages: [
+      { id: 'm1', sender: 'user', text: 'Coucou', createdAt: 1e20 },
+      { id: 'm2', sender: 'pauline', text: 'Bonjour mon cœur', createdAt: 'not-a-date', emotion: 'joie' },
+      { id: 'm3', sender: 'user', text: 'Tu es réveillée ?', createdAt: parisTime(dec3, '09:50').getTime() },
+    ],
+    initialEvents: [
+      { id: 'ev1', title: 'Courses', remindAtMs: 1e20, createdAt: 'bad' },
+    ],
+    initialLife: {
+      version: 1,
+      dateIso: dec3,
+      missions: [
+        {
+          id: 'm-dinner-legit',
+          dateIso: dec3,
+          slot: 'dinner',
+          venue: 'Restaurant Le Tourangeau',
+          status: 'accepted',
+          startTime: '18:00',
+          endTime: '22:00',
+        },
+      ],
+      manualAvailability: {
+        state: 'unavailable',
+        canSms: false,
+        canCall: false,
+        reason: 'Téléphone oublié dans le sac',
+        untilMs: parisTime(dec3, '12:00').getTime(),
+        explicitUntil: true,
+        setAtMs: parisTime(dec3, '09:30').getTime(),
+      },
+      pendingMessages: [
+        {
+          id: 'pm-stuck-1',
+          text: 'Tu es dispo maintenant ?',
+          createdAtMs: parisTime(dec3, '09:50').getTime(),
+          reason: 'unavailable',
+        },
+      ],
+      notifications: { enabled: false, permission: 'default', lastObservedState: 'unavailable' },
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 35));
+
+  // L'app démarre sans Invalid time value, affiche la bannière + le bouton Débloquer, et garde les timers actifs
+  assert.ok(harness.intervalCbs.length >= 2);
+  assert.equal(harness.getLife().availability.state, 'unavailable');
+  assert.equal(harness.dom('life-unlock-btn').classList.contains('hidden'), false);
+  assert.equal(harness.geminiCalls.length, 0);
+
+  // Déblocage manuel via le bouton de secours
+  harness.dom('life-unlock-btn').dispatch('click');
+  await new Promise((r) => setTimeout(r, 40));
+
+  const afterUnlock = harness.getLife();
+  assert.equal(afterUnlock.manualAvailability, null);
+  assert.equal(afterUnlock.availability.state, 'available');
+  assert.equal(afterUnlock.availability.canSms, true);
+  assert.equal(afterUnlock.availability.canCall, true);
+  // La vraie mission acceptée est intégralement préservée !
+  assert.equal(afterUnlock.missions.length, 1);
+  assert.equal(afterUnlock.missions[0].id, 'm-dinner-legit');
+  assert.equal(afterUnlock.missions[0].status, 'accepted');
+  // Le message en attente a repris et reçu une réponse Gemini
+  assert.equal(afterUnlock.pendingMessages.length, 0);
+  assert.ok(harness.geminiCalls.length >= 1);
+  assert.equal(harness.dom('life-unlock-btn').classList.contains('hidden'), true);
+
+  // Bouton de secours dans Paramètres (#life-reset-availability-btn) fonctionne également sans toucher aux missions
+  harness.dom('life-reset-availability-btn').dispatch('click');
+  const afterSettingsReset = harness.getLife();
+  assert.equal(afterSettingsReset.missions.length, 1);
+  assert.equal(afterSettingsReset.missions[0].id, 'm-dinner-legit');
+  assert.equal(afterSettingsReset.missions[0].status, 'accepted');
+  assert.equal(harness.dom('settings-modal').classList.contains('hidden'), true);
 });
 
