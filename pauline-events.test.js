@@ -1655,4 +1655,192 @@ test('Test G — Index chronologique compact (timelineBlock) : zéro duplication
   });
 });
 
+test('Test H — Optimisation 2A : consignes fixes compactées sans perte sur les 4 catégories, le schéma JSON ni les données dynamiques', () => {
+  const pcCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-context.js'), 'utf8');
+  const plCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-life.js'), 'utf8');
+  const windowObj = {};
+  const ctx = vm.createContext({
+    window: windowObj,
+    Intl,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+    RegExp,
+    console,
+  });
+  vm.runInContext(plCode, ctx, { filename: 'pwa/pauline-life.js' });
+  vm.runInContext(pcCode, ctx, { filename: 'pwa/pauline-context.js' });
+  const pc = windowObj.PaulineContext;
+  const pl = windowObj.PaulineLife;
+  const createId = makeIdFactory();
+  const now = new Date(parisEpochMs('2026-12-03', '16:00'));
+
+  // 1) Volume fixe compacté nettement inférieur au socle initial (6 484 car.)
+  const emptyPrompt = pc.buildExtractionPrompt({
+    userMessage: '',
+    paulineReply: '',
+    existingMemories: [],
+    existingEvents: [],
+    paulineLife: pl.createEmptyLifeState(now),
+    recentMessages: [],
+    now,
+  });
+  assert.ok(
+    emptyPrompt.length < 4000,
+    'Le socle fixe compacté doit être inférieur à 4 000 caractères (obtenu : ' + emptyPrompt.length + ')'
+  );
+
+  // 2) Toutes les règles impératives et clés/types JSON restent explicitement présents
+  const requiredTokens = [
+    '2026-12-03',
+    '16:00',
+    'Europe/Paris',
+    'phrase courte',
+    'newMemories',
+    'eventUpdates',
+    'action',
+    'create|update',
+    'targetId',
+    'durationMinutes',
+    'offsetMinutes',
+    'intention|planned|in_progress|partial|done|cancelled|postponed',
+    'stepUpdates',
+    'pending|in_progress|done|skipped|cancelled|postponed',
+    'lastConfirmedNote',
+    'scheduledDate',
+    'scheduledTime',
+    'scheduledPeriod',
+    'paulineLifeUpdates',
+    'propose|accept|decline|start|complete|cancel',
+    'availabilityOverride',
+    'set_busy|set_unavailable|set_available|clear',
+    '00 h–05 h',
+    'dailyActivity',
+    'fatigueLevel',
+    'fraiche|normale|fatiguee',
+    'referencedMemoryIds',
+  ];
+  for (const token of requiredTokens) {
+    assert.ok(emptyPrompt.includes(token), 'Consigne ou champ JSON manquant : ' + token);
+  }
+
+  // 3) Aucune donnée dynamique supprimée ou tronquée (35 souvenirs, 28 événements, missions, 6 messages récents)
+  const memories = Array.from({ length: 38 }, (_, i) => ({
+    id: 'mem-' + i,
+    title: 'Souvenir_' + i,
+    detail: 'DETAIL_INTEGRAL_SOUVENIR_' + i + '_' + 'z'.repeat(180),
+  }));
+  const events = Array.from({ length: 30 }, (_, i) => ({
+    id: 'ev-' + i,
+    title: 'Evenement_' + i,
+    status: i === 0 ? 'in_progress' : 'planned',
+    scheduledDate: '2026-12-03',
+    scheduledTime: '18:00',
+    durationMinutes: 25,
+    scheduledPeriod: 'soirée',
+    people: ['Julie'],
+    lastConfirmedNote: 'NOTE_EVT_' + i,
+    steps: [{ id: 'st-' + i, label: 'ETAPE_EVT_' + i, status: 'pending' }],
+    details: 'DETAIL_EVT_' + i,
+  }));
+  const recentMessages = Array.from({ length: 8 }, (_, i) => ({
+    sender: i % 2 === 0 ? 'user' : 'pauline',
+    text: 'RECENT_MSG_' + i,
+  }));
+  const life = pl.createEmptyLifeState(now);
+  pl.proposeOrUpdateMission(
+    life,
+    { id: 'mis-soir', slot: 'dinner', venue: 'Bistrot Saint-Pierre', status: 'accepted', startTime: '19:00', endTime: '22:30' },
+    now
+  );
+
+  const fullPrompt = pc.buildExtractionPrompt({
+    userMessage: 'Oui, ok pour demain !',
+    paulineReply: 'Parfait mon cœur, je note aussi pour ta sœur Clara et mon service au Bistrot.',
+    existingMemories: memories,
+    existingEvents: events,
+    paulineLife: life,
+    recentMessages,
+    now,
+  });
+
+  for (let i = 0; i < 35; i += 1) {
+    assert.ok(fullPrompt.includes(memories[i].detail), 'Souvenir #' + i + ' non tronqué attendu');
+  }
+  for (let i = 0; i < 28; i += 1) {
+    assert.ok(fullPrompt.includes('[ev-' + i + ']'), 'Événement #' + i + ' attendu');
+    assert.ok(fullPrompt.includes('DETAIL_EVT_' + i), 'Détail événement #' + i + ' attendu');
+    assert.ok(fullPrompt.includes('ETAPE_EVT_' + i), 'Étape événement #' + i + ' attendue');
+  }
+  assert.ok(fullPrompt.includes('[mis-soir] (accepted) Bistrot Saint-Pierre [dinner 19:00–22:30]'));
+  for (let i = 2; i < 8; i += 1) {
+    assert.ok(fullPrompt.includes('RECENT_MSG_' + i), 'Message récent #' + i + ' attendu');
+  }
+  assert.ok(fullPrompt.includes('Oui, ok pour demain !'));
+  assert.ok(fullPrompt.includes('Parfait mon cœur, je note aussi pour ta sœur Clara'));
+
+  // 4) Compatibilité stricte de applyExtractionResult sur les 4 catégories
+  const state = {
+    memories: [memories[0]],
+    events: [events[0]],
+    memoryUsage: {},
+    paulineLife: life,
+  };
+  const applied = pc.applyExtractionResult(
+    {
+      newMemories: [
+        { title: 'Sœur Clara', detail: 'Sa sœur s’appelle Clara.' },
+      ],
+      eventUpdates: [
+        {
+          action: 'update',
+          targetId: 'ev-0',
+          title: 'Evenement_0',
+          status: 'postponed',
+          scheduledDate: '2026-12-04',
+          scheduledTime: '15:00',
+          durationMinutes: 30,
+          offsetMinutes: null,
+          lastConfirmedNote: 'Reporté à demain 15h',
+        },
+      ],
+      paulineLifeUpdates: {
+        missions: [
+          {
+            action: 'start',
+            id: 'mis-soir',
+            slot: 'dinner',
+            venue: 'Bistrot Saint-Pierre',
+            startTime: '19:00',
+            endTime: '22:30',
+          },
+        ],
+        dailyActivity: { label: 'Lecture tranquille', category: 'indoor', status: 'in_progress' },
+        fatigueLevel: 'normale',
+      },
+      referencedMemoryIds: ['mem-0'],
+    },
+    state,
+    createId,
+    now.getTime()
+  );
+
+  assert.equal(applied.addedMemories.length, 1);
+  assert.equal(state.memories[0].title, 'Sœur Clara');
+  assert.equal(applied.eventsChanged, true);
+  assert.equal(state.events[0].status, 'postponed');
+  assert.equal(state.events[0].scheduledDate, '2026-12-04');
+  assert.equal(state.events[0].durationMinutes, 30);
+  assert.equal(applied.lifeChanged, true);
+  assert.equal(state.paulineLife.missions[0].status, 'in_service');
+  assert.equal(applied.usageChanged, true);
+  assert.equal(state.memoryUsage['mem-0'].count, 1);
+});
+
 
