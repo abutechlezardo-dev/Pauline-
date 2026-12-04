@@ -1529,4 +1529,130 @@ test('Test F — Continuité de canal SMS ↔ Appel vocal : décroché, tours mu
   assert.equal(savedMsgs[savedMsgs.length - 1].channel, 'sms');
 });
 
+test('Test G — Index chronologique compact (timelineBlock) : zéro duplication des messages déjà dans contents, préservation des métadonnées et du 1er message de Pauline exclu de contents', () => {
+  const pc = loadPaulineContextHarness();
+  const t0 = parisEpochMs('2026-12-03', '16:00');
+  const now = new Date(t0);
+
+  // 24 messages commençant par un message de Pauline (qui sera ignoré de contents par turns.length === 0)
+  // avec un accueil d'appel Allô ? et un message utilisateur interrompu juste avant la reprise.
+  const msgs = [];
+  for (let i = 0; i < 24; i += 1) {
+    const isPauline = i === 0 || (i > 1 && i % 2 === 0);
+    const msgMs = t0 - (24 - i) * 5 * 60000;
+    if (i === 0) {
+      msgs.push({
+        id: 'm0',
+        sender: 'pauline',
+        channel: 'sms',
+        text: 'PREMIER_PAULINE_EXCLU_DE_CONTENTS_UNIQUE',
+        createdAtMs: msgMs,
+      });
+    } else if (i === 22) {
+      msgs.push({
+        id: 'm22',
+        sender: 'pauline',
+        channel: 'voice',
+        isVoiceGreeting: true,
+        text: 'Allô ? Coucou mon cœur !',
+        createdAtMs: msgMs,
+      });
+    } else if (i === 23) {
+      msgs.push({
+        id: 'm23',
+        sender: 'user',
+        channel: 'voice',
+        interruptedBeforeReply: true,
+        text: 'TEXTE_INTERROMPU_PRESENT_DANS_CONTENTS',
+        createdAtMs: msgMs,
+      });
+    } else {
+      msgs.push({
+        id: 'm' + i,
+        sender: isPauline ? 'pauline' : 'user',
+        channel: i >= 20 ? 'voice' : 'sms',
+        text: 'CORPS_MESSAGE_ORDINAIRE_' + i + '_NE_DOIT_PAS_ETRE_DUPLIQUE',
+        createdAtMs: msgMs,
+      });
+    }
+  }
+
+  const currentMsg = 'MESSAGE_COURANT_COMPAGNON_UNIQUE_CONTENTS';
+  const payload = pc.buildPaulineGeminiPayload({
+    userMessage: currentMsg,
+    userName: 'Marc',
+    messages: msgs,
+    memories: [],
+    events: [],
+    now,
+    voiceMode: true,
+  });
+
+  const sys = payload.systemInstruction;
+  const contentsStr = JSON.stringify(payload.contents);
+  const timelineSection = sys
+    .split('=== FIL CHRONOLOGIQUE DES MESSAGES RÉCENTS (EUROPE/PARIS) ===\n')[1]
+    .split('\n\n=== CHRONOLOGIE FINE')[0];
+  const timelineLines = timelineSection.split('\n');
+
+  // 1) 24 repères historiques + 1 repère MAINTENANT = 25 lignes dans l'ordre exact
+  assert.equal(timelineLines.length, 25);
+
+  // 2) Le 1er message de Pauline (exclu de contents) conserve son texte dans timelineBlock
+  assert.equal(contentsStr.includes('PREMIER_PAULINE_EXCLU_DE_CONTENTS_UNIQUE'), false);
+  assert.ok(timelineLines[0].includes('PREMIER_PAULINE_EXCLU_DE_CONTENTS_UNIQUE'));
+  assert.match(timelineLines[0], /Pauline/);
+
+  // 3) Les autres messages ordinaires et le message courant sont dans contents mais PAS dupliqués dans timelineBlock
+  for (let i = 1; i < 22; i += 1) {
+    assert.ok(contentsStr.includes('CORPS_MESSAGE_ORDINAIRE_' + i + '_NE_DOIT_PAS_ETRE_DUPLIQUE'));
+    assert.equal(sys.includes('CORPS_MESSAGE_ORDINAIRE_' + i + '_NE_DOIT_PAS_ETRE_DUPLIQUE'), false);
+  }
+  assert.ok(contentsStr.includes('TEXTE_INTERROMPU_PRESENT_DANS_CONTENTS'));
+  assert.equal(sys.includes('TEXTE_INTERROMPU_PRESENT_DANS_CONTENTS'), false);
+  assert.ok(contentsStr.includes(currentMsg));
+  assert.equal(sys.includes(currentMsg), false);
+
+  // 4) Toutes les métadonnées uniques sont préservées dans timelineBlock
+  assert.match(timelineLines[1], /\(\+5 minutes\)/);
+  assert.match(timelineLines[1], /· SMS\] Compagnon$/);
+  assert.match(timelineLines[21], /· appel vocal\] Compagnon$/);
+  assert.match(timelineLines[22], /accueil automatique d'appel\] Pauline$/);
+  assert.match(timelineLines[23], /appel vocal · interrompu avant réponse de Pauline\] Compagnon$/);
+  assert.match(
+    timelineLines[24],
+    /\[MAINTENANT · 2026-12-03 · 16:00 Europe\/Paris \(\+15 minutes depuis le dernier véritable échange ; appel ouvert à 15:50\)\] Compagnon \(nouveau message\)$/
+  );
+
+  // 5) Cas "appel ouvert à HH:MM" quand Allô ? est suivi d'un vrai tour
+  const openCallTimeline = pc.formatChronologicalTimelineForPrompt(
+    [
+      { id: 's1', sender: 'user', text: 'Salut', channel: 'sms', createdAtMs: t0 - 30 * 60000 },
+      { id: 's2', sender: 'pauline', text: 'Coucou', channel: 'sms', createdAtMs: t0 - 29 * 60000 },
+      { id: 'g1', sender: 'pauline', text: 'Allô ?', channel: 'voice', isVoiceGreeting: true, createdAtMs: t0 - 60000 },
+    ],
+    'Tu m’entends bien ?',
+    pc.getRealtimeClockContext(t0 - 29 * 60000, now)
+  );
+  assert.match(openCallTimeline, /appel ouvert à 15:59/);
+  assert.match(openCallTimeline, /\+29 minutes depuis le dernier véritable échange/);
+  assert.equal(openCallTimeline.includes('Tu m’entends bien ?'), false);
+
+  // 6) Résilience aux dates invalides conservée
+  assert.doesNotThrow(() => {
+    const badTl = pc.formatChronologicalTimelineForPrompt(
+      [
+        { sender: 'pauline', text: 'PREMIER_SANS_DATE', createdAt: 'invalid-date' },
+        { sender: 'user', text: 'SECOND_SANS_DATE', createdAt: NaN, channel: 'sms' },
+      ],
+      'Coucou',
+      'bad-clock'
+    );
+    assert.match(badTl, /Horodatage inconnu — ancien message\] Pauline : "PREMIER_SANS_DATE"$/m);
+    assert.match(badTl, /Horodatage inconnu — ancien message · SMS\] Compagnon$/m);
+    assert.equal(badTl.includes('SECOND_SANS_DATE'), false);
+    assert.equal(badTl.includes('Coucou'), false);
+  });
+});
+
 

@@ -2479,20 +2479,33 @@
     let prevValidMs = null;
     let lastSubstantialMs = null;
     let lastGreetingMs = null;
+    let hasSeenUserInWindow = false;
 
     for (let i = 0; i < recent.length; i += 1) {
       const m = recent[i];
       if (!m || !m.text) continue;
-      const roleLabel = m.sender === 'pauline' ? 'Pauline' : 'Compagnon';
+      const isPaulineMsg = m.sender === 'pauline';
+      const isLeadingPaulineExcludedFromContents = isPaulineMsg && !hasSeenUserInWindow;
+      if (!isPaulineMsg) {
+        hasSeenUserInWindow = true;
+      }
+      const roleLabel = isPaulineMsg ? 'Pauline' : 'Compagnon';
       const msgMs = resolveMessageEpochMs(m);
-      const preview = String(m.text).replace(/\s+/g, ' ').trim();
-      const clipped = preview.length > 220 ? preview.slice(0, 217) + '…' : preview;
       const flags = [];
       if (m.isVoiceGreeting) flags.push("accueil automatique d'appel");
       else if (m.channel === 'voice') flags.push('appel vocal');
       else if (m.channel === 'sms') flags.push('SMS');
       if (m.interruptedBeforeReply) flags.push('interrompu avant réponse de Pauline');
       const flagSuffix = flags.length > 0 ? ' · ' + flags.join(' · ') : '';
+
+      let leadingTextSuffix = '';
+      if (isLeadingPaulineExcludedFromContents) {
+        const preview = String(m.text).replace(/\s+/g, ' ').trim();
+        const clipped = preview.length > 220 ? preview.slice(0, 217) + '…' : preview;
+        if (clipped) {
+          leadingTextSuffix = ' : ' + JSON.stringify(clipped);
+        }
+      }
 
       if (msgMs !== null) {
         const msgParts = getParisParts(new Date(msgMs));
@@ -2520,8 +2533,7 @@
             flagSuffix +
             '] ' +
             roleLabel +
-            ' : ' +
-            JSON.stringify(clipped)
+            leadingTextSuffix
         );
       } else {
         lines.push(
@@ -2529,16 +2541,13 @@
             flagSuffix +
             '] ' +
             roleLabel +
-            ' : ' +
-            JSON.stringify(clipped)
+            leadingTextSuffix
         );
       }
     }
 
     const cleanCurrent = String(userMessage || '').replace(/\s+/g, ' ').trim();
     if (cleanCurrent) {
-      const clippedCurrent =
-        cleanCurrent.length > 240 ? cleanCurrent.slice(0, 237) + '…' : cleanCurrent;
       const gapParts = [];
       if (lastSubstantialMs !== null && safeClock.nowMs >= lastSubstantialMs) {
         const subDelta = safeClock.nowMs - lastSubstantialMs;
@@ -2567,8 +2576,7 @@
           ' ' +
           safeClock.timeZone +
           currentInterval +
-          '] Compagnon (nouveau message) : ' +
-          JSON.stringify(clippedCurrent)
+          '] Compagnon (nouveau message)'
       );
     }
 
