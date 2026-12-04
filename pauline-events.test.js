@@ -1843,4 +1843,186 @@ test('Test H — Optimisation 2A : consignes fixes compactées sans perte sur le
   assert.equal(state.memoryUsage['mem-0'].count, 1);
 });
 
+test('Test I — Optimisation 2B-1 : compactage des anciens événements done/cancelled sans altérer state.events ni les événements actifs, récents (<24h) ou à date invalide', () => {
+  const pc = loadPaulineContextHarness();
+  const createId = makeIdFactory();
+  const nowMs = parisEpochMs('2026-12-03', '16:00');
+  const now = new Date(nowMs);
+  const H = 3600 * 1000;
+
+  const makeRichEvent = (id, status, ageHours, extra = {}) => ({
+    id,
+    title: 'TITRE_' + id,
+    status,
+    scheduledDate: '2026-12-01',
+    scheduledTime: '14:30',
+    durationMinutes: 45,
+    scheduledPeriod: 'après-midi',
+    people: ['PERS_' + id],
+    lastConfirmedNote: 'NOTE_' + id,
+    steps: [
+      { id: id + '-s1', label: 'ETAPE1_' + id, status: status === 'done' ? 'done' : 'pending' },
+      { id: id + '-s2', label: 'ETAPE2_' + id, status: status === 'partial' ? 'pending' : 'pending' },
+    ],
+    details: 'DETAILS_' + id,
+    lastConfirmedAt: ageHours === null ? undefined : nowMs - ageHours * H,
+    updatedAt: ageHours === null ? undefined : nowMs - ageHours * H,
+    createdAt: ageHours === null ? undefined : nowMs - ageHours * H,
+    ...extra,
+  });
+
+  const events = [
+    // 5 statuts actifs/prévus/reportés/intention -> tous conservés intégralement
+    makeRichEvent('ev-inprog', 'in_progress', 2),
+    makeRichEvent('ev-partial', 'partial', 4),
+    makeRichEvent('ev-planned', 'planned', 6),
+    makeRichEvent('ev-postponed', 'postponed', 10),
+    makeRichEvent('ev-intention', 'intention', 12),
+
+    // done / cancelled < 24h -> conservés intégralement
+    makeRichEvent('ev-done-6h', 'done', 6),
+    makeRichEvent('ev-cancel-23h', 'cancelled', 23),
+
+    // done / cancelled entre 24h et 48h -> conservés mais compactés
+    makeRichEvent('ev-done-30h', 'done', 30),
+    makeRichEvent('ev-cancel-40h', 'cancelled', 40),
+
+    // done / cancelled > 48h (8 événements, mix done/cancelled) -> seuls les 5 plus récents (50h, 60h, 70h, 80h, 90h) conservés en format compact
+    makeRichEvent('ev-old-50h-done', 'done', 50),
+    makeRichEvent('ev-old-60h-cancel', 'cancelled', 60),
+    makeRichEvent('ev-old-70h-done', 'done', 70),
+    makeRichEvent('ev-old-80h-done', 'done', 80),
+    makeRichEvent('ev-old-90h-cancel', 'cancelled', 90),
+    makeRichEvent('ev-too-old-110h-done', 'done', 110),
+    makeRichEvent('ev-too-old-120h-cancel', 'cancelled', 120),
+    makeRichEvent('ev-too-old-150h-done', 'done', 150),
+
+    // Dates invalides / manquantes / future -> JAMAIS classés comme anciens => conservés intégralement
+    makeRichEvent('ev-invalid-date', 'done', null, {
+      lastConfirmedAt: 'date-corrompue',
+      updatedAt: NaN,
+      createdAt: null,
+      scheduledDate: 'pas-une-date',
+      scheduledTime: '',
+    }),
+    makeRichEvent('ev-no-date', 'cancelled', null, {
+      scheduledDate: '',
+      scheduledTime: '',
+    }),
+    makeRichEvent('ev-future-ts', 'done', -5),
+  ];
+
+  const snapshotBefore = JSON.stringify(events);
+  const state = { memories: [], events, memoryUsage: {} };
+
+  const prompt = pc.buildExtractionPrompt({
+    userMessage: 'Finalement le rendez-vous ev-old-60h-cancel on le remet à demain.',
+    paulineReply: 'D’accord, on note ça !',
+    existingMemories: [],
+    existingEvents: state.events,
+    recentMessages: [],
+    now,
+  });
+
+  // 1) state.events et sa sérialisation persistante n'ont subi AUCUNE mutation
+  assert.equal(JSON.stringify(state.events), snapshotBefore);
+  assert.equal(state.events.length, events.length);
+
+  const eventSection = prompt
+    .split('Projets / événements existants :\n')[1]
+    .split('\n\nMissions d’intérim de Pauline aujourd’hui :')[0];
+
+  // 2) Les 5 statuts actifs/prévus/reportés/intention sont conservés intégralement
+  for (const id of ['ev-inprog', 'ev-partial', 'ev-planned', 'ev-postponed', 'ev-intention']) {
+    assert.ok(eventSection.includes('[' + id + ']'), id + ' présent');
+    assert.ok(eventSection.includes('PERS_' + id), id + ' garde people');
+    assert.ok(eventSection.includes('NOTE_' + id), id + ' garde lastConfirmedNote');
+    assert.ok(eventSection.includes('ETAPE1_' + id), id + ' garde steps');
+    assert.ok(eventSection.includes('DETAILS_' + id), id + ' garde details');
+    assert.ok(eventSection.includes('durée=45min'), id + ' garde durationMinutes');
+  }
+
+  // 3) done / cancelled < 24h sont conservés intégralement
+  for (const id of ['ev-done-6h', 'ev-cancel-23h']) {
+    assert.ok(eventSection.includes('[' + id + ']'), id + ' présent');
+    assert.ok(eventSection.includes('PERS_' + id), id + ' (<24h) garde people');
+    assert.ok(eventSection.includes('NOTE_' + id), id + ' (<24h) garde lastConfirmedNote');
+    assert.ok(eventSection.includes('ETAPE1_' + id), id + ' (<24h) garde steps');
+    assert.ok(eventSection.includes('DETAILS_' + id), id + ' (<24h) garde details');
+  }
+
+  // 4) Dates invalides / manquantes / futures sont conservées intégralement (jamais classées comme anciennes)
+  for (const id of ['ev-invalid-date', 'ev-no-date', 'ev-future-ts']) {
+    assert.ok(eventSection.includes('[' + id + ']'), id + ' présent');
+    assert.ok(eventSection.includes('PERS_' + id), id + ' (doute date) garde people');
+    assert.ok(eventSection.includes('NOTE_' + id), id + ' (doute date) garde lastConfirmedNote');
+    assert.ok(eventSection.includes('ETAPE1_' + id), id + ' (doute date) garde steps');
+    assert.ok(eventSection.includes('DETAILS_' + id), id + ' (doute date) garde details');
+  }
+
+  // 5) done / cancelled entre 24h et 48h sont compactés tout en gardant id, statut, titre, date, heure
+  for (const [id, st] of [['ev-done-30h', 'done'], ['ev-cancel-40h', 'cancelled']]) {
+    assert.ok(eventSection.includes('- [' + id + '] (' + st + ') TITRE_' + id + ' | date=2026-12-01 | heure=14:30'));
+    assert.equal(eventSection.includes('PERS_' + id), false);
+    assert.equal(eventSection.includes('NOTE_' + id), false);
+    assert.equal(eventSection.includes('ETAPE1_' + id), false);
+    assert.equal(eventSection.includes('DETAILS_' + id), false);
+  }
+
+  // 6) Parmi les >48h, EXACTEMENT les 5 plus récents (50h..90h, mix done+cancelled) sont présents en format compact,
+  //    et les 3 plus anciens (110h, 120h, 150h) sont exclus du prompt uniquement
+  for (const [id, st] of [
+    ['ev-old-50h-done', 'done'],
+    ['ev-old-60h-cancel', 'cancelled'],
+    ['ev-old-70h-done', 'done'],
+    ['ev-old-80h-done', 'done'],
+    ['ev-old-90h-cancel', 'cancelled'],
+  ]) {
+    assert.ok(
+      eventSection.includes('- [' + id + '] (' + st + ') TITRE_' + id + ' | date=2026-12-01 | heure=14:30'),
+      id + ' doit figurer dans les 5 anciens les plus récents en format compact'
+    );
+    assert.equal(eventSection.includes('ETAPE1_' + id), false);
+    assert.equal(eventSection.includes('DETAILS_' + id), false);
+  }
+  for (const id of ['ev-too-old-110h-done', 'ev-too-old-120h-cancel', 'ev-too-old-150h-done']) {
+    assert.equal(eventSection.includes('[' + id + ']'), false, id + ' doit être exclu du prompt (>48h au-delà des 5 plus récents)');
+    assert.ok(state.events.some((e) => e.id === id), id + ' doit rester intact dans state.events');
+  }
+
+  // 7) Mise à jour réelle par targetId sur un événement compacté (>24h / >48h) + multi-étapes intact
+  const updRes = pc.applyExtractionResult(
+    {
+      eventUpdates: [
+        {
+          action: 'update',
+          targetId: 'ev-old-60h-cancel',
+          title: 'TITRE_ev-old-60h-cancel',
+          status: 'planned',
+          scheduledDate: '2026-12-04',
+          scheduledTime: '19:00',
+          lastConfirmedNote: 'Replanifié finalement',
+        },
+        {
+          action: 'update',
+          targetId: 'ev-partial',
+          status: 'partial',
+          stepUpdates: [{ id: 'ev-partial-s2', status: 'in_progress' }],
+        },
+      ],
+    },
+    state,
+    createId,
+    nowMs
+  );
+  assert.equal(updRes.eventsChanged, true);
+  const reopened = state.events.find((e) => e.id === 'ev-old-60h-cancel');
+  assert.equal(reopened.status, 'planned');
+  assert.equal(reopened.scheduledDate, '2026-12-04');
+  assert.equal(reopened.scheduledTime, '19:00');
+  const partialEv = state.events.find((e) => e.id === 'ev-partial');
+  assert.equal(partialEv.steps[1].status, 'in_progress');
+});
+
+
 

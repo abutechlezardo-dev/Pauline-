@@ -3025,12 +3025,84 @@
         : existingMemories.slice(0, 35).map((m) => '- [' + m.id + '] ' + m.title + ': ' + m.detail).join('\n');
 
     const prioritizedEvents = prioritizeEventsForContext(existingEvents || []);
+    const ONE_DAY_MS = 24 * 3600 * 1000;
+    const TWO_DAYS_MS = 48 * 3600 * 1000;
+    const resolveEventAgeRefMs = (ev) => {
+      if (!ev || typeof ev !== 'object') return null;
+      const fields = [ev.lastConfirmedAt, ev.updatedAt, ev.createdAt, ev.scheduledAtMs];
+      for (let i = 0; i < fields.length; i += 1) {
+        const raw = fields[i];
+        if (raw === null || raw === undefined || raw === '') continue;
+        const resolved = resolveMessageEpochMs(raw);
+        if (resolved !== null) return resolved;
+        // Champ horaire explicitement invalide -> doute => ne jamais classer comme ancien
+        return null;
+      }
+      if (ev.scheduledDate && ev.scheduledTime) {
+        return parisDateTimeToEpochMs(ev.scheduledDate, ev.scheduledTime);
+      }
+      if (ev.scheduledDate) {
+        return parisDateTimeToEpochMs(ev.scheduledDate, '23:59');
+      }
+      return null;
+    };
+
+    const oldTerminalCandidates = [];
+    for (let i = 0; i < prioritizedEvents.length; i += 1) {
+      const ev = prioritizedEvents[i];
+      if (!ev || (ev.status !== 'done' && ev.status !== 'cancelled')) continue;
+      const refMs = resolveEventAgeRefMs(ev);
+      if (refMs === null || refMs > clock.nowMs) continue;
+      if (clock.nowMs - refMs > TWO_DAYS_MS) {
+        oldTerminalCandidates.push({ index: i, refMs });
+      }
+    }
+    const keptOldTerminalIndices = new Set(
+      oldTerminalCandidates
+        .slice()
+        .sort((a, b) => b.refMs - a.refMs || a.index - b.index)
+        .slice(0, 5)
+        .map((item) => item.index)
+    );
+
+    const promptEvents = [];
+    for (let i = 0; i < prioritizedEvents.length && promptEvents.length < 28; i += 1) {
+      const ev = prioritizedEvents[i];
+      if (!ev) continue;
+      const isTerminal = ev.status === 'done' || ev.status === 'cancelled';
+      if (isTerminal) {
+        const refMs = resolveEventAgeRefMs(ev);
+        if (refMs !== null && refMs <= clock.nowMs && clock.nowMs - refMs > TWO_DAYS_MS && !keptOldTerminalIndices.has(i)) {
+          continue;
+        }
+      }
+      promptEvents.push(ev);
+    }
+
     const existingEventSummary =
-      prioritizedEvents.length === 0
+      promptEvents.length === 0
         ? 'Aucun projet/événement enregistré.'
-        : prioritizedEvents
-            .slice(0, 28)
+        : promptEvents
             .map((ev) => {
+              const isTerminal = ev.status === 'done' || ev.status === 'cancelled';
+              const refMs = isTerminal ? resolveEventAgeRefMs(ev) : null;
+              const isOldTerminalCompact =
+                isTerminal &&
+                refMs !== null &&
+                refMs <= clock.nowMs &&
+                clock.nowMs - refMs >= ONE_DAY_MS;
+              if (isOldTerminalCompact) {
+                return (
+                  '- [' +
+                  ev.id +
+                  '] (' +
+                  ev.status +
+                  ') ' +
+                  ev.title +
+                  (ev.scheduledDate ? ' | date=' + ev.scheduledDate : '') +
+                  (ev.scheduledTime ? ' | heure=' + ev.scheduledTime : '')
+                );
+              }
               const stepsStr =
                 Array.isArray(ev.steps) && ev.steps.length > 0
                   ? ' | étapes=[' +
