@@ -3732,9 +3732,18 @@
     }
   }
 
+  function isVoiceCallActive() {
+    return Boolean(
+      window.PaulineVoiceMode &&
+        typeof window.PaulineVoiceMode.getState === 'function' &&
+        window.PaulineVoiceMode.getState().isOpen
+    );
+  }
+
   async function flushPendingMessagesIfPossible() {
     if (!window.PaulineLife || !state.paulineLife) return;
     if (state.isSending || state.isFlushingPending) return;
+    if (isVoiceCallActive()) return;
     const avail = getEffectiveAvailability();
     if (avail.state === 'sleeping' || !avail.canSms) return;
     if (!navigator.onLine) return;
@@ -3819,6 +3828,7 @@
     const avail = state.paulineLife.availability;
     if (
       !options.skipFlushPending &&
+      !isVoiceCallActive() &&
       avail &&
       avail.state !== 'sleeping' &&
       avail.canSms &&
@@ -4184,11 +4194,13 @@
       }
     };
 
+    const turnChannel = Boolean(options && options.voiceMode) ? 'voice' : 'sms';
     if (!skipAddingUserMessage) {
       userMsg = {
         id: createId(),
         sender: 'user',
         text: cleanText,
+        channel: turnChannel,
         ...buildMsgTimestampFields(exchangeNow),
       };
 
@@ -4273,6 +4285,7 @@
         sender: 'pauline',
         text: parsedReply.reply,
         emotion: parsedReply.emotion,
+        channel: turnChannel,
         ...buildMsgTimestampFields(replyNow),
       };
       state.messages.push(botMsg);
@@ -4437,6 +4450,7 @@
       sender: 'pauline',
       text: String(greetingResult.reply).trim(),
       emotion: greetingResult.emotion || 'neutre',
+      channel: 'voice',
       isVoiceGreeting: true,
       ...buildMsgTimestampFields(replyNow),
     };
@@ -4478,6 +4492,7 @@
         id: createId(),
         sender: 'user',
         text: cleanText,
+        channel: 'sms',
         ...buildMsgTimestampFields(queuedNow),
       };
       state.messages.push(userMsg);

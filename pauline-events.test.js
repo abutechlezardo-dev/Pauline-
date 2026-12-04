@@ -1277,4 +1277,256 @@ test('Test E — Délais futurs en toutes lettres (« quart d’heure », « dem
   assert.equal(plannedEv.steps[0].status, 'pending');
 });
 
+test('Test F — Continuité de canal SMS ↔ Appel vocal : décroché, tours multiples, non-fusion Allô ?, retour SMS et garde-fou pending', async () => {
+  const t1400 = parisEpochMs('2026-12-03', '14:00');
+  const appCode = fs.readFileSync(path.join(PWA_DIR, 'app.js'), 'utf8');
+  const contextCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-context.js'), 'utf8');
+  const lifeCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-life.js'), 'utf8');
+  const speechCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-speech.js'), 'utf8');
+
+  let currentNowMs = t1400;
+  function MockDate(...args) {
+    if (!(this instanceof MockDate)) return new Date(args.length === 0 ? currentNowMs : args[0]).toString();
+    if (args.length === 0) return new Date(currentNowMs);
+    return new Date(...args);
+  }
+  MockDate.now = () => currentNowMs;
+  MockDate.UTC = Date.UTC;
+  MockDate.parse = Date.parse;
+
+  const storageMap = new Map();
+  storageMap.set('pauline_pwa_settings_v1', JSON.stringify({ apiKey: 'test-key', userName: 'Marc', voiceEnabled: false }));
+  storageMap.set('pauline_pwa_messages_v1', JSON.stringify([]));
+  storageMap.set('pauline_pwa_events_v1', JSON.stringify([]));
+
+  const domMap = new Map();
+  const makeClassList = () => {
+    const s = new Set();
+    return {
+      add: (...n) => n.forEach((x) => s.add(x)),
+      remove: (...n) => n.forEach((x) => s.delete(x)),
+      toggle: (n, f) => {
+        if (f === undefined) {
+          if (s.has(n)) { s.delete(n); return false; }
+          s.add(n); return true;
+        }
+        if (f) s.add(n); else s.delete(n);
+        return Boolean(f);
+      },
+      contains: (n) => s.has(n),
+    };
+  };
+  const makeDomEl = (id) => {
+    const listeners = {};
+    const attrs = {};
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      placeholder: '',
+      disabled: false,
+      title: '',
+      style: {},
+      dataset: {},
+      scrollHeight: 40,
+      scrollTop: 0,
+      classList: makeClassList(),
+      children: [],
+      appendChild(c) { this.children.push(c); return c; },
+      append(...items) { this.children.push(...items); },
+      prepend(...items) { this.children.unshift(...items); },
+      remove() {},
+      focus() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] || null; },
+      addEventListener(type, fn) {
+        listeners[type] = listeners[type] || [];
+        listeners[type].push(fn);
+      },
+      dispatch(type) {
+        (listeners[type] || []).forEach((fn) => fn({ preventDefault() {}, stopImmediatePropagation() {} }));
+      },
+    };
+  };
+  const getEl = (id) => {
+    if (!domMap.has(id)) domMap.set(id, makeDomEl(id));
+    return domMap.get(id);
+  };
+
+  let voiceOpen = false;
+  let voiceBridge = null;
+  const geminiChatCalls = [];
+  const intervalCallbacks = [];
+
+  const windowObj = {
+    location: { origin: 'https://example.test' },
+    navigator: {
+      onLine: true,
+      userAgent: 'Mozilla/5.0',
+      serviceWorker: { getRegistration: async () => null },
+    },
+    matchMedia: () => ({ matches: false }),
+    addEventListener() {},
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    PaulineVoiceMode: {
+      init(bridge) { voiceBridge = bridge; },
+      getState() { return { isOpen: voiceOpen }; },
+    },
+  };
+
+  const ctx = vm.createContext({
+    window: windowObj,
+    document: {
+      visibilityState: 'visible',
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: (tag) => makeDomEl(tag),
+      addEventListener() {},
+    },
+    navigator: windowObj.navigator,
+    requestAnimationFrame: windowObj.requestAnimationFrame,
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    fetch: async (url, init) => {
+      if (String(url).includes('open-meteo')) {
+        return {
+          ok: true,
+          json: async () => ({
+            current: { temperature_2m: 19, apparent_temperature: 19, precipitation: 0, rain: 0, weather_code: 1, wind_speed_10m: 5, gusts: 9, is_day: 1 },
+          }),
+        };
+      }
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      const isExtraction = body.generationConfig && body.generationConfig.responseMimeType === 'application/json' && !body.systemInstruction;
+      if (!isExtraction) {
+        geminiChatCalls.push(body);
+        const lastUser = JSON.stringify(body.contents || []);
+        const reply = lastUser.includes('décroches le téléphone')
+          ? 'Allô ? Coucou mon cœur, ça me fait trop plaisir !'
+          : 'Oui je comprends tout à fait mon amour.';
+        return {
+          ok: true,
+          json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ reply, emotion: 'tendresse' }) }] } }] }),
+        };
+      }
+      return {
+        ok: true,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: JSON.stringify({ newMemories: [], eventUpdates: [] }) }] } }] }),
+      };
+    },
+    AbortController,
+    Date: MockDate,
+    Intl,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+    RegExp,
+    Promise,
+    Error,
+    URL,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: (fn) => { intervalCallbacks.push(fn); return intervalCallbacks.length; },
+    clearInterval() {},
+  });
+  windowObj.window = windowObj;
+  windowObj.document = ctx.document;
+  windowObj.localStorage = ctx.localStorage;
+
+  vm.runInContext(contextCode, ctx, { filename: 'pwa/pauline-context.js' });
+  vm.runInContext(lifeCode, ctx, { filename: 'pwa/pauline-life.js' });
+  vm.runInContext(speechCode, ctx, { filename: 'pwa/pauline-speech.js' });
+  vm.runInContext(appCode, ctx, { filename: 'pwa/app.js' });
+
+  // 1) Échange SMS initial : la note d'appel naturelle est autorisée en SMS
+  getEl('chat-input').value = 'Coucou mon cœur, tu fais quoi ?';
+  getEl('chat-form').dispatch('submit');
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(geminiChatCalls.length, 1);
+  const smsSys1 = geminiChatCalls[0].systemInstruction.parts[0].text;
+  assert.match(smsSys1, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : MESSAGERIE ÉCRITE \(SMS\)/);
+  assert.match(smsSys1, /tu peux m’appeler si tu veux/);
+
+  let savedMsgs = JSON.parse(storageMap.get('pauline_pwa_messages_v1'));
+  assert.equal(savedMsgs[0].channel, 'sms');
+  assert.equal(savedMsgs[1].channel, 'sms');
+
+  // 2) Ouverture d'un appel vocal alors qu'un message en attente existe (ne doit pas flusher en voiceMode: false)
+  const lifeObj = JSON.parse(storageMap.get('pauline_pwa_life_v1'));
+  lifeObj.pendingMessages = [{ id: 'pm-test', text: 'Message en attente', createdAtMs: t1400 - 60000, reason: 'test' }];
+  storageMap.set('pauline_pwa_life_v1', JSON.stringify(lifeObj));
+  // Synchronise state.paulineLife en mémoire via syncLife ou déclenchement d'appel :
+  voiceOpen = true;
+  currentNowMs += 20000;
+  const greeting = await voiceBridge.fetchVoiceGreeting();
+  voiceBridge.commitVoiceGreeting(greeting);
+
+  assert.equal(geminiChatCalls.length, 2);
+  const greetSys = geminiChatCalls[1].systemInstruction.parts[0].text;
+  assert.match(greetSys, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : APPEL VOCAL EN DIRECT/);
+  assert.doesNotMatch(greetSys, /tu peux m’appeler si tu veux/);
+
+  // 3) Plusieurs tours vocaux successifs : elle reste consciente d'être en appel, et Allô ? n'est pas fusionné au dernier SMS
+  currentNowMs += 15000;
+  await voiceBridge.sendVoiceTurn('Je suis en train de ranger le salon.');
+  currentNowMs += 15000;
+  await voiceBridge.sendVoiceTurn('Et ensuite je vais préparer le dîner.');
+  currentNowMs += 15000;
+  await voiceBridge.sendVoiceTurn('Tu veux qu’on regarde quoi ce soir ?');
+
+  assert.equal(geminiChatCalls.length, 5);
+  for (let idx = 2; idx <= 4; idx += 1) {
+    const sys = geminiChatCalls[idx].systemInstruction.parts[0].text;
+    assert.match(sys, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : APPEL VOCAL EN DIRECT/);
+    assert.match(sys, /INTERDICTION ABSOLUE : Ne propose JAMAIS à ton compagnon de t’appeler/);
+    assert.doesNotMatch(sys, /tu peux m’appeler si tu veux/);
+  }
+
+  // Vérifie dans contents du tour vocal que le dernier SMS de Pauline et "Allô ?" ne sont PAS fusionnés
+  const tour2Contents = geminiChatCalls[2].contents;
+  const modelTextsTour2 = tour2Contents
+    .filter((t) => t.role === 'model')
+    .map((t) => JSON.parse(t.parts[0].text).reply);
+  assert.ok(modelTextsTour2.length >= 2, 'Le SMS de Pauline et Allô ? doivent être dans des tours model séparés');
+  assert.equal(modelTextsTour2[0].includes('Allô ?'), false, 'Le tour SMS ne doit pas absorber Allô ?');
+  assert.ok(modelTextsTour2[1].startsWith('Allô ?'), 'Le tour Allô ? reste distinct');
+
+  // Vérifie que les messages vocaux sont marqués channel: 'voice' et que les ticks interval n'ont pas flushé en voiceMode: false
+  intervalCallbacks.forEach((cb) => cb());
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(geminiChatCalls.length, 5, 'Aucun flush SMS en arrière-plan pendant appel ouvert');
+
+  savedMsgs = JSON.parse(storageMap.get('pauline_pwa_messages_v1'));
+  assert.equal(savedMsgs[2].channel, 'voice');
+  assert.equal(savedMsgs[3].channel, 'voice');
+  assert.equal(savedMsgs[4].channel, 'voice');
+
+  // 4) Fin de l'appel -> retour au mode SMS normal
+  voiceOpen = false;
+  currentNowMs += 20000;
+  getEl('chat-input').value = 'Merci pour l’appel mon amour, bonne fin d’après-midi !';
+  getEl('chat-form').dispatch('submit');
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(geminiChatCalls.length, 6);
+  const smsAfterCallSys = geminiChatCalls[5].systemInstruction.parts[0].text;
+  assert.match(smsAfterCallSys, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : MESSAGERIE ÉCRITE \(SMS\)/);
+  assert.match(smsAfterCallSys, /tu peux m’appeler si tu veux/);
+  savedMsgs = JSON.parse(storageMap.get('pauline_pwa_messages_v1'));
+  assert.equal(savedMsgs[savedMsgs.length - 1].channel, 'sms');
+});
+
 

@@ -445,3 +445,70 @@ test('SMS mode and Piper streaming architecture remain intact in app.js', () => 
   assert.ok(appSource.includes('async function sendMessage(rawText)'));
   assert.ok(appSource.includes('voiceMode: false'));
 });
+
+test('Voice call turns keep active call channel priority and never suggest calling later (with PaulineLife loaded)', () => {
+  const contextCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-context.js'), 'utf8');
+  const lifeCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-life.js'), 'utf8');
+  const windowObj = {};
+  const ctx = vm.createContext({
+    window: windowObj,
+    Intl,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+    RegExp,
+    console,
+  });
+  vm.runInContext(contextCode, ctx, { filename: 'pwa/pauline-context.js' });
+  vm.runInContext(lifeCode, ctx, { filename: 'pwa/pauline-life.js' });
+
+  const pc = windowObj.PaulineContext;
+  const pl = windowObj.PaulineLife;
+  const t0 = new Date(pc.parisDateTimeToEpochMs('2026-12-03', '16:00'));
+  const life = pl.syncLifeState(pl.createEmptyLifeState(t0), { now: t0 }).lifeState;
+
+  const history = [
+    { id: 'u1', sender: 'user', text: 'Coucou mon cœur', channel: 'sms', createdAtMs: t0.getTime() - 120000 },
+    { id: 'p1', sender: 'pauline', text: 'Coucou mon amour !', emotion: 'joie', channel: 'sms', createdAtMs: t0.getTime() - 110000 },
+    { id: 'g1', sender: 'pauline', text: 'Allô ? Coucou mon cœur !', emotion: 'joie', channel: 'voice', isVoiceGreeting: true, createdAtMs: t0.getTime() - 60000 },
+    { id: 'u2', sender: 'user', text: 'Je te raconte ma journée.', channel: 'voice', createdAtMs: t0.getTime() - 40000 },
+    { id: 'p2', sender: 'pauline', text: 'Vas-y je t’écoute !', emotion: 'tendresse', channel: 'voice', createdAtMs: t0.getTime() - 30000 },
+  ];
+
+  const voicePayload = pc.buildPaulineGeminiPayload({
+    userMessage: 'Il s’est passé un truc fou au boulot.',
+    userName: 'Marc',
+    messages: history,
+    memories: [],
+    events: [],
+    paulineLife: life,
+    now: t0,
+    voiceMode: true,
+  });
+
+  assert.match(voicePayload.systemInstruction, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : APPEL VOCAL EN DIRECT/);
+  assert.match(voicePayload.systemInstruction, /INTERDICTION ABSOLUE : Ne propose JAMAIS/);
+  assert.doesNotMatch(voicePayload.systemInstruction, /tu peux m’appeler si tu veux/);
+  assert.match(voicePayload.contents[voicePayload.contents.length - 1].parts[0].text, /APPEL VOCAL EN DIRECT/);
+
+  const smsPayload = pc.buildPaulineGeminiPayload({
+    userMessage: 'Merci mon cœur, à tout à l’heure !',
+    userName: 'Marc',
+    messages: history,
+    memories: [],
+    events: [],
+    paulineLife: life,
+    now: new Date(t0.getTime() + 60000),
+    voiceMode: false,
+  });
+
+  assert.match(smsPayload.systemInstruction, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : MESSAGERIE ÉCRITE \(SMS\)/);
+  assert.match(smsPayload.systemInstruction, /tu peux m’appeler si tu veux/);
+  assert.match(smsPayload.contents[smsPayload.contents.length - 1].parts[0].text, /· SMS\]/);
+});

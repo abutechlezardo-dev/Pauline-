@@ -1245,7 +1245,8 @@
     return drained;
   }
 
-  function formatLifeStateForPrompt(lifeStateInput, weather, nowInput) {
+  function formatLifeStateForPrompt(lifeStateInput, weather, nowInput, options = {}) {
+    const isVoiceMode = Boolean(options && options.voiceMode);
     const synced = syncLifeState(lifeStateInput, { now: nowInput, weather });
     const life = synced.lifeState;
     const nowMs = resolveNowMs(nowInput);
@@ -1255,9 +1256,13 @@
 
     const statusFr =
       avail.state === 'available'
-        ? 'DISPONIBLE (SMS et appel vocal possibles)'
+        ? isVoiceMode
+          ? 'DISPONIBLE (actuellement en appel vocal en direct avec ton compagnon)'
+          : 'DISPONIBLE (SMS et appel vocal possibles)'
         : avail.state === 'busy'
-          ? 'OCCUPÉE (petits SMS possibles, APPEL IMPOSSIBLE pour l’instant)'
+          ? isVoiceMode
+            ? 'OCCUPÉE (actuellement en appel vocal en direct malgré une activité en cours)'
+            : 'OCCUPÉE (petits SMS possibles, APPEL IMPOSSIBLE pour l’instant)'
           : avail.state === 'unavailable'
             ? 'INDISPONIBLE (ne peut pas répondre ni prendre d’appel)'
             : 'EN SOMMEIL (00 h 00 – 05 h 00 · téléphone éteint)';
@@ -1267,18 +1272,37 @@
       '- Moment de vie actuel : ' + avail.phaseLabel,
       '- Disponibilité exacte : ' + statusFr,
       '- Motif réel : ' + avail.reason,
-      '- Appel possible maintenant : ' + (avail.canCall ? 'OUI' : 'NON'),
-      '- SMS bref possible maintenant : ' + (avail.canSms ? 'OUI' : 'NON'),
     ];
 
+    if (isVoiceMode) {
+      lines.push(
+        '- Canal de communication en cours : APPEL VOCAL EN DIRECT (vous êtes déjà en communication téléphonique en ce moment même).'
+      );
+    } else {
+      lines.push('- Appel possible maintenant : ' + (avail.canCall ? 'OUI' : 'NON'));
+      lines.push('- SMS bref possible maintenant : ' + (avail.canSms ? 'OUI' : 'NON'));
+    }
+
     if (avail.state === 'available') {
-      lines.push(
-        '- Note appel naturelle : Comme tu es réellement disponible, tu peux parfois proposer spontanément (si cela s’y prête, sans répétition mécanique) : « Mon cœur, je suis tranquille pour le moment, tu peux m’appeler si tu veux. »'
-      );
+      if (isVoiceMode) {
+        lines.push(
+          '- Note appel en cours : Vous êtes DÉJÀ en communication vocale ensemble en ce moment même — ne propose JAMAIS de t’appeler, de passer en appel ou de discuter de vive voix plus tard.'
+        );
+      } else {
+        lines.push(
+          '- Note appel naturelle : Comme tu es réellement disponible, tu peux parfois proposer spontanément (si cela s’y prête, sans répétition mécanique) : « Mon cœur, je suis tranquille pour le moment, tu peux m’appeler si tu veux. »'
+        );
+      }
     } else if (avail.state === 'busy') {
-      lines.push(
-        '- Consigne état OCCUPÉE : Tu peux répondre brièvement par SMS si besoin (ex. « Mon cœur, je suis en plein service… »), mais NE DIS JAMAIS que tu es libre pour un appel maintenant et ne termine pas artificiellement ton service plus tôt sans raison réelle.'
-      );
+      if (isVoiceMode) {
+        lines.push(
+          '- Consigne état OCCUPÉE : Tu es déjà en communication vocale malgré une activité en cours — reste naturelle au téléphone sans proposer de futur appel ni inventer une fin de service prématurée.'
+        );
+      } else {
+        lines.push(
+          '- Consigne état OCCUPÉE : Tu peux répondre brièvement par SMS si besoin (ex. « Mon cœur, je suis en plein service… »), mais NE DIS JAMAIS que tu es libre pour un appel maintenant et ne termine pas artificiellement ton service plus tôt sans raison réelle.'
+        );
+      }
     }
 
     if (todayMissions.length === 0) {

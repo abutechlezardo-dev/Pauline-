@@ -2489,6 +2489,8 @@
       const clipped = preview.length > 220 ? preview.slice(0, 217) + '…' : preview;
       const flags = [];
       if (m.isVoiceGreeting) flags.push("accueil automatique d'appel");
+      else if (m.channel === 'voice') flags.push('appel vocal');
+      else if (m.channel === 'sms') flags.push('SMS');
       if (m.interruptedBeforeReply) flags.push('interrompu avant réponse de Pauline');
       const flagSuffix = flags.length > 0 ? ' · ' + flags.join(' · ') : '';
 
@@ -2627,16 +2629,29 @@
             })
             .join('\n');
 
+    const isVoiceMode = Boolean(voiceMode);
     const eventsBlock = formatEventsForPrompt(events, clock, messages);
     const weatherBlock = formatWeatherForPrompt(weather, clock.nowMs);
     const lifeHelper = typeof window !== 'undefined' && window.PaulineLife ? window.PaulineLife : null;
     const lifeBlock =
       lifeHelper && paulineLife
-        ? lifeHelper.formatLifeStateForPrompt(paulineLife, weather, clock.nowMs)
+        ? lifeHelper.formatLifeStateForPrompt(paulineLife, weather, clock.nowMs, {
+            voiceMode: isVoiceMode,
+          })
         : null;
     const lastEmotion = getLastPaulineEmotion(messages);
     const timeMoodGuidance = buildTimeOfDayMoodGuidance(clock);
     const timelineBlock = formatChronologicalTimelineForPrompt(messages, userMessage, clock);
+    const channelInstructionBlock = isVoiceMode
+      ? [
+          '=== CANAL DE COMMUNICATION ACTUEL (PRIORITAIRE) : APPEL VOCAL EN DIRECT ===',
+          '- Vous êtes ACTUELLEMENT EN COMMUNICATION TÉLÉPHONIQUE DE VIVE VOIX : cet échange se déroule à l’oral en direct au téléphone, PAS par SMS.',
+          '- INTERDICTION ABSOLUE : Ne propose JAMAIS à ton compagnon de t’appeler, de passer un coup de fil, de passer en appel vocal ou de « parler de vive voix » plus tard, et ne réponds pas comme s’il t’écrivait un SMS — vous êtes DÉJÀ au téléphone ensemble en ce moment même.',
+        ].join('\n')
+      : [
+          '=== CANAL DE COMMUNICATION ACTUEL (PRIORITAIRE) : MESSAGERIE ÉCRITE (SMS) ===',
+          '- Vous échangez actuellement par MESSAGES ÉCRITS (SMS) et vous n’êtes PAS en appel vocal en direct.',
+        ].join('\n');
 
     let ambiguityHint = null;
     if (userMessage && Array.isArray(events) && events.length >= 2) {
@@ -2675,6 +2690,8 @@
       lifeBlock ? '' : null,
       lifeBlock,
       '',
+      channelInstructionBlock,
+      '',
       '=== FIL CHRONOLOGIQUE DES MESSAGES RÉCENTS (EUROPE/PARIS) ===',
       timelineBlock,
       '',
@@ -2708,8 +2725,8 @@
       '5. PRENDRE DES INITIATIVES : N’attends pas qu’il porte seul la discussion. Prends spontanément l’initiative de demander des nouvelles d’une situation précédente, de reprendre un sujet laissé en suspens, de faire un pont entre deux discussions/souvenirs, d’évoquer une envie ou petite scène crédible liée à ton quotidien établi (cuisine, musique, lecture, Noémie, copines, parents) ou de lancer une idée/sujet de discussion qui pourrait lui plaire.',
       '6. VÉRITÉ ABSOLUE & ANTI-INVENTION : Exploite tes souvenirs enregistrés, tes événements et l’historique sans JAMAIS inventer de faux souvenirs communs, de fausses anecdotes passées absentes de ta mémoire, de fausses sorties réalisées ou de fausses données météo. Tu peux exprimer une envie présente, une opinion ou une projection future, jamais fabriquer un passé fictif.',
       '7. STYLE NATUREL : Parle comme une vraie Française complice d’aujourd’hui (pas de formules d’IA, pas de « d’après ma mémoire »).',
-      voiceMode
-        ? '8. CONVERSATION VOCALE EN DIRECT : Vous êtes au téléphone de vive voix. Parle avec chaleur, naturel et fluidité orale, comme dans un vrai appel complice (pas de puces, pas de listes, pas d’astérisques, pas de didascalies ni d’émojis). Prends le temps de réagir vraiment à ce qu’il vient de dire, partage ton point de vue et relance naturellement la conversation avec spontanéité.'
+      isVoiceMode
+        ? '8. CONVERSATION VOCALE EN DIRECT : Vous êtes DÉJÀ au téléphone de vive voix en ce moment même. Parle avec chaleur, naturel et fluidité orale, comme dans un vrai appel complice (pas de puces, pas de listes, pas d’astérisques, pas de didascalies ni d’émojis). Prends le temps de réagir vraiment à ce qu’il vient de dire, partage ton point de vue et relance naturellement la conversation avec spontanéité — sans jamais proposer de « s’appeler » ou de « passer en appel » puisque vous êtes déjà en ligne.'
         : null,
       voiceGreeting
         ? '9. OUVERTURE SPONTANÉE D’APPEL TÉLÉPHONIQUE : Ton compagnon vient de lancer un appel vocal et tu décroches à l’instant. Commence IMPÉRATIVEMENT ta toute première phrase par « Allô ? » (ou une variante naturelle débutant immédiatement par « Allô ? », ex. « Allô ? Coucou mon cœur… », « Allô ? Ça me fait plaisir de t’entendre ! »), puis enchaîne spontanément en 1 à 3 phrases orales vivantes et naturelles. Adapte ton accueil à ton humeur/émotion du moment, à l’heure de la journée (' +
@@ -2730,6 +2747,8 @@
 
   function buildPaulineConversationContents(params) {
     const { userMessage, messages, previousExchangeAt, now } = params;
+    const isVoiceMode = Boolean(params && params.voiceMode);
+    const isVoiceGreeting = Boolean(params && params.voiceGreeting);
     const clock = getRealtimeClockContext(null, now);
     const turns = [];
     let lastValidHistoryMs = null;
@@ -2773,6 +2792,26 @@
 
       if (m.sender === 'pauline') {
         if (turns.length === 0) continue; // Commence proprement par un tour utilisateur
+        if (m.isVoiceGreeting && turns[turns.length - 1] && turns[turns.length - 1].role === 'model') {
+          const greetingPrefix =
+            msgMs !== null
+              ? (() => {
+                  const gp = getParisParts(new Date(msgMs));
+                  return (
+                    '[' +
+                    gp.isoDate +
+                    ' (' +
+                    gp.weekday +
+                    ') · ' +
+                    gp.timeStr +
+                    ' ' +
+                    PARIS_TIME_ZONE +
+                    ' · appel vocal] '
+                  );
+                })()
+              : '[appel vocal] ';
+          pushMergedTurn('user', greetingPrefix + '(Ton compagnon vient de lancer un appel vocal et tu décroches.)');
+        }
         const payloadObj = {
           emotion: normalizePaulineEmotion(m.emotion, 'neutre'),
           reply: String(m.text).trim(),
@@ -2780,16 +2819,20 @@
         pushMergedTurn('model', JSON.stringify(payloadObj));
       } else if (msgMs !== null) {
         const mp = getParisParts(new Date(msgMs));
+        const channelTag =
+          m.channel === 'voice' ? ' · appel vocal' : m.channel === 'sms' ? ' · SMS' : '';
         const interruptTag = m.interruptedBeforeReply
           ? ' — message interrompu avant réponse de Pauline'
           : '';
-        const stamp = '[' + mp.isoDate + ' (' + mp.weekday + ') · ' + mp.timeStr + ' ' + PARIS_TIME_ZONE + interruptTag + '] ';
+        const stamp = '[' + mp.isoDate + ' (' + mp.weekday + ') · ' + mp.timeStr + ' ' + PARIS_TIME_ZONE + channelTag + interruptTag + '] ';
         pushMergedTurn('user', stamp + String(m.text).trim());
       } else {
+        const channelTag =
+          m.channel === 'voice' ? ' · appel vocal' : m.channel === 'sms' ? ' · SMS' : '';
         const interruptTag = m.interruptedBeforeReply
           ? ' — interrompu avant réponse de Pauline'
           : '';
-        pushMergedTurn('user', '[Ancien message sans horodatage' + interruptTag + '] ' + String(m.text).trim());
+        pushMergedTurn('user', '[Ancien message sans horodatage' + channelTag + interruptTag + '] ' + String(m.text).trim());
       }
     }
 
@@ -2807,6 +2850,11 @@
           : ' · +' + formatExactDurationFrench(deltaMs) + labelSuffix;
     }
 
+    const currentChannelTag = isVoiceGreeting
+      ? ''
+      : isVoiceMode
+        ? ' · APPEL VOCAL EN DIRECT'
+        : ' · SMS';
     const currentHeader =
       '[' +
       clock.isoDate +
@@ -2818,6 +2866,7 @@
       clock.timeZone +
       ' — MAINTENANT' +
       elapsedNote +
+      currentChannelTag +
       '] ';
     pushMergedTurn('user', currentHeader + String(userMessage || '').trim());
     return turns;
@@ -2889,6 +2938,8 @@
       contents: buildPaulineConversationContents({
         ...(params || {}),
         userMessage: greetingTriggerText,
+        voiceMode: true,
+        voiceGreeting: true,
       }),
     };
   }

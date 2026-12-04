@@ -1347,3 +1347,58 @@ test('21. V33 App.js résilience localStorage corrompu + déblocage manuel + con
   assert.equal(harness.dom('settings-modal').classList.contains('hidden'), true);
 });
 
+test('22. formatLifeStateForPrompt : compatibilité 3 arguments (SMS) vs options.voiceMode=true (appel en cours)', () => {
+  const { PaulineLife, PaulineContext } = loadLifeAndContextHarness();
+  const dec3 = '2026-12-03';
+  const t1400 = parisTime(dec3, '14:00');
+  let life = PaulineLife.createEmptyLifeState(t1400);
+  life = PaulineLife.syncLifeState(life, { now: t1400 }).lifeState;
+
+  // Appel historique à 3 arguments (SMS) : préserve la proposition d'appel naturelle
+  const smsBlock = PaulineLife.formatLifeStateForPrompt(life, null, t1400);
+  assert.match(smsBlock, /Note appel naturelle/);
+  assert.match(smsBlock, /tu peux m’appeler si tu veux/);
+  assert.match(smsBlock, /Appel possible maintenant : OUI/);
+
+  // En appel vocal actif : ne propose jamais de s'appeler et indique déjà en communication
+  const voiceBlock = PaulineLife.formatLifeStateForPrompt(life, null, t1400, { voiceMode: true });
+  assert.doesNotMatch(voiceBlock, /tu peux m’appeler si tu veux/);
+  assert.doesNotMatch(voiceBlock, /Appel possible maintenant : OUI/);
+  assert.match(voiceBlock, /APPEL VOCAL EN DIRECT/i);
+  assert.match(voiceBlock, /ne propose JAMAIS de t’appeler/i);
+
+  // Même en état busy (05:15) avec voiceMode: true, pas de consigne SMS
+  const t0515 = parisTime(dec3, '05:15');
+  const busyLife = PaulineLife.syncLifeState(PaulineLife.createEmptyLifeState(t0515), { now: t0515 }).lifeState;
+  const busyVoiceBlock = PaulineLife.formatLifeStateForPrompt(busyLife, null, t0515, { voiceMode: true });
+  assert.doesNotMatch(busyVoiceBlock, /répondre brièvement par SMS/i);
+  assert.match(busyVoiceBlock, /déjà en communication vocale/i);
+
+  // Vérifie la propagation depuis PaulineContext.buildPaulineSystemInstruction
+  const voiceSysPrompt = PaulineContext.buildPaulineSystemInstruction({
+    userMessage: 'Je t’explique ma journée.',
+    userName: 'Marc',
+    messages: [],
+    memories: [],
+    events: [],
+    paulineLife: life,
+    now: t1400,
+    voiceMode: true,
+  });
+  assert.doesNotMatch(voiceSysPrompt, /tu peux m’appeler si tu veux/);
+  assert.match(voiceSysPrompt, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : APPEL VOCAL EN DIRECT/);
+
+  const smsSysPrompt = PaulineContext.buildPaulineSystemInstruction({
+    userMessage: 'Coucou !',
+    userName: 'Marc',
+    messages: [],
+    memories: [],
+    events: [],
+    paulineLife: life,
+    now: t1400,
+    voiceMode: false,
+  });
+  assert.match(smsSysPrompt, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : MESSAGERIE ÉCRITE \(SMS\)/);
+  assert.match(smsSysPrompt, /tu peux m’appeler si tu veux/);
+});
+
