@@ -3019,14 +3019,65 @@
     } = params;
     const clock = getRealtimeClockContext(null, now);
 
-    const existingMemSummary =
-      !existingMemories || existingMemories.length === 0
-        ? 'Aucun souvenir existant.'
-        : existingMemories.slice(0, 35).map((m) => '- [' + m.id + '] ' + m.title + ': ' + m.detail).join('\n');
-
-    const prioritizedEvents = prioritizeEventsForContext(existingEvents || []);
+    const windowMemories = Array.isArray(existingMemories) ? existingMemories.slice(0, 35) : [];
     const ONE_DAY_MS = 24 * 3600 * 1000;
     const TWO_DAYS_MS = 48 * 3600 * 1000;
+    const combinedMemoryQuery = [userMessage || '', paulineReply || '']
+      .map((t) => String(t || '').trim())
+      .filter(Boolean)
+      .join(' ');
+    const relevantSelection = selectRelevantMemories(
+      combinedMemoryQuery,
+      recentMessages,
+      windowMemories,
+      null,
+      clock.nowMs
+    );
+    const relevantMemoryIds = new Set(
+      (relevantSelection && Array.isArray(relevantSelection.associative)
+        ? relevantSelection.associative
+        : []
+      ).map((m) => m && m.id)
+    );
+    let recentAutoKeptCount = 0;
+    const existingMemSummary =
+      windowMemories.length === 0
+        ? 'Aucun souvenir existant.'
+        : windowMemories
+            .map((m) => {
+              if (!m || typeof m !== 'object') return '';
+              const isManualOrUnknownSource = m.source !== 'auto';
+              const isRelevant = relevantMemoryIds.has(m.id);
+              const rawCreated = m.createdAt;
+              const hasExplicitCreatedAt =
+                rawCreated !== null && rawCreated !== undefined && rawCreated !== '';
+              const createdMs = hasExplicitCreatedAt ? resolveMessageEpochMs(rawCreated) : null;
+              const hasInvalidCreatedAt = hasExplicitCreatedAt && createdMs === null;
+              const isRecentAutoContext =
+                !isManualOrUnknownSource &&
+                !isRelevant &&
+                createdMs !== null &&
+                createdMs <= clock.nowMs &&
+                clock.nowMs - createdMs < ONE_DAY_MS &&
+                recentAutoKeptCount < 3;
+              if (isRecentAutoContext) {
+                recentAutoKeptCount += 1;
+              }
+              const keepFullDetail =
+                isManualOrUnknownSource ||
+                isRelevant ||
+                hasInvalidCreatedAt ||
+                isRecentAutoContext;
+              const rawDetail = String(m.detail || '');
+              const shownDetail =
+                keepFullDetail || rawDetail.length <= 180
+                  ? rawDetail
+                  : rawDetail.slice(0, 179).trimEnd() + '…';
+              return '- [' + m.id + '] ' + m.title + ': ' + shownDetail;
+            })
+            .filter(Boolean)
+            .join('\n');
+    const prioritizedEvents = prioritizeEventsForContext(existingEvents || []);
     const resolveEventAgeRefMs = (ev) => {
       if (!ev || typeof ev !== 'object') return null;
       const fields = [ev.lastConfirmedAt, ev.updatedAt, ev.createdAt, ev.scheduledAtMs];

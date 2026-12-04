@@ -2024,5 +2024,170 @@ test('Test I — Optimisation 2B-1 : compactage des anciens événements done/ca
   assert.equal(partialEv.steps[1].status, 'in_progress');
 });
 
+test('Test J — Optimisation 2B-2 : compactage intelligent des souvenirs (pertinents, manuels, récents et fin de détail long conservés, auto non pertinents limités à 180 car.)', () => {
+  const pc = loadPaulineContextHarness();
+  const createId = makeIdFactory();
+  const nowMs = parisEpochMs('2026-12-03', '16:00');
+  const now = new Date(nowMs);
+  const DAY = 24 * 3600 * 1000;
+
+  // 1) Construction de 35+ souvenirs variés :
+  // - mem-recent-auto : auto très récent (<24h) non cité directement -> conservé intégralement
+  // - mem-manual : source !== 'auto' avec long détail -> conservé intégralement
+  // - mem-long-end-hit : auto ancien (>5j) dont le mot-clé pertinent ("xylophone") figure tout à la FIN du détail (>300 car.)
+  // - mem-auto-indirect : auto ancien (>5j) lié indirectement par thème (ex. cuisine/allergie)
+  // - 32 souvenirs auto anciens (>3j) non pertinents avec long détail (>250 car.)
+  const longRecentDetail = 'DETAIL_RECENT_AUTO_COMPLET_' + 'r'.repeat(220);
+  const longManualDetail = 'DETAIL_MANUEL_COMPLET_INTACT_' + 'm'.repeat(260);
+  const longEndHitDetail =
+    'Préambule ancien sans rapport direct sur ses études et son organisation quotidienne ' +
+    'p'.repeat(220) +
+    ' DETAIL_FIN_SOUVENIR_LONG_XYLOPHONE_IMPORTANT.';
+  const indirectCuisineDetail =
+    'Préambule ancien sur ses habitudes générales ' +
+    'c'.repeat(200) +
+    ' adore cuisiner des pâtes maison au restaurant italien.';
+
+  const memories = [
+    {
+      id: 'mem-recent-auto',
+      title: 'Habitude très récente complète',
+      detail: longRecentDetail,
+      source: 'auto',
+      createdAt: nowMs - 2 * 3600 * 1000,
+    },
+    {
+      id: 'mem-manual',
+      title: 'Souvenir saisi manuellement complet',
+      detail: longManualDetail,
+      source: 'manual',
+      createdAt: nowMs - 15 * DAY,
+    },
+    {
+      id: 'mem-long-end-hit',
+      title: 'Instrument discret en fin de fiche',
+      detail: longEndHitDetail,
+      source: 'auto',
+      createdAt: nowMs - 10 * DAY,
+    },
+    {
+      id: 'mem-auto-indirect',
+      title: 'Goût culinaire en fin de fiche',
+      detail: indirectCuisineDetail,
+      source: 'auto',
+      createdAt: nowMs - 8 * DAY,
+    },
+  ];
+  for (let i = 0; i < 33; i += 1) {
+    memories.push({
+      id: 'mem-auto-old-' + i,
+      title: 'TITRE_COMPLET_MEM_' + i + '_SANS_TRONCATURE',
+      detail: 'DEBUT_AUTO_' + i + '_' + 'a'.repeat(240) + '_FIN_TRONQUEE_' + i,
+      source: 'auto',
+      createdAt: nowMs - (4 + i) * DAY,
+    });
+  }
+
+  const events = [
+    {
+      id: 'ev-active',
+      title: 'Balade prévue ce soir',
+      status: 'planned',
+      scheduledDate: '2026-12-03',
+      scheduledTime: '20:00',
+      steps: [{ id: 's1', label: 'Sortir marcher', status: 'pending' }],
+      details: 'Balade du soir',
+      createdAt: nowMs - 3600 * 1000,
+    },
+    {
+      id: 'ev-old-done',
+      title: 'Courses passées',
+      status: 'done',
+      scheduledDate: '2026-11-28',
+      scheduledTime: '11:00',
+      steps: [{ id: 's1', label: 'Payer', status: 'done' }],
+      details: 'DETAILS_ANCIENS_SUPPRIMES_PAR_2B1',
+      lastConfirmedAt: nowMs - 5 * DAY,
+    },
+  ];
+
+  const storageSnapshotBefore = JSON.stringify(memories);
+  const state = {
+    memories,
+    events,
+    memoryUsage: {},
+  };
+
+  // userMessage + paulineReply évoquent "xylophone" (fin du souvenir long) et "restaurant/cuisine" (association)
+  const prompt = pc.buildExtractionPrompt({
+    userMessage: 'Je vais passer au restaurant tout à l’heure.',
+    paulineReply: 'Trop bien ! Tu me feras écouter un peu de xylophone ce soir ?',
+    existingMemories: state.memories,
+    existingEvents: state.events,
+    recentMessages: [],
+    now,
+  });
+
+  // 1) state.memories et stockage persistant intacts sans aucune mutation
+  assert.equal(JSON.stringify(state.memories), storageSnapshotBefore);
+  assert.equal(state.memories.length, 37);
+
+  const memSection = prompt
+    .split('Souvenirs existants :\n')[1]
+    .split('\nProjets / événements existants :')[0];
+  const memLines = memSection.split('\n');
+
+  // 2) Nombre total de souvenirs injectés conservé intact (plafond 35)
+  assert.equal(memLines.length, 35);
+
+  // 3) Souvenirs pertinents (y compris info située à la FIN d'un souvenir long + association indirecte),
+  //    manuels et récents conservent leur détail intégral sans troncature
+  assert.ok(memSection.includes(longRecentDetail), 'Souvenir auto récent (<24h) gardé intégralement');
+  assert.ok(memSection.includes(longManualDetail), 'Souvenir manuel gardé intégralement');
+  assert.ok(memSection.includes(longEndHitDetail), 'Souvenir pertinent en fin de détail gardé intégralement');
+  assert.ok(memSection.includes('DETAIL_FIN_SOUVENIR_LONG_XYLOPHONE_IMPORTANT.'));
+  assert.ok(memSection.includes(indirectCuisineDetail), 'Souvenir associé indirectement gardé intégralement');
+
+  // 4) Souvenirs automatiques non pertinents (>24h) : titre complet + ID exact + detail limité à 180 car. avec « … »
+  for (let i = 0; i < 31; i += 1) {
+    const id = 'mem-auto-old-' + i;
+    const expectedPrefix = '- [' + id + '] TITRE_COMPLET_MEM_' + i + '_SANS_TRONCATURE: ';
+    const line = memLines.find((l) => l.startsWith(expectedPrefix));
+    assert.ok(line, id + ' doit conserver ID exact et titre complet');
+    const detailShown = line.slice(expectedPrefix.length);
+    assert.ok(detailShown.length <= 180, id + ' detail transmis <= 180 car. (obtenu ' + detailShown.length + ')');
+    assert.ok(detailShown.endsWith('…'), id + ' doit se terminer par …');
+    assert.equal(detailShown.includes('_FIN_TRONQUEE_' + i), false);
+    // Le détail d'origine enregistré n'est jamais modifié
+    assert.ok(state.memories.find((m) => m.id === id).detail.endsWith('_FIN_TRONQUEE_' + i));
+  }
+
+  // 5) Compatibilité 2A (consignes compactées) + 2B-1 (évènement ancien compacté, actif intact)
+  assert.ok(prompt.includes('RÈGLES STRICTES :'));
+  assert.ok(prompt.includes('[ev-active]') && prompt.includes('Balade du soir'));
+  assert.ok(prompt.includes('- [ev-old-done] (done) Courses passées | date=2026-11-28 | heure=11:00'));
+  assert.equal(prompt.includes('DETAILS_ANCIENS_SUPPRIMES_PAR_2B1'), false);
+
+  // 6) referencedMemoryIds + déduplication de newMemories fonctionnent pleinement
+  const res = pc.applyExtractionResult(
+    {
+      newMemories: [
+        { title: 'Instrument discret en fin de fiche', detail: 'Joue du xylophone.' },
+        { title: 'Allergie amandes', detail: 'N’aime pas les amandes.' },
+      ],
+      referencedMemoryIds: ['mem-long-end-hit', 'mem-auto-indirect'],
+    },
+    state,
+    createId,
+    nowMs
+  );
+  assert.equal(res.addedMemories.length, 1, 'Le doublon sur titre existant ne doit pas être ajouté');
+  assert.equal(res.addedMemories[0].title, 'Allergie amandes');
+  assert.equal(res.usageChanged, true);
+  assert.equal(state.memoryUsage['mem-long-end-hit'].count, 1);
+  assert.equal(state.memoryUsage['mem-auto-indirect'].count, 1);
+});
+
+
 
 
