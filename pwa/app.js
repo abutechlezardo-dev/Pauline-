@@ -4111,6 +4111,38 @@
     return task;
   }
 
+  function resolvePreviousSubstantialExchangeMs(priorMessages) {
+    if (
+      window.PaulineContext &&
+      typeof window.PaulineContext.resolveLastSubstantialExchangeMs === 'function'
+    ) {
+      return window.PaulineContext.resolveLastSubstantialExchangeMs(
+        priorMessages,
+        Array.isArray(priorMessages) && priorMessages.length === 0 ? state.lastExchangeAt : null
+      );
+    }
+    if (Array.isArray(priorMessages) && priorMessages.length > 0) {
+      for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
+        const candidate = priorMessages[i];
+        if (!candidate || candidate.isVoiceGreeting || candidate.interruptedBeforeReply) {
+          continue;
+        }
+        const candidateMs = resolveMsgEpochMs(candidate);
+        if (candidateMs !== null) {
+          return candidateMs;
+        }
+      }
+      for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
+        const candidateMs = resolveMsgEpochMs(priorMessages[i]);
+        if (candidateMs !== null) {
+          return candidateMs;
+        }
+      }
+      return null;
+    }
+    return resolveMsgEpochMs(state.lastExchangeAt);
+  }
+
   async function processConversationTurn(cleanText, options = {}) {
     const signal = options && options.signal ? options.signal : null;
     if (signal && signal.aborted) {
@@ -4127,21 +4159,33 @@
       options && Array.isArray(options.priorMessagesOverride)
         ? options.priorMessagesOverride.slice()
         : state.messages.slice();
-    let previousExchangeAt = null;
-    if (priorMessages.length > 0) {
-      for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
-        const candidateMs = resolveMsgEpochMs(priorMessages[i]);
-        if (candidateMs !== null) {
-          previousExchangeAt = candidateMs;
-          break;
+    const previousExchangeAt = resolvePreviousSubstantialExchangeMs(priorMessages);
+    const prevLastExchangeAt = state.lastExchangeAt;
+    let userMsg = null;
+    let preSyncDone = false;
+
+    const runLocalEventSync = () => {
+      if (preSyncDone) return;
+      preSyncDone = true;
+      if (
+        window.PaulineContext &&
+        typeof window.PaulineContext.syncEventsFromUserMessage === 'function'
+      ) {
+        const preSync = window.PaulineContext.syncEventsFromUserMessage(
+          cleanText,
+          state,
+          createId,
+          exchangeNow,
+          priorMessages.slice(-6)
+        );
+        if (preSync && preSync.eventsChanged) {
+          saveJson(STORAGE_KEYS.events, state.events);
         }
       }
-    } else {
-      previousExchangeAt = resolveMsgEpochMs(state.lastExchangeAt);
-    }
+    };
 
     if (!skipAddingUserMessage) {
-      const userMsg = {
+      userMsg = {
         id: createId(),
         sender: 'user',
         text: cleanText,
@@ -4175,21 +4219,7 @@
         throw createTurnAbortError();
       }
 
-      if (
-        window.PaulineContext &&
-        typeof window.PaulineContext.syncEventsFromUserMessage === 'function'
-      ) {
-        const preSync = window.PaulineContext.syncEventsFromUserMessage(
-          cleanText,
-          state,
-          createId,
-          exchangeNow,
-          priorMessages.slice(-6)
-        );
-        if (preSync && preSync.eventsChanged) {
-          saveJson(STORAGE_KEYS.events, state.events);
-        }
-      }
+      runLocalEventSync();
 
       const chatPayload = buildPaulineChatPayload(cleanText, {
         messages: priorMessages,
@@ -4218,6 +4248,25 @@
         throw createTurnAbortError();
       }
 
+      // Si des messages précédents avaient été interrompus avant réponse, on les marque maintenant comme traités
+      // et on transmet leur texte à l'extraction mémoire pour ne perdre aucun repère.
+      const interruptedTexts = [];
+      let clearedInterruptedFlag = false;
+      for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
+        const pm = priorMessages[i];
+        if (!pm) continue;
+        if (pm.sender === 'pauline' && !pm.isVoiceGreeting) break;
+        if (pm.sender === 'user' && pm.interruptedBeforeReply && pm.text) {
+          interruptedTexts.unshift(String(pm.text).trim());
+        }
+      }
+      for (let i = 0; i < state.messages.length; i += 1) {
+        if (state.messages[i] && state.messages[i].interruptedBeforeReply) {
+          delete state.messages[i].interruptedBeforeReply;
+          clearedInterruptedFlag = true;
+        }
+      }
+
       const replyNow = Date.now();
       const botMsg = {
         id: createId(),
@@ -4227,7 +4276,9 @@
         ...buildMsgTimestampFields(replyNow),
       };
       state.messages.push(botMsg);
-      saveJson(STORAGE_KEYS.messages, state.messages);
+      if (clearedInterruptedFlag || !skipAddingUserMessage || botMsg) {
+        saveJson(STORAGE_KEYS.messages, state.messages);
+      }
       state.lastExchangeAt = replyNow;
       saveJson(STORAGE_KEYS.lastExchangeAt, replyNow);
 
@@ -4239,12 +4290,35 @@
         hideError();
       }
 
-      maybeExtractMemory(cleanText, parsedReply.reply, exchangeNow, priorMessages.slice(-6));
+      const extractionUserText =
+        interruptedTexts.length > 0
+          ? Array.from(new Set([...interruptedTexts, cleanText].filter(Boolean))).join('\n')
+          : cleanText;
+      maybeExtractMemory(extractionUserText, parsedReply.reply, exchangeNow, priorMessages.slice(-6));
       return {
         reply: parsedReply.reply,
         emotion: parsedReply.emotion,
       };
     } catch (err) {
+      if (err && err.name === 'AbortError') {
+        if (userMsg) {
+          userMsg.interruptedBeforeReply = true;
+          saveJson(STORAGE_KEYS.messages, state.messages);
+        }
+        state.lastExchangeAt = prevLastExchangeAt;
+        if (prevLastExchangeAt !== null && prevLastExchangeAt !== undefined) {
+          saveJson(STORAGE_KEYS.lastExchangeAt, prevLastExchangeAt);
+        } else {
+          try {
+            localStorage.removeItem(STORAGE_KEYS.lastExchangeAt);
+          } catch {
+            // ignore storage errors
+          }
+        }
+        if (!preSyncDone && !skipAddingUserMessage) {
+          runLocalEventSync();
+        }
+      }
       if (turnId === state.activeTurnId) {
         state.isSending = false;
         updateSendButtonState();
@@ -4270,18 +4344,7 @@
 
     const exchangeNow = Date.now();
     const priorMessages = state.messages.slice();
-    let previousExchangeAt = null;
-    if (priorMessages.length > 0) {
-      for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
-        const candidateMs = resolveMsgEpochMs(priorMessages[i]);
-        if (candidateMs !== null) {
-          previousExchangeAt = candidateMs;
-          break;
-        }
-      }
-    } else {
-      previousExchangeAt = resolveMsgEpochMs(state.lastExchangeAt);
-    }
+    const previousExchangeAt = resolvePreviousSubstantialExchangeMs(priorMessages);
 
     state.isSending = true;
     updateSendButtonState();
@@ -4291,7 +4354,7 @@
       if (state.pendingExtractionPromise) {
         await Promise.race([
           state.pendingExtractionPromise,
-          new Promise((resolve) => setTimeout(resolve, 1200)),
+          new Promise((resolve) => setTimeout(resolve, 2000)),
         ]);
         if (isStale()) {
           throw createTurnAbortError();
@@ -4374,12 +4437,11 @@
       sender: 'pauline',
       text: String(greetingResult.reply).trim(),
       emotion: greetingResult.emotion || 'neutre',
+      isVoiceGreeting: true,
       ...buildMsgTimestampFields(replyNow),
     };
     state.messages.push(botMsg);
     saveJson(STORAGE_KEYS.messages, state.messages);
-    state.lastExchangeAt = replyNow;
-    saveJson(STORAGE_KEYS.lastExchangeAt, replyNow);
     renderMessages();
     updateStatusLine();
   }

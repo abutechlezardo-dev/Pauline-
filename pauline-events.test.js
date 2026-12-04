@@ -725,3 +725,556 @@ test('Audit 3 : Persistance après fermeture et réouverture (active/partial/pla
   assert.equal(restoredPartial.steps[1].status, 'in_progress');
 });
 
+function parisEpochMs(isoDate, hhmm) {
+  const [y, m, d] = isoDate.split('-').map(Number);
+  const [hh, mm] = hhmm.split(':').map(Number);
+  const utcGuess = Date.UTC(y, m - 1, d, hh, mm, 0);
+  const probe = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Paris',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(utcGuess));
+  const map = {};
+  probe.forEach((p) => {
+    if (p.type !== 'literal') map[p.type] = p.value;
+  });
+  const gotUtc = Date.UTC(Number(map.year), Number(map.month) - 1, Number(map.day), Number(map.hour) % 24, Number(map.minute), 0);
+  return utcGuess - (gotUtc - utcGuess);
+}
+
+function createVoiceAndAppHarness({
+  initialNowMs,
+  initialMessages = [],
+  initialEvents = [],
+  initialLastExchangeAt = null,
+  delayChatMs = 0,
+}) {
+  const appCode = fs.readFileSync(path.join(PWA_DIR, 'app.js'), 'utf8');
+  const contextCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-context.js'), 'utf8');
+  const lifeCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-life.js'), 'utf8');
+  const speechCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-speech.js'), 'utf8');
+
+  let currentNowMs = initialNowMs;
+  const RealDate = Date;
+  function MockDate(...args) {
+    if (!(this instanceof MockDate)) {
+      return args.length === 0 ? new RealDate(currentNowMs).toString() : RealDate(...args);
+    }
+    if (args.length === 0) return new RealDate(currentNowMs);
+    return new RealDate(...args);
+  }
+  MockDate.now = () => currentNowMs;
+  MockDate.UTC = RealDate.UTC;
+  MockDate.parse = RealDate.parse;
+  MockDate.prototype = RealDate.prototype;
+
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add: (...names) => names.forEach((n) => set.add(n)),
+      remove: (...names) => names.forEach((n) => set.delete(n)),
+      toggle: (name, force) => {
+        if (force === undefined) {
+          if (set.has(name)) { set.delete(name); return false; }
+          set.add(name); return true;
+        }
+        if (force) set.add(name); else set.delete(name);
+        return Boolean(force);
+      },
+      contains: (name) => set.has(name),
+    };
+  }
+  function makeDomEl(id) {
+    const attrs = {};
+    return {
+      id,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      placeholder: '',
+      disabled: false,
+      title: '',
+      style: {},
+      dataset: {},
+      scrollHeight: 40,
+      scrollTop: 0,
+      classList: makeClassList(),
+      children: [],
+      appendChild(c) { this.children.push(c); return c; },
+      append(...items) { this.children.push(...items); },
+      prepend(...items) { this.children.unshift(...items); },
+      remove() {},
+      focus() {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] || null; },
+      addEventListener() {},
+    };
+  }
+
+  const storageMap = new Map();
+  storageMap.set('pauline_pwa_settings_v1', JSON.stringify({ apiKey: 'test-key', userName: 'Marc', voiceEnabled: false }));
+  storageMap.set('pauline_pwa_messages_v1', JSON.stringify(initialMessages));
+  storageMap.set('pauline_pwa_events_v1', JSON.stringify(initialEvents));
+  if (initialLastExchangeAt !== null) {
+    storageMap.set('pauline_pwa_last_exchange_at_v1', JSON.stringify(initialLastExchangeAt));
+  }
+
+  const domMap = new Map();
+  const getEl = (id) => {
+    if (!domMap.has(id)) domMap.set(id, makeDomEl(id));
+    return domMap.get(id);
+  };
+
+  let voiceBridge = null;
+  const geminiChatCalls = [];
+  const geminiExtractionCalls = [];
+
+  const windowObj = {
+    location: { origin: 'https://example.test' },
+    navigator: {
+      onLine: true,
+      userAgent: 'Mozilla/5.0',
+      serviceWorker: { getRegistration: async () => null },
+    },
+    matchMedia: () => ({ matches: false }),
+    addEventListener() {},
+    requestAnimationFrame: (cb) => setTimeout(cb, 0),
+    PaulineVoiceMode: {
+      init(bridge) {
+        voiceBridge = bridge;
+      },
+    },
+  };
+
+  const documentObj = {
+    visibilityState: 'visible',
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    createElement: (tag) => makeDomEl(tag),
+    addEventListener() {},
+  };
+
+  const ctx = vm.createContext({
+    window: windowObj,
+    document: documentObj,
+    navigator: windowObj.navigator,
+    requestAnimationFrame: windowObj.requestAnimationFrame,
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    fetch: async (url, init) => {
+      if (String(url).includes('open-meteo')) {
+        return {
+          ok: true,
+          json: async () => ({
+            current: {
+              temperature_2m: 20,
+              apparent_temperature: 20,
+              precipitation: 0,
+              rain: 0,
+              weather_code: 1,
+              wind_speed_10m: 6,
+              wind_gusts_10m: 10,
+              is_day: 1,
+            },
+          }),
+        };
+      }
+      const body = init && init.body ? JSON.parse(init.body) : {};
+      const isExtraction =
+        body.generationConfig && body.generationConfig.responseMimeType === 'application/json' && !body.systemInstruction;
+      if (!isExtraction) {
+        geminiChatCalls.push(body);
+        if (delayChatMs > 0) {
+          await new Promise((resolve, reject) => {
+            const tid = setTimeout(resolve, delayChatMs);
+            if (init && init.signal) {
+              if (init.signal.aborted) {
+                clearTimeout(tid);
+                const ae = new Error('Aborted');
+                ae.name = 'AbortError';
+                reject(ae);
+                return;
+              }
+              init.signal.addEventListener('abort', () => {
+                clearTimeout(tid);
+                const ae = new Error('Aborted');
+                ae.name = 'AbortError';
+                reject(ae);
+              }, { once: true });
+            }
+          });
+        }
+        const userTxt = JSON.stringify(body.contents || []);
+        const replyText = userTxt.includes('décroches le téléphone')
+          ? 'Allô ? Coucou mon cœur !'
+          : 'Coucou mon chéri, je t’écoute.';
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: JSON.stringify({ reply: replyText, emotion: 'tendresse' }) }] } }],
+          }),
+        };
+      }
+      geminiExtractionCalls.push(body);
+      return {
+        ok: true,
+        json: async () => ({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({ newMemories: [], eventUpdates: [] }) }] } }],
+        }),
+      };
+    },
+    AbortController,
+    Date: MockDate,
+    Intl,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+    RegExp,
+    Promise,
+    Error,
+    URL,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval() {},
+  });
+  windowObj.window = windowObj;
+  windowObj.document = documentObj;
+  windowObj.localStorage = ctx.localStorage;
+
+  vm.runInContext(contextCode, ctx, { filename: 'pwa/pauline-context.js' });
+  vm.runInContext(lifeCode, ctx, { filename: 'pwa/pauline-life.js' });
+  vm.runInContext(speechCode, ctx, { filename: 'pwa/pauline-speech.js' });
+  vm.runInContext(appCode, ctx, { filename: 'pwa/app.js' });
+
+  return {
+    getVoiceBridge: () => voiceBridge,
+    geminiChatCalls,
+    geminiExtractionCalls,
+    setNowMs: (ms) => { currentNowMs = ms; },
+    setDelayChatMs: (ms) => { delayChatMs = ms; },
+    getMessages: () => JSON.parse(storageMap.get('pauline_pwa_messages_v1') || '[]'),
+    getEvents: () => JSON.parse(storageMap.get('pauline_pwa_events_v1') || '[]'),
+    getLastExchangeAt: () => {
+      const raw = storageMap.get('pauline_pwa_last_exchange_at_v1');
+      return raw ? JSON.parse(raw) : null;
+    },
+  };
+}
+
+test('Test A — Durée annoncée en cours (« parc 20 min » puis rappel 12 min plus tard, et dépassement sans auto-done)', () => {
+  const pc = loadPaulineContextHarness();
+  const createId = makeIdFactory();
+  const t1700 = parisEpochMs('2026-07-15', '17:00');
+  const state = { events: [], memories: [], memoryUsage: {} };
+
+  // 1) À 17:00 : annonce d'une activité déjà en cours avec durée et étape suivante
+  const r0 = pc.syncEventsFromUserMessage(
+    'Je suis au parc, je vais encore rester 20 minutes et ensuite je rentrerai chez moi.',
+    state,
+    createId,
+    t1700
+  );
+  assert.equal(r0.eventsChanged, true);
+  assert.equal(state.events.length, 1);
+
+  const ev = state.events[0];
+  assert.equal(ev.status, 'in_progress');
+  assert.equal(ev.durationMinutes, 20);
+  assert.equal(ev.lastConfirmedAt, t1700);
+  assert.equal(ev.steps.length, 2);
+  assert.equal(ev.steps[0].status, 'in_progress');
+  assert.equal(ev.steps[0].confirmedAt, t1700);
+  assert.match(ev.steps[0].label, /parc/i);
+  assert.equal(ev.steps[1].status, 'pending');
+  assert.match(ev.steps[1].label, /rentrer/i);
+
+  // Vérification de la distinction stricte durationMinutes vs offsetMinutes sur les formulations françaises
+  const dur1 = pc.extractFrenchTimingFromText('Je reste encore 20 minutes', t1700);
+  assert.equal(dur1.durationMinutes, 20);
+  assert.equal(dur1.offsetMinutes, null);
+  const dur2 = pc.extractFrenchTimingFromText('Je vais marcher pendant une demi-heure', t1700);
+  assert.equal(dur2.durationMinutes, 30);
+  assert.equal(dur2.offsetMinutes, null);
+  const dur3 = pc.extractFrenchTimingFromText('Je reste au parc pour une heure', t1700);
+  assert.equal(dur3.durationMinutes, 60);
+  assert.equal(dur3.offsetMinutes, null);
+  const dur4 = pc.extractFrenchTimingFromText('Je vais encore attendre 10 minutes', t1700);
+  assert.equal(dur4.durationMinutes, 10);
+  assert.equal(dur4.offsetMinutes, null);
+
+  // 2) À 17:12 (+12 min) : reste environ 8 min, fin estimée ~17 h 20, étape suivante non confirmée
+  const t1712 = t1700 + 12 * 60000;
+  const prompt1712 = pc.formatEventsForPrompt(state.events, new Date(t1712), []);
+  assert.match(prompt1712, /EN COURS CONFIRMÉ/);
+  assert.match(prompt1712, /DURÉE ANNONCÉE : 20 minutes/);
+  assert.match(prompt1712, /TEMPS ÉCOULÉ : environ 12 minutes/);
+  assert.match(prompt1712, /TEMPS RESTANT ESTIMÉ : environ 8 minutes/);
+  assert.match(prompt1712, /FIN ESTIMÉE : 17 h 20/);
+  assert.match(prompt1712, /2\. ○ \[À VENIR — NON COMMENCÉ\] Rentrer chez moi/);
+  assert.equal(ev.status, 'in_progress');
+  assert.equal(ev.steps[1].status, 'pending');
+
+  const sys1712 = pc.buildPaulineSystemInstruction({
+    userMessage: 'Coucou',
+    userName: 'Marc',
+    messages: [{ sender: 'user', text: 'Je suis au parc...', createdAtMs: t1700 }],
+    events: state.events,
+    memories: [],
+    now: new Date(t1712),
+  });
+  assert.match(sys1712, /TEMPS RESTANT ESTIMÉ : environ 8 minutes/);
+  assert.match(sys1712, /SUIVI DES DURÉES ANNONCÉES/);
+
+  // 3) À 17:35 (+35 min, soit +15 min au-delà de la durée initiale) : dépassement signalé MAIS jamais auto-complété en done !
+  const t1735 = t1700 + 35 * 60000;
+  const prompt1735 = pc.formatEventsForPrompt(state.events, new Date(t1735), []);
+  assert.match(prompt1735, /FIN ESTIMÉE : 17 h 20 — DÉLAI ANNONCÉ DÉPASSÉ \(depuis 15 minutes sans confirmation\)/);
+  assert.equal(ev.status, 'in_progress');
+  assert.equal(ev.steps[1].status, 'pending');
+  assert.doesNotMatch(prompt1735, /ÉVÉNEMENTS RÉELLEMENT TERMINÉS/);
+});
+
+test('Test B — Délai futur (« dans 10 minutes » vs « pendant 30 minutes ») sans passage automatique à in_progress ou done', () => {
+  const pc = loadPaulineContextHarness();
+  const createId = makeIdFactory();
+  const t1700 = parisEpochMs('2026-07-15', '17:00');
+  const state = { events: [], memories: [], memoryUsage: {} };
+
+  // Délais futurs vs durées
+  const off1 = pc.extractFrenchTimingFromText('Je rentre dans 10 minutes.', t1700);
+  assert.equal(off1.offsetMinutes, 10);
+  assert.equal(off1.durationMinutes, null);
+  const off2 = pc.extractFrenchTimingFromText("Je pars dans un quart d'heure.", t1700);
+  assert.equal(off2.offsetMinutes, 15);
+  assert.equal(off2.durationMinutes, null);
+  const off3 = pc.extractFrenchTimingFromText('Je passerai te voir dans deux heures.', t1700);
+  assert.equal(off3.offsetMinutes, 120);
+  assert.equal(off3.durationMinutes, null);
+
+  // Annonce "Je rentre dans 10 minutes." à 17:00 -> planned à 17:10
+  const res = pc.syncEventsFromUserMessage('Je rentre dans 10 minutes.', state, createId, t1700);
+  assert.equal(res.eventsChanged, true);
+  assert.equal(state.events.length, 1);
+  const ev = state.events[0];
+  assert.equal(ev.status, 'planned');
+  assert.equal(ev.durationMinutes, null);
+  assert.equal(ev.scheduledTime, '17:10');
+  assert.equal(ev.scheduledAtMs, t1700 + 10 * 60000);
+
+  // À 17:05 : toujours planned, prévu dans 5 minutes
+  const p1705 = pc.formatEventsForPrompt(state.events, new Date(t1700 + 5 * 60000), []);
+  assert.match(p1705, /PRÉVU DANS 5 MINUTES/);
+  assert.equal(ev.status, 'planned');
+
+  // À 17:15 : horaire prévu dépassé de 5 minutes, toujours planned (jamais auto-done !)
+  const p1715 = pc.formatEventsForPrompt(state.events, new Date(t1700 + 15 * 60000), []);
+  assert.match(p1715, /HORAIRE DÉPASSÉ DEPUIS 5 MINUTES SANS CONFIRMATION \(TOUJOURS NON COMMENCÉ\)/);
+  assert.equal(ev.status, 'planned');
+});
+
+test('Test C — Appel vocal précédé d’un « Allô ? » automatique conserve l’écart réel (17h00 -> 18h30 = 1 h 30)', async () => {
+  const t1700 = parisEpochMs('2026-07-15', '17:00');
+  const t1830 = parisEpochMs('2026-07-15', '18:30');
+
+  const harness = createVoiceAndAppHarness({
+    initialNowMs: t1830,
+    initialLastExchangeAt: t1700,
+    initialMessages: [
+      { id: 'm1', sender: 'user', text: 'À tout à l’heure mon cœur !', createdAtMs: t1700 - 30000, parisDate: '2026-07-15', parisTime: '16:59', timeZone: 'Europe/Paris' },
+      { id: 'm2', sender: 'pauline', text: 'À tout à l’heure mon amour !', emotion: 'tendresse', createdAtMs: t1700, parisDate: '2026-07-15', parisTime: '17:00', timeZone: 'Europe/Paris' },
+    ],
+  });
+
+  const bridge = harness.getVoiceBridge();
+  assert.ok(bridge, 'Bridge PaulineVoiceMode initialisé');
+
+  // 1) Décrochage appel à 18h30 -> greeting automatique "Allô ? ..."
+  const greeting = await bridge.fetchVoiceGreeting();
+  bridge.commitVoiceGreeting(greeting);
+
+  const msgsAfterGreeting = harness.getMessages();
+  const greetingMsg = msgsAfterGreeting[msgsAfterGreeting.length - 1];
+  assert.equal(greetingMsg.isVoiceGreeting, true);
+  assert.equal(harness.getLastExchangeAt(), t1700, 'Le message automatique Allô ne doit pas écraser lastExchangeAt');
+
+  // 2) 10 secondes plus tard à 18h30, premier vrai message vocal de l'utilisateur
+  harness.setNowMs(t1830 + 10000);
+  await bridge.sendVoiceTurn("Coucou ma puce, comment s'est passée ta fin d'après-midi ?");
+
+  assert.equal(harness.geminiChatCalls.length, 2);
+  const firstTurnPayload = harness.geminiChatCalls[1];
+  const sysPrompt = firstTurnPayload.systemInstruction.parts[0].text;
+  const lastContentPart = firstTurnPayload.contents[firstTurnPayload.contents.length - 1].parts[0].text;
+
+  assert.match(sysPrompt, /Dernier échange horodaté : aujourd'hui à 17:00 \(temps exact écoulé jusqu’à maintenant : 1 heure et 30 minutes\)/);
+  assert.match(sysPrompt, /accueil automatique d'appel/);
+  assert.match(lastContentPart, /MAINTENANT · \+1 heure et 30 minutes depuis le dernier véritable échange/);
+});
+
+test('Test D — Interruption (AbortError) en mode vocal préserve le message, ses durées/événements et la continuité à la reprise', async () => {
+  const t1700 = parisEpochMs('2026-07-15', '17:00');
+  const t1705 = parisEpochMs('2026-07-15', '17:05');
+  const t1712 = parisEpochMs('2026-07-15', '17:12');
+
+  const harness = createVoiceAndAppHarness({
+    initialNowMs: t1705,
+    initialLastExchangeAt: t1700,
+    initialMessages: [
+      { id: 'm1', sender: 'user', text: 'Je pars prendre l’air.', createdAtMs: t1700 - 15000, parisDate: '2026-07-15', parisTime: '16:59', timeZone: 'Europe/Paris' },
+      { id: 'm2', sender: 'pauline', text: 'Profite bien mon cœur !', emotion: 'joie', createdAtMs: t1700, parisDate: '2026-07-15', parisTime: '17:00', timeZone: 'Europe/Paris' },
+    ],
+    delayChatMs: 80,
+  });
+
+  const bridge = harness.getVoiceBridge();
+  const ac = new AbortController();
+
+  // Tour vocal à 17h05 interrompu pendant la réflexion (AbortError)
+  const turnPromise = bridge.sendVoiceTurn(
+    'Je suis au parc, je vais encore rester 20 minutes et ensuite je rentrerai chez moi.',
+    { signal: ac.signal }
+  );
+  setTimeout(() => ac.abort(), 15);
+  await assert.rejects(turnPromise, (err) => err && err.name === 'AbortError');
+
+  // 1) Le message interrompu doit être conservé et marqué interruptedBeforeReply, et lastExchangeAt restauré à 17h00
+  const msgsAfterAbort = harness.getMessages();
+  assert.equal(msgsAfterAbort.length, 3);
+  assert.equal(msgsAfterAbort[2].sender, 'user');
+  assert.match(msgsAfterAbort[2].text, /parc.*20 minutes/i);
+  assert.equal(msgsAfterAbort[2].interruptedBeforeReply, true);
+  assert.equal(harness.getLastExchangeAt(), t1700, 'lastExchangeAt ne doit pas être écrasé par un tour interrompu');
+
+  // 2) L'événement parc (in_progress, durationMinutes=20, étape 2 pending) doit déjà être synchronisé et persisté
+  const eventsAfterAbort = harness.getEvents();
+  assert.equal(eventsAfterAbort.length, 1);
+  assert.equal(eventsAfterAbort[0].status, 'in_progress');
+  assert.equal(eventsAfterAbort[0].durationMinutes, 20);
+  assert.equal(eventsAfterAbort[0].steps[0].status, 'in_progress');
+  assert.equal(eventsAfterAbort[0].steps[1].status, 'pending');
+
+  // 3) Reprise à 17h12 (+7 min depuis 17h05, +12 min depuis 17h00)
+  harness.setDelayChatMs(0);
+  harness.setNowMs(t1712);
+  await bridge.sendVoiceTurn("Tu m'as entendu ?");
+
+  assert.equal(harness.geminiChatCalls.length, 2);
+  const resumePayload = harness.geminiChatCalls[1];
+  const resumeSys = resumePayload.systemInstruction.parts[0].text;
+  const resumeUserContent = resumePayload.contents[resumePayload.contents.length - 1].parts[0].text;
+
+  // Vérifier que le message interrompu et l'écart réel figurent clairement dans le contexte
+  assert.match(resumeSys, /interrompu avant réponse de Pauline/);
+  assert.match(resumeSys, /Dernier échange horodaté : aujourd'hui à 17:00 \(temps exact écoulé jusqu’à maintenant : 12 minutes\)/);
+  assert.match(resumeSys, /DURÉE ANNONCÉE : 20 minutes/);
+  assert.match(resumeSys, /TEMPS ÉCOULÉ : environ 7 minutes/);
+  assert.match(resumeSys, /TEMPS RESTANT ESTIMÉ : environ 13 minutes/);
+  assert.match(resumeUserContent, /message interrompu avant réponse de Pauline/);
+  assert.match(resumeUserContent, /\+12 minutes depuis le dernier véritable échange/);
+
+  // 4) Après réponse de Pauline, le drapeau interruptedBeforeReply est nettoyé et l'extraction couvre bien les deux messages
+  const msgsAfterResume = harness.getMessages();
+  assert.equal(msgsAfterResume[2].interruptedBeforeReply, undefined);
+  assert.equal(msgsAfterResume[msgsAfterResume.length - 1].sender, 'pauline');
+
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(harness.geminiExtractionCalls.length, 1);
+  const extractionText = harness.geminiExtractionCalls[0].contents[0].parts[0].text;
+  assert.match(extractionText, /Je suis au parc, je vais encore rester 20 minutes/);
+  assert.match(extractionText, /Tu m'as entendu \?/);
+});
+
+test('Test E — Délais futurs en toutes lettres (« quart d’heure », « demi-heure », « deux heures », « quinze minutes », « 10 minutes ») créent un événement planned sans faux départ immédiat', () => {
+  const pc = loadPaulineContextHarness();
+  const createId = makeIdFactory();
+  const t1700 = parisEpochMs('2026-07-15', '17:00');
+
+  const cases = [
+    { phrase: "Je pars dans un quart d'heure.", expectedTime: '17:15', expectedOffset: 15, expectedTitle: 'Partir' },
+    { phrase: 'Je rentre dans une demi-heure.', expectedTime: '17:30', expectedOffset: 30, expectedTitle: 'Rentrer' },
+    { phrase: 'Je pars dans deux heures.', expectedTime: '19:00', expectedOffset: 120, expectedTitle: 'Partir' },
+    { phrase: 'Je rentre dans quinze minutes.', expectedTime: '17:15', expectedOffset: 15, expectedTitle: 'Rentrer' },
+    { phrase: 'Je pars dans 10 minutes.', expectedTime: '17:10', expectedOffset: 10, expectedTitle: 'Partir' },
+  ];
+
+  for (const c of cases) {
+    const state = { events: [], memories: [], memoryUsage: {} };
+    const timing = pc.extractFrenchTimingFromText(c.phrase, t1700);
+    assert.equal(timing.offsetMinutes, c.expectedOffset, `offsetMinutes pour "${c.phrase}"`);
+    assert.equal(timing.durationMinutes, null, `durationMinutes null pour "${c.phrase}"`);
+    assert.equal(timing.scheduledTime, c.expectedTime, `scheduledTime pour "${c.phrase}"`);
+
+    const res = pc.syncEventsFromUserMessage(c.phrase, state, createId, t1700);
+    assert.equal(res.eventsChanged, true, `eventsChanged pour "${c.phrase}"`);
+    assert.equal(state.events.length, 1, `1 événement créé pour "${c.phrase}"`);
+    assert.equal(state.events[0].status, 'planned', `status planned pour "${c.phrase}"`);
+    assert.equal(state.events[0].title, c.expectedTitle, `title pour "${c.phrase}"`);
+    assert.equal(state.events[0].scheduledTime, c.expectedTime, `heure prévue pour "${c.phrase}"`);
+    assert.equal(state.events[0].scheduledAtMs, t1700 + c.expectedOffset * 60000);
+    assert.equal(state.events[0].durationMinutes, null);
+
+    const prompt = pc.formatEventsForPrompt(state.events, new Date(t1700), []);
+    assert.match(prompt, /Événements PRÉVUS/);
+    assert.match(prompt, new RegExp(c.expectedTime));
+  }
+
+  // Vérifier qu'un délai futur en toutes lettres ne transforme jamais un événement existant (planned ou in_progress) en départ immédiat
+  const stateWithOngoing = {
+    events: [
+      {
+        id: 'ev-ongoing-parc',
+        title: 'Au parc',
+        status: 'in_progress',
+        steps: [{ id: 'step-1', label: 'Au parc', status: 'in_progress', confirmedAt: t1700 - 300000 }],
+        durationMinutes: 20,
+        lastConfirmedAt: t1700 - 300000,
+        createdAt: t1700 - 300000,
+        updatedAt: t1700 - 300000,
+      },
+    ],
+  };
+  const rFuture = pc.syncEventsFromUserMessage("Je pars dans un quart d'heure.", stateWithOngoing, createId, t1700, []);
+  assert.equal(rFuture.eventsChanged, true);
+  const parcEv = stateWithOngoing.events.find((e) => e.id === 'ev-ongoing-parc');
+  const departEv = stateWithOngoing.events.find((e) => e.id !== 'ev-ongoing-parc');
+  assert.equal(parcEv.status, 'in_progress', "L'activité en cours reste intacte");
+  assert.equal(parcEv.durationMinutes, 20);
+  assert.equal(departEv.status, 'planned', 'Le départ annoncé dans un quart d’heure reste planned');
+  assert.equal(departEv.scheduledTime, '17:15');
+
+  const stateWithPlanned = {
+    events: [
+      {
+        id: 'ev-planned-auchan',
+        title: 'Aller chercher ma mère',
+        status: 'planned',
+        steps: [{ id: 'step-1', label: 'Aller chercher ma mère', status: 'pending', confirmedAt: null }],
+        lastConfirmedAt: t1700 - 600000,
+        createdAt: t1700 - 600000,
+        updatedAt: t1700 - 600000,
+      },
+    ],
+  };
+  pc.syncEventsFromUserMessage("Je pars dans un quart d'heure.", stateWithPlanned, createId, t1700, []);
+  const plannedEv = stateWithPlanned.events.find((e) => e.id === 'ev-planned-auchan');
+  assert.equal(plannedEv.status, 'planned', "Un événement prévu ne passe jamais à in_progress sur un délai futur");
+  assert.equal(plannedEv.steps[0].status, 'pending');
+});
+
+

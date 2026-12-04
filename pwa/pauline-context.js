@@ -425,6 +425,46 @@
     );
   }
 
+  function formatHourParisFr(epochMs, refIsoDate) {
+    if (!isValidEpochMs(Number(epochMs))) return '';
+    const p = getParisParts(new Date(Number(epochMs)));
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const hhmm = pad2(p.hour) + ' h ' + pad2(p.minute);
+    if (refIsoDate && p.isoDate !== refIsoDate) {
+      return hhmm + ' (' + p.isoDate + ')';
+    }
+    return hhmm;
+  }
+
+  function isTechnicalOrInterruptedMessage(msg) {
+    if (!msg || typeof msg !== 'object') return false;
+    return Boolean(msg.isVoiceGreeting || msg.interruptedBeforeReply);
+  }
+
+  function resolveLastSubstantialExchangeMs(messages, explicitPreviousExchangeAt) {
+    const explicitMs = resolveMessageEpochMs(explicitPreviousExchangeAt);
+    if (explicitMs !== null) {
+      return explicitMs;
+    }
+    if (Array.isArray(messages)) {
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const msg = messages[i];
+        if (!msg || isTechnicalOrInterruptedMessage(msg)) continue;
+        const candidateMs = resolveMessageEpochMs(msg);
+        if (candidateMs !== null) {
+          return candidateMs;
+        }
+      }
+      for (let i = messages.length - 1; i >= 0; i -= 1) {
+        const candidateMs = resolveMessageEpochMs(messages[i]);
+        if (candidateMs !== null) {
+          return candidateMs;
+        }
+      }
+    }
+    return null;
+  }
+
   function resolveMessageEpochMs(msgOrTs) {
     if (msgOrTs === null || msgOrTs === undefined || msgOrTs === '') return null;
     if (typeof msgOrTs === 'number') {
@@ -443,6 +483,7 @@
     if (typeof msgOrTs === 'object') {
       const candidates = [
         msgOrTs.createdAt,
+        msgOrTs.createdAtMs,
         msgOrTs.sentAtMs,
         msgOrTs.timestamp,
         msgOrTs.sentAt,
@@ -1105,55 +1146,140 @@
     return false;
   }
 
+  const FRENCH_NUMBER_WORDS = {
+    un: 1,
+    une: 1,
+    deux: 2,
+    trois: 3,
+    quatre: 4,
+    cinq: 5,
+    six: 6,
+    sept: 7,
+    huit: 8,
+    neuf: 9,
+    dix: 10,
+    onze: 11,
+    douze: 12,
+    quinze: 15,
+    vingt: 20,
+    'vingt-cinq': 25,
+    trente: 30,
+    quarante: 40,
+    'quarante-cinq': 45,
+    cinquante: 50,
+  };
+
+  const DURATION_EXPR_SRC =
+    "(?:trois\\s+quarts\\s+d['’]heure|deux\\s+quarts\\s+d['’]heure|(?:un|une|1)\\s+quart\\s+d['’]heure|(?:une\\s+)?demi[\\s-]heure|\\d{1,2}\\s*h\\s*\\d{2}|(?:\\d+|un|une|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|quinze|vingt-cinq|vingt|trente|quarante-cinq|quarante|cinquante)\\s+(?:heures?\\s+et\\s+demie|minutes?|min|heures?|h))";
+
+  function parseFrenchDurationPhrase(rawExpr) {
+    const clean = String(rawExpr || '')
+      .toLowerCase()
+      .replace(/[’']/g, "'")
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) return null;
+
+    if (/^trois\s+quarts\s+d'heure$/i.test(clean)) return 45;
+    if (/^deux\s+quarts\s+d'heure$/i.test(clean)) return 30;
+    if (/^(?:un|une|1)\s+quart\s+d'heure$/i.test(clean)) return 15;
+    if (/^(?:une\s+)?demi[\s-]heure$/i.test(clean)) return 30;
+
+    const hmMatch = clean.match(/^(\d{1,2})\s*h\s*(\d{2})$/i);
+    if (hmMatch) {
+      const mins = Number(hmMatch[1]) * 60 + Number(hmMatch[2]);
+      return mins > 0 && mins <= MAX_EVENT_OFFSET_MINUTES ? mins : null;
+    }
+
+    const halfHourMatch = clean.match(
+      /^(\d+|un|une|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze)\s+heures?\s+et\s+demie$/i
+    );
+    if (halfHourMatch) {
+      const rawH = halfHourMatch[1];
+      const hVal = /^\d+$/.test(rawH) ? Number(rawH) : FRENCH_NUMBER_WORDS[rawH] || 0;
+      const mins = hVal > 0 ? hVal * 60 + 30 : 0;
+      return mins > 0 && mins <= MAX_EVENT_OFFSET_MINUTES ? mins : null;
+    }
+
+    const stdMatch = clean.match(
+      /^(\d+|un|une|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|quinze|vingt-cinq|vingt|trente|quarante-cinq|quarante|cinquante)\s+(minutes?|min|heures?|h)$/i
+    );
+    if (stdMatch) {
+      const rawVal = stdMatch[1];
+      const num = /^\d+$/.test(rawVal) ? Number(rawVal) : FRENCH_NUMBER_WORDS[rawVal] || 0;
+      const unit = stdMatch[2];
+      if (num > 0) {
+        const mins = unit.startsWith('h') ? num * 60 : num;
+        return mins > 0 && mins <= MAX_EVENT_OFFSET_MINUTES ? mins : null;
+      }
+    }
+    return null;
+  }
+
   function extractFrenchTimingFromText(rawText, nowMs) {
     const text = String(rawText || '');
     const result = {
       offsetMinutes: null,
+      durationMinutes: null,
       scheduledDate: '',
       scheduledTime: '',
       scheduledPeriod: '',
       scheduledAtMs: null,
     };
-    const nowParts = getParisParts(new Date(nowMs));
+    const safeNowMs = isValidEpochMs(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const nowParts = getParisParts(new Date(safeNowMs));
 
-    const relMatch = text.match(
-      /\bdans\s+(?:environ\s+)?(\d+|une?|deux|trois|quatre|cinq|dix|quinze|vingt|trente|quarante|demi(?:e)?)(?:\s+(minutes?|min|heures?|h))?\b/i
-    );
-    const demiHeureMatch = text.match(/\bdans\s+une\s+demi[\s-]heure\b/i);
-    if (demiHeureMatch) {
-      result.offsetMinutes = 30;
-    } else if (relMatch) {
-      const wordNumMap = {
-        un: 1,
-        une: 1,
-        deux: 2,
-        trois: 3,
-        quatre: 4,
-        cinq: 5,
-        dix: 10,
-        quinze: 15,
-        vingt: 20,
-        trente: 30,
-        quarante: 40,
-      };
-      const rawVal = relMatch[1].toLowerCase();
-      const num = /^\d+$/.test(rawVal) ? Number(rawVal) : wordNumMap[rawVal] || 0;
-      const unit = (relMatch[2] || '').toLowerCase();
-      if (num > 0) {
-        result.offsetMinutes = unit.startsWith('h') ? num * 60 : num;
+    // 1. Délai avant le début d'une action future ("dans 10 minutes", "dans un quart d'heure", "dans deux heures")
+    const offsetRe = new RegExp('\\bdans\\s+(?:environ\\s+)?(' + DURATION_EXPR_SRC + ')\\b', 'i');
+    const offsetMatch = text.match(offsetRe);
+    if (offsetMatch) {
+      const parsedOffset = parseFrenchDurationPhrase(offsetMatch[1]);
+      if (parsedOffset && parsedOffset > 0 && parsedOffset <= MAX_EVENT_OFFSET_MINUTES) {
+        result.offsetMinutes = parsedOffset;
+        const targetMs = safeNowMs + parsedOffset * 60000;
+        if (isValidEpochMs(targetMs)) {
+          const tp = getParisParts(new Date(targetMs));
+          result.scheduledAtMs = targetMs;
+          result.scheduledDate = tp.isoDate;
+          result.scheduledTime = tp.timeStr;
+          result.scheduledPeriod = getDayPeriod(tp.hour);
+        }
       }
     }
 
-    if (result.offsetMinutes && result.offsetMinutes > 0 && result.offsetMinutes <= MAX_EVENT_OFFSET_MINUTES) {
-      const targetMs = nowMs + result.offsetMinutes * 60000;
-      if (isValidEpochMs(targetMs)) {
-        const tp = getParisParts(new Date(targetMs));
-        result.scheduledAtMs = targetMs;
-        result.scheduledDate = tp.isoDate;
-        result.scheduledTime = tp.timeStr;
-        result.scheduledPeriod = getDayPeriod(tp.hour);
-        return result;
+    // 2. Durée prévue / restante d'une activité ("encore 20 minutes", "pendant une demi-heure", "pour une heure")
+    const textWithoutDans = text.replace(
+      new RegExp('\\bdans\\s+(?:environ\\s+)?' + DURATION_EXPR_SRC + '\\b', 'gi'),
+      ' '
+    );
+    const durationPatterns = [
+      new RegExp('\\b(?:pendant|durant|pour)\\s+(?:environ\\s+|au\\s+moins\\s+)?(' + DURATION_EXPR_SRC + ')\\b', 'i'),
+      new RegExp(
+        '\\b(?:rester|reste|restons|attendre|attends|attend|marcher|marche|courir|cours|travailler|travaille|conduire|conduis|lire|lis|jouer|joue|me\\s+reposer|me\\s+repose|promener|balader)\\s+(?:encore\\s+|environ\\s+|au\\s+moins\\s+)?(' +
+          DURATION_EXPR_SRC +
+          ')\\b',
+        'i'
+      ),
+      new RegExp('\\bencore\\s+(?:environ\\s+|au\\s+moins\\s+)?(' + DURATION_EXPR_SRC + ')\\b', 'i'),
+    ];
+    for (let i = 0; i < durationPatterns.length; i += 1) {
+      const m = textWithoutDans.match(durationPatterns[i]);
+      if (!m) continue;
+      if (i === 2) {
+        const before = textWithoutDans.slice(0, m.index || 0).toLowerCase();
+        if (/\b(?:pas|toujours\s+pas|ne\s+\w+\s+pas)\s*$/.test(before)) {
+          continue;
+        }
       }
+      const parsedDuration = parseFrenchDurationPhrase(m[1]);
+      if (parsedDuration && parsedDuration > 0 && parsedDuration <= MAX_EVENT_OFFSET_MINUTES) {
+        result.durationMinutes = parsedDuration;
+        break;
+      }
+    }
+
+    if (result.scheduledAtMs) {
+      return result;
     }
 
     let baseIsoDate = '';
@@ -1195,7 +1321,23 @@
       .replace(/[.!?]+$/g, '')
       .replace(/^(?:de|d['’]|à|a|pour|et|ensuite|puis|après)\s+/i, '')
       .replace(/\s+(?:aujourd['’]hui|demain|ce\s+soir|ce\s+matin|cet\s+apr[eè]s[\s-]midi|dans\s+\d+\s*(?:min|minutes?|h|heures?)|[àa]\s*\d{1,2}\s*h(?:\s*\d{2})?)\s*$/i, '')
+      .replace(/\s+et$/i, '')
       .trim();
+  }
+
+  function cleanNextStepActionLabel(raw) {
+    let s = cleanStepFragment(raw);
+    s = s.replace(/^(?:je|j['’]|on)\s+(?:vais|dois|compte)\s+/i, '');
+    s = s.replace(/^(?:je\s+)?rentrerai\b/i, 'rentrer');
+    s = s.replace(/^(?:je\s+)?partirai\b/i, 'partir');
+    s = s.replace(/^(?:je\s+)?reviendrai\b/i, 'revenir');
+    s = s.replace(/^(?:je\s+)?passerai\b/i, 'passer');
+    s = s.replace(/^(?:je\s+)?rentre\b/i, 'rentrer');
+    s = s.replace(/^(?:je\s+)?pars\b/i, 'partir');
+    s = s.replace(/^(?:on\s+)?rentrera\b/i, 'rentrer');
+    s = cleanStepFragment(s);
+    if (!s) return '';
+    return s.charAt(0).toUpperCase() + s.slice(1);
   }
 
   function expandActionWithDestination(actionText) {
@@ -1221,12 +1363,64 @@
     return [cap];
   }
 
-  function parseCompositePlanFromFrenchText(rawText) {
+  function parseCompositePlanFromFrenchText(rawText, nowMsOverride) {
     const text = String(rawText || '').replace(/\s+/g, ' ').trim();
     if (!text) return null;
+    const nowMs = isValidEpochMs(Number(nowMsOverride)) ? Number(nowMsOverride) : Date.now();
+    const timing = extractFrenchTimingFromText(text, nowMs);
 
     // Détection d'intention vague plutôt que d'événement décidé
     const isVagueIntention = /\b(?:j['’]aimerais\s+bien|peut[\s-]être|je\s+pense\s+(?:aller|faire)|si\s+j['’]ai\s+le\s+temps|j['’]hésite)\b/i.test(text);
+    const hasNegation = /\b(?:ne\s+suis\s+pas|pas\s+encore|toujours\s+pas|ne\s+vais\s+pas|n['’]y\s+va\s+(?:pas|plus)|n['’]y\s+vais\s+(?:pas|plus))\b/i.test(text);
+
+    // 0. Activité déjà EN COURS ("Je suis au parc, je vais encore rester 20 minutes et ensuite je rentrerai chez moi.")
+    if (!hasNegation) {
+      const inProgressPlaceMatch = text.match(
+        /^(?:moi\s*,?\s*)?(?:je\s+suis|on\s+est)\s+((?:au|à\s+la|à\s+l['’]|en|dans|chez)\s+[^,.!?\n]{2,55})(?:\s*[,;.]\s*|\s+et\s+|\s+|$)(.*)$/i
+      );
+      if (inProgressPlaceMatch) {
+        const rawPlace = cleanStepFragment(inProgressPlaceMatch[1]);
+        const restClause = String(inProgressPlaceMatch[2] || '').trim();
+        const isNonPlaceState =
+          /^(?:en\s+(?:retard|avance|col[eè]re|forme|vie|train\s+de\s+dire|attente)|au\s+(?:bout|top|calme\s+chez|lit\s+pour\s+dormir)|dans\s+le\s+faux)/i.test(
+            rawPlace
+          ) || /\b(?:parti|arriv[eé]|rentr[eé]|en\s+route)\b/i.test(rawPlace);
+
+        if (rawPlace && !isNonPlaceState && (timing.durationMinutes || restClause)) {
+          const capPlace = rawPlace.charAt(0).toUpperCase() + rawPlace.slice(1);
+          const steps = [
+            { id: 'step-1', label: capPlace, status: 'in_progress', confirmedAt: nowMs },
+          ];
+          const nextLabels = [];
+          const seqNextMatch = restClause.match(
+            /\b(?:puis|ensuite|et\s+apr[eè]s|apr[eè]s)\s+([^.!?\n]{3,90})/i
+          );
+          if (seqNextMatch) {
+            const nextLbl = cleanNextStepActionLabel(seqNextMatch[1]);
+            if (nextLbl) nextLabels.push(nextLbl);
+          }
+          nextLabels.forEach((lbl, idx) => {
+            steps.push({
+              id: 'step-' + (idx + 2),
+              label: lbl,
+              status: 'pending',
+              confirmedAt: null,
+            });
+          });
+          const people = [];
+          if (/\b(?:ma\s+m[eè]re|maman)\b/i.test(text)) people.push('maman');
+          if (/\b(?:mon\s+p[eè]re|papa)\b/i.test(text)) people.push('papa');
+          return {
+            title: nextLabels.length > 0 ? capPlace + ' puis ' + nextLabels.join(' · ') : capPlace,
+            status: 'in_progress',
+            actor: 'user',
+            people,
+            steps,
+            durationMinutes: timing.durationMinutes || null,
+          };
+        }
+      }
+    }
 
     // 1. Forme composite "Je vais chercher X pour l'emmener / pour ... <suite>"
     const pickupBringMatch = text.match(
@@ -1253,6 +1447,7 @@
         actor: 'user',
         people,
         steps: rawSteps,
+        durationMinutes: timing.durationMinutes || null,
       };
     }
 
@@ -1262,7 +1457,7 @@
     );
     if (seqMatch) {
       const firstLabel = cleanStepFragment(seqMatch[1]);
-      const secondSteps = expandActionWithDestination(seqMatch[2]);
+      const secondSteps = expandActionWithDestination(seqMatch[2]).map(cleanNextStepActionLabel).filter(Boolean);
       if (firstLabel && secondSteps.length > 0) {
         const capFirst = firstLabel.charAt(0).toUpperCase() + firstLabel.slice(1);
         const rawSteps = [
@@ -1282,6 +1477,35 @@
           actor: 'user',
           people,
           steps: rawSteps,
+          durationMinutes: timing.durationMinutes || null,
+        };
+      }
+    }
+
+    // 2b. Activité en cours annoncée par durée de maintien ("Je reste encore 20 minutes", "Je reste au parc pour une heure", "Je vais encore attendre 10 minutes")
+    if (!hasNegation && timing.durationMinutes && !timing.offsetMinutes) {
+      const stayInProgressMatch = text.match(
+        /\b(?:je\s+(?:reste|suis\s+rest[eé]\w*|vais\s+encore\s+(?:rester|attendre)|attends(?:\s+encore)?)|on\s+(?:reste|attend(?:\s+encore)?))\b([^.!?\n]{0,80})/i
+      );
+      if (stayInProgressMatch) {
+        const cleanedPlace = cleanStepFragment(
+          stayInProgressMatch[1].replace(
+            new RegExp('\\b(?:encore|pendant|pour|durant|environ|au\\s+moins)\\b.*$', 'i'),
+            ''
+          )
+        );
+        const title = cleanedPlace
+          ? cleanedPlace.charAt(0).toUpperCase() + cleanedPlace.slice(1)
+          : /\battends?\b/i.test(text)
+            ? 'Attendre sur place'
+            : 'Rester sur place';
+        return {
+          title,
+          status: 'in_progress',
+          actor: 'user',
+          people: [],
+          steps: [{ id: 'step-1', label: title, status: 'in_progress', confirmedAt: nowMs }],
+          durationMinutes: timing.durationMinutes,
         };
       }
     }
@@ -1293,10 +1517,15 @@
     if (singleMatch) {
       const restTrimmed = singleMatch[1].trim();
       const firstWord = restTrimmed.split(/\s+/)[0] || '';
+      const hasDurationForStayOrWait =
+        Boolean(timing.durationMinutes) &&
+        /^(?:rester|attendre|encore\s+(?:rester|attendre))\b/i.test(restTrimmed);
       const isNonEventChat =
-        /^(?:bien|mieux|mal|voir|dire|dormir|manger|penser|essayer|pouvoir|devoir|etre|être|avoir|rester|rigoler|rire|pleurer|te|t['’]|me|m['’]|se|s['’]|vous|nous|y|en|la|le|les)$/i.test(
-          firstWord
-        ) || /^(?:aller\s+(?:me\s+coucher|dormir|manger|bien|mieux)|me\s+coucher|faire\s+(?:dodo|un\s+bisou|des\s+bisous))/i.test(restTrimmed);
+        (!hasDurationForStayOrWait &&
+          /^(?:bien|mieux|mal|voir|dire|dormir|manger|penser|essayer|pouvoir|devoir|etre|être|avoir|rester|rigoler|rire|pleurer|te|t['’]|me|m['’]|se|s['’]|vous|nous|y|en|la|le|les)$/i.test(
+            firstWord
+          )) ||
+        /^(?:aller\s+(?:me\s+coucher|dormir|manger|bien|mieux)|me\s+coucher|faire\s+(?:dodo|un\s+bisou|des\s+bisous))/i.test(restTrimmed);
       if (!isNonEventChat) {
         const subParts = expandActionWithDestination(restTrimmed);
         if (subParts.length > 0) {
@@ -1316,6 +1545,32 @@
                     confirmedAt: null,
                   }))
                 : [],
+            durationMinutes: timing.durationMinutes || null,
+          };
+        }
+      }
+    }
+
+    // 3b. Action future explicite avec délai ("Je rentre dans 10 minutes", "Je pars dans un quart d'heure", "Je passerai te voir dans deux heures")
+    if (!hasNegation && timing.offsetMinutes && timing.scheduledAtMs) {
+      const futureOffsetActionMatch = text.match(
+        /\b((?:je|on)\s+(?:rentre\w*|pars|partirai|part|reviens|reviendrai|file|sort\w*|passe\w*|arrive\w*|rejoins|monte\w*|descend\w*)[^.!?\n]{0,75})/i
+      );
+      if (futureOffsetActionMatch) {
+        const cleanedAction = cleanNextStepActionLabel(
+          futureOffsetActionMatch[1].replace(
+            new RegExp('\\bdans\\s+(?:environ\\s+)?' + DURATION_EXPR_SRC + '\\b', 'i'),
+            ''
+          )
+        );
+        if (cleanedAction) {
+          return {
+            title: cleanedAction,
+            status: isVagueIntention ? 'intention' : 'planned',
+            actor: 'user',
+            people: [],
+            steps: [],
+            durationMinutes: timing.durationMinutes || null,
           };
         }
       }
@@ -1593,7 +1848,14 @@
       return { eventsChanged: true, updatedEvent: activeTarget, ambiguous: false, ambiguousCandidates: [] };
     }
 
+    const timingHint = extractFrenchTimingFromText(clean, nowMs);
+    const hasWordFutureOffsetCue =
+      Boolean(timingHint && timingHint.offsetMinutes && timingHint.offsetMinutes > 0) ||
+      /\bdans\s+(?:environ\s+)?(?:quelques\s+(?:minutes?|heures?|instants?)|(?:un|une|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|quinze|vingt|vingt\s+cinq|trente|quarante|quarante\s+cinq|cinquante)\s+(?:minutes?|min|heures?|h(?:\s+et\s+demie)?)|(?:un|une|1)\s+quart\s+d\s+heure|(?:deux|trois)\s+quarts\s+d\s+heure|(?:une\s+)?demi[\s-]+heure|\d{1,2}\s*h\s*\d{2})\b/i.test(
+        norm
+      );
     const hasNegatedOrFutureCue =
+      hasWordFutureOffsetCue ||
       /\b(?:pas\s+encore|pas\s+tout\s+de\s+suite|toujours\s+pas|tout\s+a\s+l\s+heure|bientot|plus\s+tard|demain|ce\s+soir|dans\s+\d+\s*(?:min|minutes?|h|heures?)|a\s+\d{1,2}\s*h)\b/i.test(
         norm
       );
@@ -1760,10 +2022,45 @@
       }
     }
 
+    // 3e. Mise à jour d'une durée sur un événement actif ("Je reste encore 20 minutes", "On reste encore un quart d'heure")
+    const hasHardNegation = /\b(?:ne\s+suis\s+pas|pas\s+encore|toujours\s+pas|ne\s+vais\s+pas|ne\s+reste\s+pas)\b/i.test(
+      norm
+    );
+    if (!hasHardNegation && activeTarget) {
+      const durationTiming = extractFrenchTimingFromText(clean, nowMs);
+      const isStayOrDurationExtension =
+        Boolean(durationTiming.durationMinutes) &&
+        /\b(?:je\s+(?:reste|suis|attends|vais\s+encore\s+(?:rester|attendre))|on\s+(?:reste|est|attend))\b/i.test(
+          norm
+        );
+      if (isStayOrDurationExtension) {
+        activeTarget.durationMinutes = durationTiming.durationMinutes;
+        if (activeTarget.status === 'planned') {
+          if (Array.isArray(activeTarget.steps) && activeTarget.steps.length > 0) {
+            const firstIdx = activeTarget.steps.findIndex(
+              (s) => s.status === 'pending' || s.status === 'in_progress'
+            );
+            if (firstIdx >= 0) {
+              activeTarget.steps[firstIdx].status = 'in_progress';
+              activeTarget.steps[firstIdx].confirmedAt = activeTarget.steps[firstIdx].confirmedAt || nowMs;
+            }
+            activeTarget.status = reconcileEventStatusFromSteps(activeTarget, 'in_progress', nowMs);
+          } else {
+            activeTarget.status = 'in_progress';
+          }
+        }
+        activeTarget.lastConfirmedAt = nowMs;
+        activeTarget.lastConfirmedNote = clean.slice(0, 140);
+        activeTarget.updatedAt = nowMs;
+        return { eventsChanged: true, updatedEvent: activeTarget, ambiguous: false, ambiguousCandidates: [] };
+      }
+    }
+
     // 4. Annonce d'un nouveau projet / événement structuré
-    const plan = parseCompositePlanFromFrenchText(clean);
+    const plan = parseCompositePlanFromFrenchText(clean, nowMs);
     if (plan) {
       const timing = extractFrenchTimingFromText(clean, nowMs);
+      const effectiveDuration = plan.durationMinutes || timing.durationMinutes || null;
       const normTitle = normalizeText(plan.title);
       const duplicate = state.events.find((e) => {
         if (!e || e.status === 'done' || e.status === 'cancelled') return false;
@@ -1785,7 +2082,7 @@
           scheduledTime: timing.scheduledTime,
           scheduledPeriod: timing.scheduledPeriod,
           scheduledAtMs: timing.scheduledAtMs,
-          durationMinutes: null,
+          durationMinutes: effectiveDuration,
           details: '',
           outcome: '',
           lastConfirmedAt: nowMs,
@@ -1798,6 +2095,19 @@
           state.events = prioritizeEventsForContext(state.events).slice(0, 80);
         }
         return { eventsChanged: true, updatedEvent: newEv, ambiguous: false, ambiguousCandidates: [] };
+      }
+      if (effectiveDuration && !duplicate.durationMinutes) {
+        duplicate.durationMinutes = effectiveDuration;
+        if (plan.status === 'in_progress' && duplicate.status === 'planned') {
+          duplicate.status = 'in_progress';
+          if (Array.isArray(duplicate.steps) && duplicate.steps.length > 0 && duplicate.steps[0].status === 'pending') {
+            duplicate.steps[0].status = 'in_progress';
+            duplicate.steps[0].confirmedAt = nowMs;
+          }
+        }
+        duplicate.lastConfirmedAt = nowMs;
+        duplicate.updatedAt = nowMs;
+        return { eventsChanged: true, updatedEvent: duplicate, ambiguous: false, ambiguousCandidates: [] };
       }
     }
 
@@ -1848,16 +2158,30 @@
       } else if (ev.status === 'intention') {
         intentions.push({ ev, tag: 'INTENTION / ENVIE NON DÉCIDÉE' });
       } else if (ev.status === 'in_progress' || ev.status === 'partial') {
-        const refMs = Number(ev.lastConfirmedAt || ev.updatedAt || resolveEventTargetMs(ev) || 0);
+        const activeStep = Array.isArray(ev.steps)
+          ? ev.steps.find((s) => s && s.status === 'in_progress')
+          : null;
+        const refMs = Number(
+          (activeStep && activeStep.confirmedAt) ||
+            ev.lastConfirmedAt ||
+            ev.updatedAt ||
+            resolveEventTargetMs(ev) ||
+            ev.createdAt ||
+            0
+        );
+        const alreadyAsked = detectRecentPaulineFollowUp(ev, recentMessages);
+        const followUpFlag = alreadyAsked ? ' · DÉJÀ DEMANDÉ RÉCEMMENT (NE PAS RÉPÉTER)' : '';
         const sinceLabel =
           refMs > 0 && clock.nowMs >= refMs
             ? ' (dernière confirmation il y a ' + formatExactDurationFrench(clock.nowMs - refMs) + ')'
             : '';
         const tag =
-          ev.status === 'partial'
-            ? 'ÉTAPE INTERMÉDIAIRE ACCOMPLIE' + sinceLabel
-            : 'EN COURS CONFIRMÉ' + sinceLabel;
-        inProgressOrPartial.push({ ev, tag });
+          (ev.status === 'partial'
+            ? 'ÉTAPE INTERMÉDIAIRE ACCOMPLIE'
+            : 'EN COURS CONFIRMÉ') +
+          sinceLabel +
+          followUpFlag;
+        inProgressOrPartial.push({ ev, tag, refMs, activeStep });
       } else {
         // RÈGLE CRITIQUE : un événement 'planned' reste TOUJOURS non commencé tant que l'utilisateur n'a pas confirmé !
         // Le simple écoulement du temps ou la tranche horaire ne doit JAMAIS le promouvoir en 'in_progress' ni 'done'.
@@ -1927,7 +2251,92 @@
       return '\n' + stepLines.join('\n');
     };
 
-    const formatLine = (ev, tag) => {
+    const formatDurationWindowSummary = (ev, meta) => {
+      const durMin = Number(ev.durationMinutes);
+      if (!Number.isFinite(durMin) || durMin <= 0) return '';
+      const durMs = Math.round(durMin) * 60000;
+      const durLabel = formatExactDurationFrench(durMs);
+
+      if (ev.status !== 'in_progress' && ev.status !== 'partial') {
+        return ' | DURÉE PRÉVUE : ' + durLabel + ' (une fois commencé ; toujours NON COMMENCÉ)';
+      }
+
+      const refMs =
+        meta && Number.isFinite(meta.refMs) && meta.refMs > 0
+          ? meta.refMs
+          : Number(ev.lastConfirmedAt || ev.updatedAt || ev.createdAt || 0);
+      if (!isValidEpochMs(refMs)) {
+        return ' | DURÉE ANNONCÉE : ' + durLabel;
+      }
+
+      const activeLabel =
+        (meta && meta.activeStep && meta.activeStep.label) || ev.title;
+      const nextPendingStep = Array.isArray(ev.steps)
+        ? ev.steps.find((s) => s && s.status === 'pending')
+        : null;
+      const elapsedMs = Math.max(0, clock.nowMs - refMs);
+      const estimatedEndMs = refMs + durMs;
+      const remainingMs = estimatedEndMs - clock.nowMs;
+      const startHourFr = formatHourParisFr(refMs, clock.isoDate);
+      const endHourFr = formatHourParisFr(estimatedEndMs, clock.isoDate);
+      const elapsedFr =
+        elapsedMs < 60000
+          ? 'moins d’1 minute'
+          : 'environ ' + formatExactDurationFrench(elapsedMs);
+      const nextStepSentence = nextPendingStep
+        ? ' ÉTAPE SUIVANTE : ' + nextPendingStep.label + ', non confirmé.'
+        : '';
+
+      if (remainingMs > 0) {
+        const remFr =
+          remainingMs < 60000
+            ? 'moins d’1 minute'
+            : 'environ ' + formatExactDurationFrench(remainingMs);
+        return (
+          '\n    ⏱ ACTIVITÉ EN COURS : ' +
+          activeLabel +
+          ' (référence : ' +
+          startHourFr +
+          '). DURÉE ANNONCÉE : ' +
+          durLabel +
+          '. TEMPS ÉCOULÉ : ' +
+          elapsedFr +
+          '. TEMPS RESTANT ESTIMÉ : ' +
+          remFr +
+          '. FIN ESTIMÉE : ' +
+          endHourFr +
+          '.' +
+          nextStepSentence +
+          " CONSIGNE : ne pas supposer que l'utilisateur a déjà terminé" +
+          (nextPendingStep ? " ni accompli l'étape suivante." : '.')
+        );
+      }
+
+      const overdueMs = -remainingMs;
+      const overdueFr =
+        overdueMs < 60000
+          ? "à l'instant"
+          : 'depuis ' + formatExactDurationFrench(overdueMs);
+      return (
+        '\n    ⏱ ACTIVITÉ EN COURS : ' +
+        activeLabel +
+        ' (référence : ' +
+        startHourFr +
+        '). DURÉE ANNONCÉE : ' +
+        durLabel +
+        '. TEMPS ÉCOULÉ : ' +
+        elapsedFr +
+        '. FIN ESTIMÉE : ' +
+        endHourFr +
+        ' — DÉLAI ANNONCÉ DÉPASSÉ (' +
+        overdueFr +
+        ' sans confirmation).' +
+        nextStepSentence +
+        ' CONSIGNE : ne marque pas automatiquement comme terminé ; vérifie naturellement et avec douceur où il en est.'
+      );
+    };
+
+    const formatLine = (ev, tag, meta = null) => {
       const peopleStr =
         Array.isArray(ev.people) && ev.people.length > 0
           ? ' | Avec : ' + ev.people.join(', ')
@@ -1951,6 +2360,7 @@
         confirmedStr +
         (ev.details ? ' | Détails : ' + ev.details : '') +
         outcomeStr +
+        formatDurationWindowSummary(ev, meta) +
         formatStepsBlock(ev)
       );
     };
@@ -1960,7 +2370,7 @@
       blocks.push(
         "Situations EN COURS ou à ÉTAPE INTERMÉDIAIRE CONFIRMÉE (reprends exactement depuis la dernière étape confirmée ; ne devance JAMAIS les étapes « À VENIR ») :"
       );
-      inProgressOrPartial.slice(0, 10).forEach((item) => blocks.push(formatLine(item.ev, item.tag)));
+      inProgressOrPartial.slice(0, 10).forEach((item) => blocks.push(formatLine(item.ev, item.tag, item)));
     }
     if (planned.length > 0) {
       blocks.push(
@@ -2067,6 +2477,8 @@
     const recent = Array.isArray(messages) ? messages.slice(-24) : [];
     const lines = [];
     let prevValidMs = null;
+    let lastSubstantialMs = null;
+    let lastGreetingMs = null;
 
     for (let i = 0; i < recent.length; i += 1) {
       const m = recent[i];
@@ -2075,6 +2487,10 @@
       const msgMs = resolveMessageEpochMs(m);
       const preview = String(m.text).replace(/\s+/g, ' ').trim();
       const clipped = preview.length > 220 ? preview.slice(0, 217) + '…' : preview;
+      const flags = [];
+      if (m.isVoiceGreeting) flags.push("accueil automatique d'appel");
+      if (m.interruptedBeforeReply) flags.push('interrompu avant réponse de Pauline');
+      const flagSuffix = flags.length > 0 ? ' · ' + flags.join(' · ') : '';
 
       if (msgMs !== null) {
         const msgParts = getParisParts(new Date(msgMs));
@@ -2088,12 +2504,18 @@
               : ' (+' + formatExactDurationFrench(deltaMs) + ')';
         }
         prevValidMs = msgMs;
+        if (!isTechnicalOrInterruptedMessage(m)) {
+          lastSubstantialMs = msgMs;
+        } else if (m.isVoiceGreeting) {
+          lastGreetingMs = msgMs;
+        }
         lines.push(
           '- [' +
             msgParts.isoDate +
             ' · ' +
             stamp +
             intervalNote +
+            flagSuffix +
             '] ' +
             roleLabel +
             ' : ' +
@@ -2101,7 +2523,9 @@
         );
       } else {
         lines.push(
-          '- [Horodatage inconnu — ancien message] ' +
+          '- [Horodatage inconnu — ancien message' +
+            flagSuffix +
+            '] ' +
             roleLabel +
             ' : ' +
             JSON.stringify(clipped)
@@ -2113,14 +2537,26 @@
     if (cleanCurrent) {
       const clippedCurrent =
         cleanCurrent.length > 240 ? cleanCurrent.slice(0, 237) + '…' : cleanCurrent;
-      let currentInterval = '';
-      if (prevValidMs !== null && safeClock.nowMs >= prevValidMs) {
+      const gapParts = [];
+      if (lastSubstantialMs !== null && safeClock.nowMs >= lastSubstantialMs) {
+        const subDelta = safeClock.nowMs - lastSubstantialMs;
+        gapParts.push(
+          '+' +
+            (subDelta < 60000 ? 'moins d’1 min' : formatExactDurationFrench(subDelta)) +
+            ' depuis le dernier véritable échange'
+        );
+      } else if (prevValidMs !== null && safeClock.nowMs >= prevValidMs) {
         const deltaNow = safeClock.nowMs - prevValidMs;
-        currentInterval =
-          deltaNow < 60000
-            ? ' (+moins d’1 min depuis le message précédent)'
-            : ' (+' + formatExactDurationFrench(deltaNow) + ' depuis le message précédent)';
+        gapParts.push(
+          '+' +
+            (deltaNow < 60000 ? 'moins d’1 min' : formatExactDurationFrench(deltaNow)) +
+            ' depuis le message précédent'
+        );
       }
+      if (lastGreetingMs !== null && (!lastSubstantialMs || lastGreetingMs > lastSubstantialMs)) {
+        gapParts.push('appel ouvert à ' + formatMessageClockParis(lastGreetingMs));
+      }
+      const currentInterval = gapParts.length > 0 ? ' (' + gapParts.join(' ; ') + ')' : '';
       lines.push(
         '- [MAINTENANT · ' +
           safeClock.isoDate +
@@ -2154,16 +2590,7 @@
     } = params;
 
     const firstName = String(userName || '').trim();
-    let lastMessageAt = resolveMessageEpochMs(previousExchangeAt);
-    if (lastMessageAt === null && Array.isArray(messages)) {
-      for (let i = messages.length - 1; i >= 0; i -= 1) {
-        const candidateMs = resolveMessageEpochMs(messages[i]);
-        if (candidateMs !== null) {
-          lastMessageAt = candidateMs;
-          break;
-        }
-      }
-    }
+    const lastMessageAt = resolveLastSubstantialExchangeMs(messages, previousExchangeAt);
     const clock = getRealtimeClockContext(lastMessageAt, now);
 
     const { associative, recentGeneral } = selectRelevantMemories(
@@ -2251,11 +2678,13 @@
       '=== FIL CHRONOLOGIQUE DES MESSAGES RÉCENTS (EUROPE/PARIS) ===',
       timelineBlock,
       '',
-      '=== CHRONOLOGIE FINE, SUIVI PAR ÉTAPES & ANTI-ANTICIPATION (RÈGLE CRITIQUE) ===',
+      '=== CHRONOLOGIE FINE, SUIVI PAR ÉTAPES, DURÉES & ANTI-ANTICIPATION (RÈGLE CRITIQUE) ===',
       '- Compare TOUJOURS les horodatages réels et la dernière étape CONFIRMÉE dans la mémoire des événements ci-dessous, même si 30 ou 50 messages ont été échangés entre-temps.',
-      '- LE TEMPS QUI PASSE N’EST JAMAIS UNE PREUVE : Ce n’est pas parce que 20 minutes, 2 heures ou la fin d’après-midi sont passées qu’un projet prévu a commencé, progressé ou fini. Sans confirmation explicite, considère l’étape comme NON accomplie.',
+      '- SUIVI DES DURÉES ANNONCÉES : Lorsqu’une activité en cours indique une DURÉE ANNONCÉE, un TEMPS ÉCOULÉ et un TEMPS RESTANT ESTIMÉ, tiens-en compte fidèlement : si 12 minutes se sont écoulées sur 20 minutes annoncées, il est probablement encore dans cette activité (~8 minutes restantes), pas déjà à l’étape suivante ! Utilise ces repères naturellement sans réciter tes calculs mécaniquement.',
+      '- LE TEMPS QUI PASSE N’EST JAMAIS UNE PREUVE : Ce n’est pas parce que 20 minutes, 2 heures ou la fin d’après-midi sont passées qu’un projet prévu ou qu’une étape suivante a commencé ou fini. Sans confirmation explicite, considère l’étape comme NON accomplie tout en laissant place à l’incertitude (il a peut-être changé d’avis ou terminé plus tôt).',
       '- RESPECT STRICT DE L’ORDRE DES ÉTAPES : Sur un projet en plusieurs étapes (ex. 1. Aller chercher maman → 2. Aller à Auchan → 3. Faire les courses), suis strictement l’avancement confirmé. Ne demande JAMAIS « Tu es arrivé à Auchan ? » ou « Tes courses ? » si « Aller chercher maman » n’est même pas encore commencé ou confirmé !',
       '- DISTINGUE 5 ÉTATS : PRÉVU (annoncé, pas commencé), EN COURS (confirmé démarré), ÉTAPE INTERMÉDIAIRE (une étape faite, la suite à venir), TERMINÉ (achevé et confirmé), ANNULÉ/REPORTÉ (changement de programme).',
+      '- CONTINUITÉ NATURELLE DES APPELS & MESSAGES INTERROMPUS : Un message d’ouverture automatique « Allô ? » n’efface pas le délai écoulé depuis le dernier véritable échange. Et si un message précédent porte la mention « interrompu avant réponse de Pauline », tiens compte de son contenu sans faire comme si tu y avais déjà répondu.',
       '- CONVERSATION NATURELLE SANS HARCÈLEMENT : Reprends le fil naturellement depuis le dernier point confirmé. Ne répète JAMAIS en boucle « Tu es parti ? », « Tu es arrivé ? ». Si un événement porte « DÉJÀ DEMANDÉ RÉCEMMENT », n’insiste pas et suis le sujet actuel de ton compagnon.',
       ambiguityHint,
       '',
@@ -2300,10 +2729,11 @@
   }
 
   function buildPaulineConversationContents(params) {
-    const { userMessage, messages, now } = params;
+    const { userMessage, messages, previousExchangeAt, now } = params;
     const clock = getRealtimeClockContext(null, now);
     const turns = [];
     let lastValidHistoryMs = null;
+    let lastSubstantialHistoryMs = resolveMessageEpochMs(previousExchangeAt);
 
     const pushMergedTurn = (role, text) => {
       const clean = String(text || '').trim();
@@ -2336,6 +2766,9 @@
       const msgMs = resolveMessageEpochMs(m);
       if (msgMs !== null) {
         lastValidHistoryMs = msgMs;
+        if (!isTechnicalOrInterruptedMessage(m)) {
+          lastSubstantialHistoryMs = msgMs;
+        }
       }
 
       if (m.sender === 'pauline') {
@@ -2347,20 +2780,31 @@
         pushMergedTurn('model', JSON.stringify(payloadObj));
       } else if (msgMs !== null) {
         const mp = getParisParts(new Date(msgMs));
-        const stamp = '[' + mp.isoDate + ' (' + mp.weekday + ') · ' + mp.timeStr + ' ' + PARIS_TIME_ZONE + '] ';
+        const interruptTag = m.interruptedBeforeReply
+          ? ' — message interrompu avant réponse de Pauline'
+          : '';
+        const stamp = '[' + mp.isoDate + ' (' + mp.weekday + ') · ' + mp.timeStr + ' ' + PARIS_TIME_ZONE + interruptTag + '] ';
         pushMergedTurn('user', stamp + String(m.text).trim());
       } else {
-        pushMergedTurn('user', '[Ancien message sans horodatage] ' + String(m.text).trim());
+        const interruptTag = m.interruptedBeforeReply
+          ? ' — interrompu avant réponse de Pauline'
+          : '';
+        pushMergedTurn('user', '[Ancien message sans horodatage' + interruptTag + '] ' + String(m.text).trim());
       }
     }
 
     let elapsedNote = '';
-    if (lastValidHistoryMs !== null && clock.nowMs >= lastValidHistoryMs) {
-      const deltaMs = clock.nowMs - lastValidHistoryMs;
+    const refElapsedMs = lastSubstantialHistoryMs !== null ? lastSubstantialHistoryMs : lastValidHistoryMs;
+    if (refElapsedMs !== null && clock.nowMs >= refElapsedMs) {
+      const deltaMs = clock.nowMs - refElapsedMs;
+      const labelSuffix =
+        lastSubstantialHistoryMs !== null && lastValidHistoryMs !== null && lastSubstantialHistoryMs < lastValidHistoryMs
+          ? ' depuis le dernier véritable échange'
+          : ' depuis le dernier message';
       elapsedNote =
         deltaMs < 60000
-          ? ' · +moins d’1 min depuis le dernier message'
-          : ' · +' + formatExactDurationFrench(deltaMs) + ' depuis le dernier message';
+          ? ' · +moins d’1 min' + labelSuffix
+          : ' · +' + formatExactDurationFrench(deltaMs) + labelSuffix;
     }
 
     const currentHeader =
@@ -2396,15 +2840,24 @@
   }
 
   function buildPaulineVoiceGreetingPayload(params) {
-    const clock = getRealtimeClockContext(params && params.previousExchangeAt, params && params.now);
     const messages = params && Array.isArray(params.messages) ? params.messages : [];
+    const lastSubstantialAt = resolveLastSubstantialExchangeMs(
+      messages,
+      params && params.previousExchangeAt
+    );
+    const clock = getRealtimeClockContext(lastSubstantialAt, params && params.now);
     let lastValidHistoryMs = null;
     for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const ms = resolveMessageEpochMs(messages[i]);
+      const m = messages[i];
+      if (!m || isTechnicalOrInterruptedMessage(m)) continue;
+      const ms = resolveMessageEpochMs(m);
       if (ms !== null) {
         lastValidHistoryMs = ms;
         break;
       }
+    }
+    if (lastValidHistoryMs === null) {
+      lastValidHistoryMs = lastSubstantialAt;
     }
     let elapsedNote = '';
     if (lastValidHistoryMs !== null && clock.nowMs >= lastValidHistoryMs) {
@@ -2442,16 +2895,7 @@
 
   function buildPaulinePrompt(params) {
     const { userMessage, messages, previousExchangeAt, now } = params;
-    let lastMessageAt = resolveMessageEpochMs(previousExchangeAt);
-    if (lastMessageAt === null && Array.isArray(messages)) {
-      for (let i = messages.length - 1; i >= 0; i -= 1) {
-        const candidateMs = resolveMessageEpochMs(messages[i]);
-        if (candidateMs !== null) {
-          lastMessageAt = candidateMs;
-          break;
-        }
-      }
-    }
+    const lastMessageAt = resolveLastSubstantialExchangeMs(messages, previousExchangeAt);
     const clock = getRealtimeClockContext(lastMessageAt, now);
 
     const historyBlock = (messages || [])
@@ -2545,6 +2989,7 @@
                 ev.title +
                 (ev.scheduledDate ? ' | date=' + ev.scheduledDate : '') +
                 (ev.scheduledTime ? ' | heure=' + ev.scheduledTime : '') +
+                (ev.durationMinutes ? ' | durée=' + ev.durationMinutes + 'min' : '') +
                 (ev.scheduledPeriod ? ' | moment=' + ev.scheduledPeriod : '') +
                 (Array.isArray(ev.people) && ev.people.length ? ' | avec=' + ev.people.join(',') : '') +
                 (ev.lastConfirmedNote ? ' | dernierPoint=' + ev.lastConfirmedNote : '') +
@@ -2605,10 +3050,14 @@
       'B) "eventUpdates" : Suivi précis des événements et de leurs ÉTAPES ORDONNÉES :',
       '   - Pour un nouvel événement/projet/trajet/intention NON encore présent dans la liste ci-dessous : action="create".',
       '     • Si le projet comporte plusieurs étapes (ex. « Je vais chercher maman pour l’emmener faire des courses à Auchan »), crée UN SEUL événement composite (jamais 2 ou 3 événements séparés !) avec "steps": [{"label": "Aller chercher maman", "status": "pending"}, {"label": "Aller à Auchan", "status": "pending"}, {"label": "Faire les courses à Auchan", "status": "pending"}].',
+      '     • Si l’utilisateur décrit une activité déjà en cours avec une durée et une suite (ex. « Je suis au parc, je vais encore rester 20 minutes et ensuite je rentrerai chez moi »), crée l’événement en statut "in_progress" (étape 1 en "in_progress", étape suivante en "pending") avec "durationMinutes": 20 et "offsetMinutes": null.',
+      '   - DISTINCTION STRICTE "durationMinutes" vs "offsetMinutes" :',
+      '     • "durationMinutes" = durée pendant laquelle une activité est prévue (« encore rester 20 minutes », « marcher pendant une demi-heure », « rester pour une heure », « attendre encore 10 minutes »).',
+      '     • "offsetMinutes" = délai restant AVANT le début d’une action future (« je rentre dans 10 minutes », « je pars dans un quart d’heure », « dans deux heures »). Ne confonds JAMAIS les deux.',
       '   - Statuts globaux autorisés :',
       '     • "intention" : souhait vague non encore décidé.',
       '     • "planned" : prévu/annoncé, PAS encore commencé (aucune étape démarrée).',
-      '     • "in_progress" : l’utilisateur a CONFIRMÉ avoir commencé (« je suis parti », « on prend la route pour Auchan »).',
+      '     • "in_progress" : l’utilisateur a CONFIRMÉ être déjà dedans ou avoir commencé (« je suis au parc », « je suis parti », « on prend la route pour Auchan »).',
       '     • "partial" : étape intermédiaire CONFIRMÉE accomplie (« je viens de la récupérer », « on est arrivés à Auchan » avant les courses), d’autres étapes restent "pending".',
       '     • "done" : UNIQUEMENT quand toutes les étapes ou l’événement complet sont confirmés terminés (« on a terminé les courses », « on est rentrés »).',
       '     • "postponed" | "cancelled" : changement de programme, report ou annulation.',
@@ -2635,8 +3084,8 @@
       '    "lastConfirmedNote": "string (court résumé de la dernière confirmation)",',
       '    "scheduledDate": "YYYY-MM-DD ou chaîne vide",',
       '    "scheduledTime": "HH:MM ou chaîne vide",',
-      '    "offsetMinutes": "nombre ou null",',
-      '    "durationMinutes": "nombre ou null",',
+      '    "offsetMinutes": "nombre ou null (délai avant début uniquement)",',
+      '    "durationMinutes": "nombre ou null (durée prévue uniquement)",',
       '    "scheduledPeriod": "matin" | "midi" | "après-midi" | "soirée" | "nuit" | "",',
       '    "details": "string",',
       '    "outcome": "string"',
@@ -2750,6 +3199,17 @@
         });
       }
 
+      const rawDuration = Number(ev.durationMinutes);
+      const durationMinutes =
+        ev.durationMinutes !== null &&
+        ev.durationMinutes !== undefined &&
+        ev.durationMinutes !== '' &&
+        Number.isFinite(rawDuration) &&
+        rawDuration > 0 &&
+        rawDuration <= MAX_EVENT_OFFSET_MINUTES
+          ? Math.round(rawDuration)
+          : null;
+
       out.push({
         ...ev,
         id,
@@ -2761,6 +3221,7 @@
         scheduledTime: ev.scheduledTime ? String(ev.scheduledTime).trim().slice(0, 10) : '',
         scheduledPeriod: ev.scheduledPeriod ? String(ev.scheduledPeriod).trim().slice(0, 30) : '',
         scheduledAtMs: isValidEpochMs(Number(ev.scheduledAtMs)) ? Number(ev.scheduledAtMs) : null,
+        durationMinutes,
         lastConfirmedAt: isValidEpochMs(Number(ev.lastConfirmedAt))
           ? Number(ev.lastConfirmedAt)
           : isValidEpochMs(Number(ev.updatedAt))
@@ -3106,6 +3567,7 @@
     formatExactDurationFrench,
     formatDurationFrench,
     resolveMessageEpochMs,
+    resolveLastSubstantialExchangeMs,
     buildMessageTimestampFields,
     formatMessageClockParis,
     formatFrenchDateSeparatorParis,
@@ -3121,6 +3583,7 @@
     reconcileEventStatusFromSteps,
     resolveActiveEventTarget,
     sanitizePersistedEvents,
+    extractFrenchTimingFromText,
     syncEventsFromUserMessage,
     formatEventsForPrompt,
     buildPaulineSystemInstruction,
