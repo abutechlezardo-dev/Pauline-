@@ -2188,6 +2188,181 @@ test('Test J — Optimisation 2B-2 : compactage intelligent des souvenirs (perti
   assert.equal(state.memoryUsage['mem-auto-indirect'].count, 1);
 });
 
+test('Priorité 1 : prise d’initiative narrative, indépendance à la brièveté, équilibre horaire et non-régression', () => {
+  const plCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-life.js'), 'utf8');
+  const pcCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-context.js'), 'utf8');
+  const windowObj = {};
+  const ctx = vm.createContext({
+    window: windowObj,
+    Intl,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Set,
+    Map,
+    JSON,
+    RegExp,
+    console,
+  });
+  vm.runInContext(plCode, ctx, { filename: 'pwa/pauline-life.js' });
+  vm.runInContext(pcCode, ctx, { filename: 'pwa/pauline-context.js' });
+  const pc = windowObj.PaulineContext;
+  const pl = windowObj.PaulineLife;
+
+  const sampleMemories = [
+    {
+      id: 'mem-1',
+      title: 'Plat préféré du compagnon',
+      detail: 'Il adore les lasagnes maison bien gratinées.',
+      source: 'manual',
+      createdAt: parisEpochMs('2026-11-20', '18:00'),
+    },
+  ];
+  const sampleEvents = [
+    {
+      id: 'ev-1',
+      title: 'Réparer le vélo',
+      status: 'planned',
+      scheduledDate: '2026-12-05',
+      scheduledTime: '17:00',
+      steps: [{ id: 's1', label: 'Changer la chambre à air', status: 'pending' }],
+      details: 'Prévu samedi après-midi',
+      createdAt: parisEpochMs('2026-12-04', '10:00'),
+    },
+  ];
+  const sampleWeather = {
+    current: { temperatureC: 7, description: 'Ciel couvert et frais', windKmh: 18 },
+    locationLabel: 'Saint-Pierre-des-Corps',
+    fetchedAt: parisEpochMs('2026-12-04', '19:00'),
+  };
+  const lifeEmpty = pl.createEmptyLifeState(new Date(parisEpochMs('2026-12-04', '19:15')));
+
+  // 1) Génération des payloads pour les 4 cas courts / ouverts + vocal
+  const promptsToCheck = ['Coucou Pauline', 'Ça va ?', 'Je sais pas quoi faire ce soir', 'Oui'];
+  for (const userMsg of promptsToCheck) {
+    const payload = pc.buildPaulineGeminiPayload({
+      userMessage: userMsg,
+      userName: 'Marc',
+      messages: [
+        {
+          id: 'm1',
+          sender: 'user',
+          channel: 'sms',
+          text: 'À tout à l’heure !',
+          createdAtMs: parisEpochMs('2026-12-04', '13:00'),
+        },
+        {
+          id: 'm2',
+          sender: 'pauline',
+          channel: 'sms',
+          text: 'À plus tard mon cœur.',
+          createdAtMs: parisEpochMs('2026-12-04', '13:05'),
+        },
+      ],
+      memories: sampleMemories,
+      events: sampleEvents,
+      weather: sampleWeather,
+      paulineLife: lifeEmpty,
+      now: new Date(parisEpochMs('2026-12-04', '19:15')),
+    });
+    const sys = payload.systemInstruction;
+
+    // Priorité 1 : richesse indépendante de la brièveté + prise d'initiative + alternance sans '?' systématique
+    assert.ok(sys.includes('=== 5. PARTENAIRE DE CONVERSATION VIVANTE (PRIORITÉ ABSOLUE) ==='));
+    assert.ok(sys.includes('1. RICHESSE INDÉPENDANTE DE LA LONGUEUR DE SON MESSAGE'));
+    assert.ok(sys.includes('3 à 7 phrases fluides'));
+    assert.ok(sys.includes('4. ALTERNANCE CONVERSATIONNELLE & FIN SANS QUESTION'));
+    assert.ok(sys.includes('SANS point d’interrogation'));
+    assert.ok(sys.includes('5. INITIATIVE NARRATIVE SPONTANÉE'));
+
+    // Distinction stricte en 3 volets : vrais souvenirs / vrai planning pro / anecdotes personnelles fictives
+    assert.ok(sys.includes('6. VÉRITÉ DES FAITS RÉELS & LIBERTÉ NARRATIVE (DISTINCTION STRICTE)'));
+    assert.ok(sys.includes('NE JAMAIS INVENTER — Vrais souvenirs communs & historique'));
+    assert.ok(sys.includes('NE JAMAIS INVENTER — Planning professionnel réel'));
+    assert.ok(sys.includes('AUTORISÉ & ENCOURAGÉ — Anecdotes fictives personnelles de Pauline'));
+    assert.ok(sys.includes('n’invente jamais une sortie commune avec ton compagnon absente de ta mémoire'));
+
+    // Non-régression : vraies missions (PaulineLife), météo SPDC vs Bron, souvenirs, chronologie, JSON
+    assert.ok(sys.includes('AUCUNE mission acceptée aujourd’hui'));
+    assert.ok(sys.includes('Ne t’invente JAMAIS un service ou un restaurant fictif'));
+    assert.ok(sys.includes('=== MÉTÉO RÉELLE À SAINT-PIERRE-DES-CORPS ==='));
+    assert.ok(sys.includes('Bron'));
+    assert.ok(sys.includes('Plat préféré du compagnon'));
+    assert.ok(sys.includes('Réparer le vélo'));
+    assert.ok(sys.includes('=== CHRONOLOGIE FINE, SUIVI PAR ÉTAPES, DURÉES & ANTI-ANTICIPATION'));
+    assert.ok(sys.includes('MAINTENANT · 2026-12-04 · 19:15'));
+    assert.ok(sys.includes('{ "emotion": "<valeur_parmi_les_10>", "reply":'));
+    assert.ok(payload.contents[payload.contents.length - 1].parts[0].text.endsWith('] ' + userMsg));
+  }
+
+  // Vérification de non-régression de l'extraction mémoire/événements
+  const extPrompt = pc.buildExtractionPrompt({
+    userMessage: 'Je sais pas quoi faire ce soir',
+    paulineReply: 'Moi j’ai sorti le plaid et je me refais du Dream Theater au calme.',
+    existingMemories: sampleMemories,
+    existingEvents: sampleEvents,
+    paulineLife: lifeEmpty,
+    recentMessages: [],
+    now: new Date(parisEpochMs('2026-12-04', '19:15')),
+  });
+  assert.ok(extPrompt.includes('RÈGLES STRICTES :'));
+  assert.ok(extPrompt.includes('Plat préféré du compagnon'));
+  assert.ok(extPrompt.includes('Réparer le vélo'));
+
+  // 2) Rééquilibrage des 4 tranches horaires dans buildTimeOfDayMoodGuidance()
+  const timeCases = [
+    { time: '09:00', expected: 'Ambiance du matin', personalCue: 'ton café' },
+    { time: '14:30', expected: 'Ambiance de la journée', personalCue: 'une petite anecdote du moment' },
+    { time: '19:30', expected: 'Ambiance de fin de journée / début de soirée', personalCue: 'une envie de dîner' },
+    { time: '22:45', expected: 'Registre intime et sensuel adulte', personalCue: 'Écoute avant tout' },
+  ];
+  for (const tc of timeCases) {
+    const sys = pc.buildPaulineSystemInstruction({
+      userMessage: 'Coucou',
+      userName: 'Marc',
+      messages: [],
+      memories: [],
+      events: [],
+      now: new Date(parisEpochMs('2026-12-04', tc.time)),
+    });
+    assert.ok(sys.includes(tc.expected), 'Tranche ' + tc.time + ' doit inclure ' + tc.expected);
+    assert.ok(sys.includes(tc.personalCue), 'Tranche ' + tc.time + ' doit inclure ' + tc.personalCue);
+    assert.equal(
+      sys.includes('intéresse-toi à comment s’est passée sa journée'),
+      false,
+      'Tranche ' + tc.time + ' ne doit plus contenir la vieille consigne centrée question'
+    );
+  }
+
+  // 3) Mode vocal et accueil d'appel : spontanéité orale sans casser "Allô ?" ni l'interdiction d'appeler
+  const voicePayload = pc.buildPaulineGeminiPayload({
+    userMessage: 'Salut ma chérie',
+    userName: 'Marc',
+    messages: [],
+    memories: [],
+    events: [],
+    now: new Date(parisEpochMs('2026-12-04', '20:10')),
+    voiceMode: true,
+  });
+  assert.ok(voicePayload.systemInstruction.includes('8. CONVERSATION VOCALE EN DIRECT'));
+  assert.ok(voicePayload.systemInstruction.includes('sans question obligatoire en fin de phrase'));
+  assert.ok(voicePayload.systemInstruction.includes('sans jamais proposer de « s’appeler »'));
+
+  const greetingPayload = pc.buildPaulineVoiceGreetingPayload({
+    userName: 'Marc',
+    messages: [],
+    memories: [],
+    events: [],
+    now: new Date(parisEpochMs('2026-12-04', '20:10')),
+  });
+  assert.ok(greetingPayload.systemInstruction.includes('9. OUVERTURE SPONTANÉE D’APPEL TÉLÉPHONIQUE'));
+  assert.ok(greetingPayload.systemInstruction.includes('Allô ?'));
+  assert.ok(greetingPayload.systemInstruction.includes('sans forcément poser de question tout de suite'));
+});
+
 
 
 
