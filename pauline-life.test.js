@@ -493,7 +493,7 @@ test('14. Persistance au redémarrage, extraction PaulineContext et protection s
   assert.equal(fs.statSync(path.join(PWA_DIR, 'pauline-voice-mode.js')).size, 46314);
 
   const swSource = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v34';"));
+  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v35';"));
   assert.ok(swSource.includes('./pauline-life.js'));
   assert.ok(swSource.includes("addEventListener('notificationclick'"));
 
@@ -712,6 +712,7 @@ function createAppTestHarness({
   nowIso,
   nowHHMM,
   initialLife,
+  initialMemories,
   initialMessages,
   initialEvents,
   failGemini = false,
@@ -819,6 +820,9 @@ function createAppTestHarness({
   );
   if (initialLife !== undefined) {
     storageMap.set('pauline_pwa_life_v1', JSON.stringify(initialLife));
+  }
+  if (initialMemories !== undefined) {
+    storageMap.set('pauline_pwa_memories_v1', JSON.stringify(initialMemories));
   }
   if (initialMessages !== undefined) {
     storageMap.set('pauline_pwa_messages_v1', JSON.stringify(initialMessages));
@@ -1401,4 +1405,1799 @@ test('22. formatLifeStateForPrompt : compatibilité 3 arguments (SMS) vs options
   assert.match(smsSysPrompt, /CANAL DE COMMUNICATION ACTUEL \(PRIORITAIRE\) : MESSAGERIE ÉCRITE \(SMS\)/);
   assert.match(smsSysPrompt, /tu peux m’appeler si tu veux/);
 });
+
+test('23. Phase 1 : Utilitaires calendaires Europe/Paris (DST été/hiver) et PRNG déterministe', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+
+  // Passage à l'heure d'été (2026-03-29 : journée de 23 h) et heure d'hiver (2026-10-25 : journée de 25 h)
+  assert.equal(PaulineLife.addDaysToIsoDate('2026-03-28', 1), '2026-03-29');
+  assert.equal(PaulineLife.addDaysToIsoDate('2026-03-29', 1), '2026-03-30');
+  assert.equal(PaulineLife.addDaysToIsoDate('2026-10-24', 1), '2026-10-25');
+  assert.equal(PaulineLife.addDaysToIsoDate('2026-10-25', 1), '2026-10-26');
+  assert.equal(PaulineLife.addDaysToIsoDate('2026-03-01', -1), '2026-02-28');
+  assert.equal(PaulineLife.diffDaysIso('2026-03-28', '2026-03-30'), 2);
+  assert.equal(PaulineLife.diffDaysIso('2026-10-24', '2026-10-26'), 2);
+  assert.equal(PaulineLife.diffDaysIso('2026-99-99', '2026-03-30'), null);
+
+  // PRNG déterministe identique pour une même graine
+  const rngA = PaulineLife.createDeterministicRng('2026-07-15|agency');
+  const rngB = PaulineLife.createDeterministicRng('2026-07-15|agency');
+  const rngC = PaulineLife.createDeterministicRng('2026-07-16|agency');
+  const seqA = [rngA(), rngA(), rngA()];
+  const seqB = [rngB(), rngB(), rngB()];
+  const seqC = [rngC(), rngC(), rngC()];
+  assert.deepEqual(seqA, seqB);
+  assert.notDeepEqual(seqA, seqC);
+  seqA.forEach((v) => {
+    assert.ok(v >= 0 && v < 1);
+  });
+});
+
+test('24. Phase 1 : Rétrocompatibilité legacy, archivage durable avant purge 7j et indicateurs qualitatifs', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  const oldDay = '2026-07-01';
+  const today = '2026-07-20'; // +19 jours (> 7 jours)
+
+  // Ancien état persisté sans lifeLog ni agency (rétrocompatibilité)
+  const legacySaved = {
+    version: 1,
+    dateIso: oldDay,
+    missions: [
+      {
+        id: 'm-old-cantine',
+        dateIso: oldDay,
+        slot: 'lunch',
+        venue: 'Cantine scolaire',
+        status: 'completed',
+        startTime: '11:00',
+        endTime: '15:00',
+        updatedAtMs: parisTime(oldDay, '15:05').getTime(),
+      },
+      {
+        id: 'm-future-legit',
+        dateIso: '2026-07-21',
+        slot: 'lunch',
+        venue: 'Boulangerie',
+        status: 'accepted',
+        startTime: '07:00',
+        endTime: '13:00',
+      },
+    ],
+    manualAvailability: null,
+    pendingMessages: [],
+    notifications: { enabled: false, permission: 'default', lastObservedState: 'available' },
+  };
+
+  const synced = PaulineLife.syncLifeState(legacySaved, { now: parisTime(today, '10:00') }).lifeState;
+
+  // Socle Phase 1 initialisé proprement
+  assert.ok(synced.agency && synced.agency.name);
+  assert.equal(synced.lastSyncedDateIso, today);
+  assert.ok(Array.isArray(synced.lifeLog));
+
+  // La mission vieille de 19 jours est purgée du tableau actif `missions` MAIS conservée durablement dans `lifeLog`
+  assert.equal(synced.missions.some((m) => m.id === 'm-old-cantine'), false);
+  assert.equal(synced.missions.some((m) => m.id === 'm-future-legit'), true);
+  const archivedOld = synced.lifeLog.find((e) => e.missionId === 'm-old-cantine');
+  assert.ok(archivedOld);
+  assert.equal(archivedOld.kind, 'mission');
+  assert.equal(archivedOld.status, 'done');
+  assert.equal(archivedOld.dateIso, oldDay);
+  assert.equal(archivedOld.location, 'Cantine scolaire');
+
+  // Enregistrement idempotent d'une sortie personnelle dans lifeLog (zéro doublon)
+  PaulineLife.recordLifeLogEntry(
+    synced,
+    {
+      dateIso: '2026-07-17',
+      period: 'midi',
+      kind: 'social',
+      title: 'Déjeuner avec Charlène',
+      location: 'Tours centre',
+      people: ['Charlène'],
+      status: 'done',
+      outcome: 'Très bon moment à papoter en terrasse',
+      highlight: true,
+    },
+    parisTime('2026-07-17', '14:00')
+  );
+  PaulineLife.recordLifeLogEntry(
+    synced,
+    {
+      dateIso: '2026-07-17',
+      period: 'midi',
+      kind: 'social',
+      title: 'Déjeuner avec Charlène',
+      location: 'Tours centre',
+      people: ['Charlène'],
+      status: 'done',
+      outcome: 'Très bon moment à papoter en terrasse',
+      highlight: true,
+    },
+    parisTime('2026-07-17', '14:05')
+  );
+  assert.equal(
+    synced.lifeLog.filter((e) => e.title === 'Déjeuner avec Charlène').length,
+    1
+  );
+
+  // Indicateurs qualitatifs sans comptabilité : 19 jours depuis le 01/07 -> serré
+  const gap = PaulineLife.computeWorkGapDays(synced, today);
+  assert.equal(gap.lastWorkedDateIso, oldDay);
+  assert.equal(gap.consecutiveDaysWithoutWork, 19);
+  assert.equal(PaulineLife.computeResourceComfort(synced, today), 'serre');
+
+  // Ajout de 2 missions récentes terminées -> repasse en 'confortable' et écart remis à 1 jour
+  PaulineLife.proposeOrUpdateMission(
+    synced,
+    { id: 'm-rec-1', dateIso: '2026-07-18', slot: 'lunch', venue: 'Flunch', status: 'completed' },
+    parisTime('2026-07-18', '15:00')
+  );
+  PaulineLife.proposeOrUpdateMission(
+    synced,
+    { id: 'm-rec-2', dateIso: '2026-07-19', slot: 'lunch', venue: 'Cantine scolaire', status: 'completed' },
+    parisTime('2026-07-19', '15:00')
+  );
+  assert.equal(PaulineLife.computeWorkGapDays(synced, today).consecutiveDaysWithoutWork, 1);
+  assert.equal(PaulineLife.computeResourceComfort(synced, today), 'confortable');
+});
+
+test('25. Phase 2 : Point matinal variable autour de 8h, jours sans offre, et missions J / J+1 / J+2 cohérentes', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+
+  // 1) Fenêtre variable et déterministe entre 07:50 et 08:25 Europe/Paris
+  const seenTimes = new Set();
+  for (let d = 1; d <= 15; d += 1) {
+    const iso = '2026-08-' + String(d).padStart(2, '0');
+    const w1 = PaulineLife.getDailyAgencyContactWindow(iso);
+    const w2 = PaulineLife.getDailyAgencyContactWindow(iso);
+    assert.deepEqual(w1, w2);
+    assert.ok(w1.hhmm >= '07:50' && w1.hhmm <= '08:25', 'Window out of range: ' + w1.hhmm);
+    seenTimes.add(w1.hhmm);
+  }
+  assert.ok(seenTimes.size >= 4, 'Morning contact time must vary across days');
+
+  // 2) Avant l'heure matinale de contact (07:35) -> aucun point agence déclenché
+  const earlyDay = '2026-08-03';
+  let life = PaulineLife.createEmptyLifeState(parisTime(earlyDay, '07:35'));
+  life = PaulineLife.syncLifeState(life, {
+    now: parisTime(earlyDay, '07:35'),
+    autonomousWork: true,
+  }).lifeState;
+  assert.equal(life.agency.lastCheckDateIso, '');
+
+  // 3) Simulation sur 21 jours (08:30 puis 16:00 puis 23:00 chaque jour)
+  let noOfferDays = 0;
+  let offerDays = 0;
+  let sameDayOffers = 0;
+  let tomorrowOffers = 0;
+  let dayAfterOffers = 0;
+
+  for (let d = 3; d <= 23; d += 1) {
+    const dayIso = '2026-08-' + String(d).padStart(2, '0');
+    const morningSync = PaulineLife.syncLifeState(life, {
+      now: parisTime(dayIso, '08:30'),
+      autonomousWork: true,
+    });
+    life = morningSync.lifeState;
+    assert.equal(life.agency.lastCheckDateIso, dayIso);
+
+    if (life.agency.lastContactType === 'no_offer') {
+      noOfferDays += 1;
+    } else if (life.agency.lastContactType === 'mission_offer') {
+      offerDays += 1;
+      const generatedToday = life.missions.filter((m) =>
+        m.id.startsWith('mission-auto-' + dayIso + '-')
+      );
+      assert.equal(generatedToday.length, 1);
+      const gm = generatedToday[0];
+      const offset = PaulineLife.diffDaysIso(dayIso, gm.dateIso);
+      assert.ok(offset >= 0 && offset <= 2, 'Mission target offset must be 0, 1, or 2: ' + offset);
+      if (offset === 0) {
+        sameDayOffers += 1;
+        assert.ok(gm.startTime >= '10:30', 'Same-day offer must start after 08h agency call');
+      } else if (offset === 1) {
+        tomorrowOffers += 1;
+      } else {
+        dayAfterOffers += 1;
+      }
+      // Jamais de cantine scolaire le mercredi(3), samedi(6) ou dimanche(0)
+      if (gm.venueType === 'cantine') {
+        const [yy, mm, dd] = gm.dateIso.split('-').map(Number);
+        const wd = new Date(Date.UTC(yy, mm - 1, dd, 12, 0, 0)).getUTCDay();
+        assert.ok([1, 2, 4, 5].includes(wd), 'School canteen only Mon/Tue/Thu/Fri');
+      }
+    }
+
+    // Idempotence dans la même journée (re-sync à 09:00)
+    const countBefore = life.missions.length;
+    life = PaulineLife.syncLifeState(life, {
+      now: parisTime(dayIso, '09:00'),
+      autonomousWork: true,
+    }).lifeState;
+    assert.equal(life.missions.length, countBefore);
+
+    // Avancement réaliste de la journée
+    life = PaulineLife.syncLifeState(life, {
+      now: parisTime(dayIso, '16:00'),
+      autonomousWork: true,
+    }).lifeState;
+    life = PaulineLife.syncLifeState(life, {
+      now: parisTime(dayIso, '23:00'),
+      autonomousWork: true,
+    }).lifeState;
+  }
+
+  assert.ok(noOfferDays >= 3, 'Must have irregular empty days without offer, got ' + noOfferDays);
+  assert.ok(offerDays >= 5, 'Must have regular offer days over 3 weeks, got ' + offerDays);
+  assert.ok(
+    sameDayOffers >= 1 && (tomorrowOffers >= 1 || dayAfterOffers >= 1),
+    'Offers should cover both J and J+1/J+2 horizons'
+  );
+});
+
+test('26. Phase 2 : Décision autonome cohérente (conflits missions/événements, fatigue et aisance)', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  const day = '2026-08-12';
+  const now0815 = parisTime(day, '08:15');
+  let life = PaulineLife.createEmptyLifeState(now0815);
+
+  // 1) Conflit avec mission déjà acceptée -> refus
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    { id: 'm-booked', dateIso: day, slot: 'lunch', venue: 'Cantine scolaire', status: 'accepted', startTime: '11:00', endTime: '14:30' },
+    now0815
+  );
+  const conflictRes = PaulineLife.evaluateMissionOffer(
+    life,
+    { id: 'm-overlap', dateIso: day, slot: 'lunch', venue: 'Flunch Tours Nord', startTime: '11:30', endTime: '15:00' },
+    { now: now0815 }
+  );
+  assert.equal(conflictRes.decision, 'declined');
+  assert.match(conflictRes.reason, /incompatible/i);
+
+  // 2) Conflit avec un événement utilisateur (lecture seule sans mutation) -> refus
+  const userEvents = [
+    {
+      id: 'ev-dinner-marc',
+      title: 'Dîner ensemble à Tours',
+      status: 'planned',
+      scheduledDate: day,
+      scheduledTime: '20:00',
+      durationMinutes: 120,
+    },
+  ];
+  const eventsSnapshot = JSON.stringify(userEvents);
+  const eventConflictRes = PaulineLife.evaluateMissionOffer(
+    life,
+    { id: 'm-dinner-clash', dateIso: day, slot: 'dinner', venue: 'Bistrot Saint-Pierre', startTime: '18:30', endTime: '22:30' },
+    { now: now0815, events: userEvents }
+  );
+  assert.equal(eventConflictRes.decision, 'declined');
+  assert.match(eventConflictRes.reason, /Dîner ensemble/i);
+  assert.equal(JSON.stringify(userEvents), eventsSnapshot);
+
+  // 3) Fatigue élevée + déjà 1 service dans la journée -> refus du 2e service
+  life.dayBrief.fatigueLevel = 'fatiguee';
+  const doubleShiftFatigued = PaulineLife.evaluateMissionOffer(
+    life,
+    { id: 'm-second', dateIso: day, slot: 'dinner', venue: 'Flunch Tours Nord', startTime: '18:00', endTime: '22:00' },
+    { now: now0815 }
+  );
+  assert.equal(doubleShiftFatigued.decision, 'declined');
+  assert.match(doubleShiftFatigued.reason, /deuxième service|récupérer/i);
+
+  // 4) Série de 5 jours travaillés d'affilée en situation confortable -> refus pour souffler
+  let streakLife = PaulineLife.createEmptyLifeState(parisTime('2026-08-20', '08:15'));
+  for (let offset = 1; offset <= 5; offset += 1) {
+    const dIso = PaulineLife.addDaysToIsoDate('2026-08-20', -offset);
+    PaulineLife.proposeOrUpdateMission(
+      streakLife,
+      { id: 'm-prev-' + offset, dateIso: dIso, slot: 'lunch', venue: 'Flunch', status: 'completed' },
+      parisTime(dIso, '15:00')
+    );
+  }
+  assert.equal(PaulineLife.computeResourceComfort(streakLife, '2026-08-20'), 'confortable');
+  const streakDecision = PaulineLife.evaluateMissionOffer(
+    streakLife,
+    { id: 'm-day6', dateIso: '2026-08-20', slot: 'lunch', venue: 'Cantine scolaire', startTime: '11:00', endTime: '14:30' },
+    { now: parisTime('2026-08-20', '08:15') }
+  );
+  assert.equal(streakDecision.decision, 'declined');
+  assert.match(streakDecision.reason, /pause|d’affilée/i);
+});
+
+test('27. Phase 2 : Chronologie stricte à la réouverture — zéro acceptation rétroactive ni faux travail passé', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  const day = '2026-09-05';
+
+  // 1) Offre dont le début (11:00) est déjà passé à 14:00 -> MUST expire, JAMAIS accepted/completed
+  let lateLife = PaulineLife.createEmptyLifeState(parisTime(day, '14:00'));
+  const lateEval = PaulineLife.evaluateMissionOffer(
+    lateLife,
+    {
+      id: 'm-past-start',
+      dateIso: day,
+      slot: 'lunch',
+      venue: 'Flunch Tours Nord',
+      startTime: '11:00',
+      endTime: '15:00',
+      responseDeadlineMs: parisTime(day, '10:15').getTime(),
+      source: 'autonomous_agency',
+    },
+    { now: parisTime(day, '14:00') }
+  );
+  assert.equal(lateEval.decision, 'expired');
+
+  // 2) Offre dont l'échéance (10:15) est dépassée à 10:30 (même avant 11:00) -> MUST expire
+  const expiredDeadlineEval = PaulineLife.evaluateMissionOffer(
+    lateLife,
+    {
+      id: 'm-past-deadline',
+      dateIso: day,
+      slot: 'lunch',
+      venue: 'Flunch Tours Nord',
+      startTime: '11:00',
+      endTime: '15:00',
+      responseDeadlineMs: parisTime(day, '10:15').getTime(),
+      source: 'autonomous_agency',
+    },
+    { now: parisTime(day, '10:30') }
+  );
+  assert.equal(expiredDeadlineEval.decision, 'expired');
+
+  // 3) Fermeture multi-jours (2026-09-01 -> 2026-09-05 à 23:00) :
+  // - Une mission proposée le 01/09 pour le 02/09 passe 'expired' (jamais 'completed' !)
+  // - Une mission DÉJÀ acceptée le 01/09 pour le 02/09 passe légitimement 'completed'
+  // - Aucune fausse mission 'completed' n'est fabriquée pour les jours manqués (03/09, 04/09, 05/09)
+  let closedLife = PaulineLife.createEmptyLifeState(parisTime('2026-09-01', '18:00'));
+  PaulineLife.proposeOrUpdateMission(
+    closedLife,
+    {
+      id: 'm-unanswered-prop',
+      dateIso: '2026-09-02',
+      slot: 'dinner',
+      venue: 'Bistrot Saint-Pierre (SPDC)',
+      status: 'proposed',
+      startTime: '18:30',
+      endTime: '22:30',
+      responseDeadlineMs: parisTime('2026-09-02', '15:00').getTime(),
+      source: 'autonomous_agency',
+    },
+    parisTime('2026-09-01', '18:00')
+  );
+  PaulineLife.proposeOrUpdateMission(
+    closedLife,
+    {
+      id: 'm-already-accepted',
+      dateIso: '2026-09-02',
+      slot: 'lunch',
+      venue: 'Cantine scolaire Curie (SPDC)',
+      status: 'accepted',
+      startTime: '11:00',
+      endTime: '14:30',
+      source: 'autonomous_agency',
+    },
+    parisTime('2026-09-01', '18:00')
+  );
+
+  const reopened = PaulineLife.syncLifeState(closedLife, {
+    now: parisTime('2026-09-05', '23:00'),
+    autonomousWork: true,
+  }).lifeState;
+
+  const unansweredAfter = reopened.missions.find((m) => m.id === 'm-unanswered-prop');
+  const acceptedAfter = reopened.missions.find((m) => m.id === 'm-already-accepted');
+  assert.equal(unansweredAfter.status, 'expired');
+  assert.equal(acceptedAfter.status, 'completed');
+
+  // Aucune mission pour le 03/09, 04/09 ou 05/09 ne doit être 'completed' rétroactivement à 23:00
+  const fabricatedCompleted = reopened.missions.filter(
+    (m) => m.status === 'completed' && m.dateIso > '2026-09-02' && m.dateIso <= '2026-09-05'
+  );
+  assert.equal(fabricatedCompleted.length, 0);
+});
+
+test('28. Phase 2 : Gestion réaliste préparation -> trajet -> service -> retour -> repos', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  const day = '2026-08-18';
+  let life = PaulineLife.createEmptyLifeState(parisTime(day, '09:30'));
+
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    {
+      id: 'm-cycle',
+      dateIso: day,
+      slot: 'lunch',
+      venue: 'Cantine scolaire Curie (SPDC)',
+      status: 'accepted',
+      startTime: '11:00',
+      endTime: '15:00',
+    },
+    parisTime(day, '09:30')
+  );
+
+  // 10:05 : encore libre avant la préparation
+  let s = PaulineLife.syncLifeState(life, { now: parisTime(day, '10:05') });
+  life = s.lifeState;
+  assert.equal(life.availability.phaseId, 'free_day');
+  assert.equal(life.availability.state, 'available');
+  assert.equal(life.availability.canCall, true);
+
+  // 10:25 (35 min avant 11:00) : préparation avant service (appel encore possible)
+  s = PaulineLife.syncLifeState(life, { now: parisTime(day, '10:25') });
+  life = s.lifeState;
+  assert.equal(life.availability.phaseId, 'mission_prep');
+  assert.equal(life.availability.state, 'available');
+  assert.equal(life.availability.canCall, true);
+
+  // 10:45 (15 min avant 11:00) : trajet vers la mission -> busy (SMS ok, appel bloqué)
+  s = PaulineLife.syncLifeState(life, { now: parisTime(day, '10:45') });
+  life = s.lifeState;
+  assert.equal(life.availability.phaseId, 'mission_commute');
+  assert.equal(life.availability.state, 'busy');
+  assert.equal(life.availability.canSms, true);
+  assert.equal(life.availability.canCall, false);
+  assert.equal(s.shouldNotifyAvailable, false);
+
+  // 12:15 : en service -> busy, appel bloqué, aucune notif prématurée
+  s = PaulineLife.syncLifeState(life, { now: parisTime(day, '12:15') });
+  life = s.lifeState;
+  assert.equal(life.availability.phaseId, 'in_service');
+  assert.equal(life.availability.state, 'busy');
+  assert.equal(life.availability.canCall, false);
+  assert.equal(s.shouldNotifyAvailable, false);
+
+  // 15:05 : retour de service -> available + notification unique
+  s = PaulineLife.syncLifeState(life, { now: parisTime(day, '15:05') });
+  life = s.lifeState;
+  assert.equal(life.missions[0].status, 'completed');
+  assert.equal(life.availability.phaseId, 'mission_return');
+  assert.equal(life.availability.state, 'available');
+  assert.equal(life.availability.canCall, true);
+  assert.equal(s.shouldNotifyAvailable, true);
+  PaulineLife.markNotificationDelivered(life, s.notificationPayload.key, parisTime(day, '15:05'));
+
+  // 15:35 : retour terminé -> journée disponible, aucune notif en double
+  s = PaulineLife.syncLifeState(life, { now: parisTime(day, '15:35') });
+  assert.equal(s.lifeState.availability.phaseId, 'free_day');
+  assert.equal(s.lifeState.availability.state, 'available');
+  assert.equal(s.shouldNotifyAvailable, false);
+
+  // Règle stricte 05:00-05:29 toujours prioritaire même si une mission démarre à 06:00
+  let earlyLife = PaulineLife.createEmptyLifeState(parisTime(day, '05:15'));
+  PaulineLife.proposeOrUpdateMission(
+    earlyLife,
+    { id: 'm-6am', dateIso: day, slot: 'custom', venue: 'Boulangerie', status: 'accepted', startTime: '06:00', endTime: '12:30' },
+    parisTime(day, '05:00')
+  );
+  const at0515 = PaulineLife.syncLifeState(earlyLife, { now: parisTime(day, '05:15') }).lifeState;
+  assert.equal(at0515.availability.state, 'busy');
+  assert.equal(at0515.availability.canCall, false);
+});
+
+test('29. Phase 2 : Relances progressives après plusieurs jours sans travail', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  let life = PaulineLife.createEmptyLifeState(parisTime('2026-10-01', '15:00'));
+
+  // Dernier service terminé le 01/10
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    { id: 'm-last-work', dateIso: '2026-10-01', slot: 'lunch', venue: 'Flunch Tours Nord', status: 'completed' },
+    parisTime('2026-10-01', '15:00')
+  );
+
+  // J+1 (02/10, 11:30) : seulement 1 jour -> pas encore de relance proactive
+  life.agency.lastCheckDateIso = '2026-10-02';
+  const day1 = PaulineLife.runAutonomousWorkCycle(life, { now: parisTime('2026-10-02', '11:30') });
+  life = day1.lifeState;
+  assert.equal(day1.followUp, null);
+
+  // J+2 (03/10, 11:30) : 2 jours sans travail -> relance agence ('followup_call')
+  life.agency.lastCheckDateIso = '2026-10-03';
+  const day2 = PaulineLife.runAutonomousWorkCycle(life, { now: parisTime('2026-10-03', '11:30') });
+  life = day2.lifeState;
+  assert.ok(day2.followUp);
+  assert.equal(day2.followUp.type, 'followup_call');
+  assert.equal(life.agency.lastContactType, 'followup_call');
+  assert.ok(life.lifeLog.some((e) => e.kind === 'agency' && e.dateIso === '2026-10-03'));
+
+  // J+5 (06/10, 14:00) : 5 jours sans travail -> recherche élargie + dépôts de CV
+  life.agency.lastCheckDateIso = '2026-10-06';
+  const day5 = PaulineLife.runAutonomousWorkCycle(life, { now: parisTime('2026-10-06', '14:00') });
+  life = day5.lifeState;
+  assert.ok(day5.followUp);
+  assert.equal(day5.followUp.type, 'broadened_search');
+  assert.equal(life.agency.activeSearchBroadened, true);
+  assert.ok(life.agency.backupAgenciesContacted.length >= 2);
+  assert.ok(life.lifeLog.some((e) => e.kind === 'agency' && e.dateIso === '2026-10-06' && /CV/i.test(e.title)));
+
+  // Pas de doublon de relance le même jour à 15:30
+  const day5Repeat = PaulineLife.runAutonomousWorkCycle(life, { now: parisTime('2026-10-06', '15:30') });
+  assert.equal(day5Repeat.followUp, null);
+});
+
+test('30. Phase 3 : Variété personnelle & sociale (amies, Noémie, Tours), journées calmes, météo SPDC et aisance', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  let life = PaulineLife.createEmptyLifeState(parisTime('2026-09-01', '09:00'));
+
+  // Ajouter 3 missions récentes pour démarrer avec une aisance équilibrée/confortable
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    { id: 'm-p3-1', dateIso: '2026-08-29', slot: 'lunch', venue: 'Flunch Tours Nord', status: 'completed' },
+    parisTime('2026-08-29', '15:00')
+  );
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    { id: 'm-p3-2', dateIso: '2026-08-30', slot: 'lunch', venue: 'Restaurant Le Tourangeau (Tours)', status: 'completed' },
+    parisTime('2026-08-30', '15:00')
+  );
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    { id: 'm-p3-3', dateIso: '2026-08-31', slot: 'lunch', venue: 'Cantine scolaire Curie (SPDC)', status: 'completed' },
+    parisTime('2026-08-31', '15:00')
+  );
+
+  const sunnyWeatherSpdc = {
+    city: 'Saint-Pierre-des-Corps',
+    current: { temperature: 22, condition: 'Ensoleillé', precipitationMm: 0, windKmh: 10 },
+  };
+  const rainyWeatherSpdc = {
+    city: 'Saint-Pierre-des-Corps',
+    current: { temperature: 14, condition: 'Pluie modérée', precipitationMm: 4.2, windKmh: 22 },
+  };
+  const bronStormIgnored = {
+    city: 'Bron',
+    current: { temperature: 5, condition: 'Orage et neige', precipitationMm: 20, windKmh: 65 },
+  };
+
+  const peopleSeen = new Set();
+  const titlesSeen = new Set();
+  const moodReasonsEvening = new Set();
+  let calmDaysCount = 0;
+  let twoActivitiesDaysCount = 0;
+
+  // Simuler 21 jours (alternance beau temps et pluie à SPDC)
+  for (let d = 1; d <= 21; d += 1) {
+    const dayIso = '2026-09-' + String(d).padStart(2, '0');
+    const isRainDay = d % 4 === 0;
+    const weather = isRainDay ? rainyWeatherSpdc : sunnyWeatherSpdc;
+
+    // Maintenir une situation non serrée grâce à des missions ponctuelles passées hors jours fériés
+    if (d % 6 === 0) {
+      PaulineLife.proposeOrUpdateMission(
+        life,
+        { id: 'm-p3-keep-' + d, dateIso: PaulineLife.addDaysToIsoDate(dayIso, -1), slot: 'lunch', venue: 'Flunch', status: 'completed' },
+        parisTime(PaulineLife.addDaysToIsoDate(dayIso, -1), '15:00')
+      );
+    }
+
+    const morningSync = PaulineLife.syncLifeState(life, {
+      now: parisTime(dayIso, '09:00'),
+      autonomousPersonal: true,
+      weather,
+    });
+    life = morningSync.lifeState;
+
+    const plan = life.dayBrief.personalPlan || [];
+    assert.ok(plan.length <= 2, 'Jamais plus de 2 activités personnelles planifiées par jour');
+    if (plan.length === 0 || (plan.length === 1 && plan[0].kind === 'home')) {
+      calmDaysCount += 1;
+    }
+    if (plan.length === 2) {
+      twoActivitiesDaysCount += 1;
+    }
+
+    for (const item of plan) {
+      titlesSeen.add(item.title);
+      (item.people || []).forEach((p) => peopleSeen.add(p));
+      if (isRainDay) {
+        assert.notEqual(item.category, 'outdoor', 'Aucune sortie outdoor planifiée les jours de pluie à SPDC');
+      }
+      assert.doesNotMatch(item.title, /plaid.*livre.*jazz/i);
+    }
+
+    // Vérifier aussi la variété des humeurs du soir sans plaid/livre/jazz systématique
+    const eveningSync = PaulineLife.syncLifeState(life, {
+      now: parisTime(dayIso, '22:45'),
+      autonomousPersonal: true,
+      weather,
+    });
+    life = eveningSync.lifeState;
+    moodReasonsEvening.add(life.availability.reason);
+  }
+
+  assert.ok(titlesSeen.size >= 8, 'Grande variété de titres d’activités attendue, obtenu: ' + titlesSeen.size);
+  assert.ok(peopleSeen.has('Noémie'), 'Doit inclure sa sœur Noémie sur la période');
+  assert.ok(
+    ['Charlène', 'Éléonore', 'Estelle', 'Manon'].filter((f) => peopleSeen.has(f)).length >= 2,
+    'Doit inclure plusieurs amies différentes : ' + Array.from(peopleSeen).join(', ')
+  );
+  assert.ok(calmDaysCount >= 2, 'Doit conserver des journées calmes sans sur-remplissage, obtenu: ' + calmDaysCount);
+  assert.ok(twoActivitiesDaysCount >= 1, 'Doit parfois avoir 2 activités sur une journée libre');
+  assert.ok(moodReasonsEvening.size >= 3, 'Les humeurs du soir doivent varier');
+
+  // Vérifier que la météo de Bron (Lyon) est strictement ignorée au profit de la météo SPDC/inconnue
+  let bronLife = PaulineLife.createEmptyLifeState(parisTime('2026-09-25', '09:00'));
+  const actBron = PaulineLife.selectCoherentDailyActivity(bronStormIgnored, bronLife, parisTime('2026-09-25', '11:00'));
+  assert.equal(actBron.basedOnWeather, 'météo inconnue');
+
+  // Vérifier le filtre aisance financière 'serre' : aucune sortie modérément coûteuse (ex: resto/shopping)
+  let tightLife = PaulineLife.createEmptyLifeState(parisTime('2026-09-26', '09:00'));
+  assert.equal(PaulineLife.computeResourceComfort(tightLife, '2026-09-26'), 'serre');
+  for (let d = 1; d <= 10; d += 1) {
+    const dayIso = '2026-10-' + String(d).padStart(2, '0');
+    const res = PaulineLife.planPersonalDay(tightLife, {
+      now: parisTime(dayIso, '09:00'),
+      weather: sunnyWeatherSpdc,
+    });
+    for (const item of res.planned) {
+      const tpl = PaulineLife.PERSONAL_ACTIVITY_CATALOG.find((c) => c.key === item.catalogKey);
+      if (tpl) {
+        assert.notEqual(tpl.costTier, 'moderate', 'En période serrée, éviter les sorties coûteuses : ' + item.title);
+      }
+    }
+    tightLife.dayBrief.personalPlannedDateIso = '';
+  }
+});
+
+test('31. Phase 3 : Articulation missions/événements, blocage appel cinéma, et passage minuit vers lifeLog', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  const day = '2026-09-12'; // samedi
+
+  // 1) Mission déjeuner + dîner utilisateur en soirée -> les activités personnelles respectent les deux créneaux
+  let life = PaulineLife.createEmptyLifeState(parisTime(day, '09:00'));
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    { id: 'm-work-noon', dateIso: day, slot: 'lunch', venue: 'Flunch Tours Nord', status: 'accepted', startTime: '11:00', endTime: '15:00' },
+    parisTime(day, '08:30')
+  );
+  const events = [
+    {
+      id: 'ev-user-eve',
+      title: 'Appel anniversaire Marc',
+      status: 'planned',
+      scheduledDate: day,
+      scheduledTime: '20:00',
+      durationMinutes: 90,
+    },
+  ];
+  const eventsSnap = JSON.stringify(events);
+
+  const plannedWithWork = PaulineLife.planPersonalDay(life, {
+    now: parisTime(day, '09:00'),
+    events,
+    weather: { city: 'Saint-Pierre-des-Corps', current: { temperature: 20, condition: 'Clair', precipitationMm: 0 } },
+  });
+  assert.equal(JSON.stringify(events), eventsSnap, 'events doit rester en lecture seule');
+  for (const item of plannedWithWork.planned) {
+    // Doit éviter 10:05–15:30 (travail + marges) et 19:30–22:00 (événement utilisateur + marges)
+    assert.ok(
+      !(item.startMs < parisTime(day, '15:30').getTime() && parisTime(day, '10:05').getTime() < item.endMs),
+      'Activité perso ne doit pas chevaucher la mission'
+    );
+    assert.ok(
+      !(item.startMs < parisTime(day, '22:00').getTime() && parisTime(day, '19:30').getTime() < item.endMs),
+      'Activité perso ne doit pas chevaucher l’événement utilisateur'
+    );
+  }
+
+  // 2) Séance cinéma en cours : occupe Pauline (busy, SMS ok, appel bloqué) puis redevient disponible avec notif unique
+  let cineLife = PaulineLife.createEmptyLifeState(parisTime(day, '14:00'));
+  cineLife = PaulineLife.syncLifeState(cineLife, { now: parisTime(day, '14:00') }).lifeState;
+  PaulineLife.applyImpromptuChange(
+    cineLife,
+    {
+      type: 'add',
+      replacement: {
+        title: 'Séance de cinéma aux Studios avec Manon',
+        kind: 'social',
+        category: 'outing',
+        location: 'Cinéma Tours centre',
+        people: ['Manon'],
+        period: 'apres_midi',
+        startTime: '15:00',
+        endTime: '17:10',
+        blocksCall: true,
+      },
+    },
+    parisTime(day, '14:00')
+  );
+
+  // À 15:45 (en séance) -> busy, appel bloqué
+  let cineSync = PaulineLife.syncLifeState(cineLife, { now: parisTime(day, '15:45') });
+  cineLife = cineSync.lifeState;
+  assert.equal(cineLife.availability.state, 'busy');
+  assert.equal(cineLife.availability.canSms, true);
+  assert.equal(cineLife.availability.canCall, false);
+  assert.equal(cineLife.availability.phaseId, 'personal_cinema');
+  assert.equal(cineSync.shouldNotifyAvailable, false);
+
+  // À 17:15 (séance finie) -> done dans lifeLog, redevient available + notif unique
+  cineSync = PaulineLife.syncLifeState(cineLife, { now: parisTime(day, '17:15') });
+  cineLife = cineSync.lifeState;
+  assert.equal(cineLife.availability.state, 'available');
+  assert.equal(cineLife.availability.canCall, true);
+  assert.equal(cineSync.shouldNotifyAvailable, true);
+  const cineLog = cineLife.lifeLog.find((e) => /cinéma/i.test(e.title));
+  assert.ok(cineLog);
+  assert.equal(cineLog.status, 'done');
+
+  // 3) Passage à minuit (lendemain matin 09:00) : une activité planifiée de la veille passe bien 'done' dans lifeLog avant reset du dayBrief
+  let rollLife = PaulineLife.createEmptyLifeState(parisTime('2026-09-14', '14:00'));
+  PaulineLife.applyImpromptuChange(
+    rollLife,
+    {
+      type: 'add',
+      replacement: {
+        title: 'Pâtisserie maison (gâteau au yaourt)',
+        kind: 'home',
+        category: 'indoor',
+        location: 'Appartement SPDC',
+        period: 'apres_midi',
+        startTime: '16:00',
+        endTime: '17:30',
+      },
+    },
+    parisTime('2026-09-14', '14:00')
+  );
+  rollLife = PaulineLife.syncLifeState(rollLife, { now: parisTime('2026-09-15', '09:00') }).lifeState;
+  const finalizedEntry = rollLife.lifeLog.find((e) => e.dateIso === '2026-09-14' && /Pâtisserie/i.test(e.title));
+  assert.ok(finalizedEntry);
+  assert.equal(finalizedEntry.status, 'done');
+  assert.equal(rollLife.dayBrief.personalPlan.length, 0);
+});
+
+test('32. Phase 3 : Imprévus sans contradiction dans lifeLog, protection du passé et conflit nouvelle mission', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  const day = '2026-09-16';
+  let life = PaulineLife.createEmptyLifeState(parisTime(day, '09:00'));
+
+  // 1) Activité extérieure prévue à 14:30 -> averse soudaine à 13:15 -> weather_pivot autonome sans contradiction
+  PaulineLife.applyImpromptuChange(
+    life,
+    {
+      type: 'add',
+      replacement: {
+        id: 'pers-walk-planned',
+        title: 'Grande marche le long des bords de Loire avec Manon',
+        kind: 'social',
+        category: 'outdoor',
+        location: 'Bords de Loire',
+        people: ['Manon'],
+        period: 'apres_midi',
+        startTime: '14:30',
+        endTime: '16:15',
+      },
+    },
+    parisTime(day, '09:00')
+  );
+  life.dayBrief.personalPlannedDateIso = day;
+
+  const rainyCycle = PaulineLife.runAutonomousPersonalCycle(life, {
+    now: parisTime(day, '13:15'),
+    weather: {
+      city: 'Saint-Pierre-des-Corps',
+      current: { temperature: 13, condition: 'Averse et pluie', precipitationMm: 5.1, windKmh: 28 },
+    },
+  });
+  assert.ok(rainyCycle.impromptu);
+  assert.equal(rainyCycle.impromptu.trigger, 'weather_pivot');
+
+  const oldWalkPlan = life.dayBrief.personalPlan.find((x) => x.id === 'pers-walk-planned');
+  const pivotItem = life.dayBrief.personalPlan.find((x) => x.replacedFromId === 'pers-walk-planned');
+  assert.equal(oldWalkPlan.status, 'changed');
+  assert.ok(pivotItem, 'Une activité de repli à l’abri doit être créée');
+  assert.notEqual(pivotItem.category, 'outdoor');
+
+  const oldWalkLog = life.lifeLog.find((e) => e.title.includes('Grande marche le long des bords de Loire'));
+  const pivotLog = life.lifeLog.find((e) => e.id === pivotItem.logId);
+  assert.equal(oldWalkLog.status, 'changed', 'L’ancien plan doit être marqué changed dans lifeLog (jamais done)');
+  assert.ok(pivotLog);
+
+  // 2) Ne jamais modifier rétroactivement une activité déjà 'done'
+  pivotItem.status = 'done';
+  const attemptMutateDone = PaulineLife.applyImpromptuChange(
+    life,
+    { type: 'cancel', targetId: pivotItem.id, reason: 'Trop tard' },
+    parisTime(day, '18:00')
+  );
+  assert.equal(attemptMutateDone.changed, false);
+  assert.equal(pivotItem.status, 'done');
+
+  // 3) Ouverture tardive à 20:00 : aucune activité du matin ou de l’après-midi passée ne doit être planifiée rétroactivement
+  let lateDayLife = PaulineLife.createEmptyLifeState(parisTime('2026-09-17', '20:00'));
+  const latePlan = PaulineLife.planPersonalDay(lateDayLife, {
+    now: parisTime('2026-09-17', '20:00'),
+    weather: { city: 'Saint-Pierre-des-Corps', current: { temperature: 19, condition: 'Clair', precipitationMm: 0 } },
+  });
+  for (const item of latePlan.planned) {
+    assert.ok(item.endMs > parisTime('2026-09-17', '20:00').getTime(), 'Aucune activité déjà passée fabriquée à 20h');
+  }
+
+  // 4) Acceptation d’une mission d’intérim en cours de journée -> annule proprement l’activité perso sur ce créneau
+  let conflictLife = PaulineLife.createEmptyLifeState(parisTime('2026-09-18', '10:00'));
+  PaulineLife.applyImpromptuChange(
+    conflictLife,
+    {
+      type: 'add',
+      replacement: {
+        id: 'pers-pm-shopping',
+        title: 'Session shopping rue Nationale avec Éléonore',
+        kind: 'social',
+        category: 'shopping',
+        people: ['Éléonore'],
+        period: 'apres_midi',
+        startTime: '14:30',
+        endTime: '16:45',
+      },
+    },
+    parisTime('2026-09-18', '10:00')
+  );
+  conflictLife.dayBrief.personalPlannedDateIso = '2026-09-18';
+  PaulineLife.proposeOrUpdateMission(
+    conflictLife,
+    {
+      id: 'm-new-lunch',
+      dateIso: '2026-09-18',
+      slot: 'lunch',
+      venue: 'Restaurant Le Tourangeau (Tours)',
+      status: 'accepted',
+      startTime: '11:30',
+      endTime: '15:00',
+    },
+    parisTime('2026-09-18', '10:15')
+  );
+  PaulineLife.runAutonomousPersonalCycle(conflictLife, { now: parisTime('2026-09-18', '10:20') });
+  const cancelledShop = conflictLife.dayBrief.personalPlan.find((x) => x.id === 'pers-pm-shopping');
+  assert.equal(cancelledShop.status, 'cancelled');
+  const cancelledShopLog = conflictLife.lifeLog.find((e) => e.id === cancelledShop.logId);
+  assert.equal(cancelledShopLog.status, 'cancelled');
+});
+
+test('33. Phase 3 : Cycle combiné autonome travail + vie personnelle (autonomousLife: true) sur plusieurs jours', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  let life = PaulineLife.createEmptyLifeState(parisTime('2026-10-05', '07:40'));
+  const weatherSpdc = {
+    city: 'Saint-Pierre-des-Corps',
+    current: { temperature: 17, condition: 'Partiellement nuageux', precipitationMm: 0, windKmh: 12 },
+  };
+
+  for (let d = 5; d <= 11; d += 1) {
+    const dayIso = '2026-10-' + String(d).padStart(2, '0');
+    for (const hhmm of ['08:30', '13:00', '17:30', '21:30']) {
+      const res = PaulineLife.syncLifeState(life, {
+        now: parisTime(dayIso, hhmm),
+        autonomousLife: true,
+        weather: weatherSpdc,
+      });
+      life = res.lifeState;
+
+      // Invariant : jamais de conflit simultané entre une mission acceptée/en service et un item perso actif
+      const committedWork = life.missions.filter(
+        (m) => m.dateIso === dayIso && (m.status === 'accepted' || m.status === 'in_service')
+      );
+      const activePersonal = (life.dayBrief.personalPlan || []).filter(
+        (x) => x.dateIso === dayIso && (x.status === 'planned' || x.status === 'in_progress')
+      );
+      for (const pItem of activePersonal) {
+        for (const w of committedWork) {
+          assert.equal(
+            pItem.startMs < w.endMs && w.startMs < pItem.endMs,
+            false,
+            'Pas de chevauchement simultané travail/perso le ' + dayIso
+          );
+        }
+      }
+    }
+  }
+
+  assert.ok(life.lifeLog.length >= 4, 'lifeLog doit mémoriser les événements pro et perso de la semaine');
+});
+
+test('34. Phase 4 : Synthèse quotidienne, J+1/J+2, consignes anti-récitation et préservation mode vocal', () => {
+  const { PaulineLife, PaulineContext } = loadLifeAndContextHarness();
+  const today = '2026-10-15';
+  const tomorrow = '2026-10-16';
+  const dayAfter = '2026-10-17';
+  const now1130 = parisTime(today, '11:30');
+
+  let life = PaulineLife.createEmptyLifeState(parisTime(today, '08:30'));
+  life = PaulineLife.syncLifeState(life, {
+    now: now1130,
+    autonomousPersonal: true,
+    weather: { city: 'Saint-Pierre-des-Corps', current: { temperature: 19, condition: 'Ensoleillé', precipitationMm: 0 } },
+  }).lifeState;
+
+  // Assurer au moins une sortie sociale dans personalPlan pour aujourd'hui
+  PaulineLife.applyImpromptuChange(
+    life,
+    {
+      type: 'add',
+      replacement: {
+        id: 'pers-p4-charlene',
+        title: 'Café en terrasse Place Plumereau avec Charlène',
+        kind: 'social',
+        category: 'social',
+        location: 'Place Plumereau (Tours)',
+        people: ['Charlène'],
+        period: 'apres_midi',
+        startTime: '15:00',
+        endTime: '16:45',
+      },
+    },
+    now1130
+  );
+
+  // Ajouter une mission acceptée J+1 et une proposition J+2
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    {
+      id: 'm-j1-cantine',
+      dateIso: tomorrow,
+      slot: 'lunch',
+      venue: 'Cantine scolaire Curie (SPDC)',
+      status: 'accepted',
+      startTime: '11:00',
+      endTime: '14:30',
+    },
+    now1130
+  );
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    {
+      id: 'm-j2-flunch',
+      dateIso: dayAfter,
+      slot: 'dinner',
+      venue: 'Flunch Tours Nord',
+      status: 'proposed',
+      startTime: '18:00',
+      endTime: '22:00',
+    },
+    now1130
+  );
+
+  const smsPrompt = PaulineContext.buildPaulineSystemInstruction({
+    userMessage: 'Coucou, tu fais quoi aujourd’hui et demain ?',
+    userName: 'Marc',
+    messages: [],
+    memories: [],
+    events: [],
+    weather: { city: 'Saint-Pierre-des-Corps', current: { temperature: 19, condition: 'Ensoleillé', precipitationMm: 0 } },
+    paulineLife: life,
+    now: now1130,
+    voiceMode: false,
+  });
+
+  assert.match(smsPrompt, /Vie personnelle & sorties du jour/i);
+  assert.match(smsPrompt, /Place Plumereau avec Charlène/i);
+  assert.match(smsPrompt, /Travail & agence/i);
+  assert.match(smsPrompt, /Prochains jours \(J\+1 \/ J\+2/i);
+  assert.match(smsPrompt, /Demain \(2026-10-16\) · \[ACCEPTÉE À VENIR\] Cantine scolaire Curie \(SPDC\) \(11:00–14:30\)/);
+  assert.match(smsPrompt, /Après-demain \(2026-10-17\) · \[PROPOSÉE PAR L’AGENCE.*Flunch Tours Nord/);
+  assert.match(smsPrompt, /sans JAMAIS réciter ton journal ni transformer chaque réponse en compte rendu/i);
+  assert.doesNotMatch(smsPrompt, /\d+\s*€|euros/i);
+
+  // Vérifier aussi la compatibilité stricte en appel vocal en direct
+  const voicePrompt = PaulineContext.buildPaulineSystemInstruction({
+    userMessage: 'Tu as prévu quoi demain ?',
+    userName: 'Marc',
+    messages: [],
+    memories: [],
+    events: [],
+    paulineLife: life,
+    now: now1130,
+    voiceMode: true,
+  });
+  assert.match(voicePrompt, /APPEL VOCAL EN DIRECT/i);
+  assert.doesNotMatch(voicePrompt, /tu peux m’appeler si tu veux/);
+  assert.match(voicePrompt, /Demain \(2026-10-16\).*Cantine scolaire Curie/);
+});
+
+test('35. Phase 4 : Rappel contextuel dans lifeLog (événements récents ET souvenirs plus anciens selon le sujet)', () => {
+  const { PaulineLife, PaulineContext } = loadLifeAndContextHarness();
+  const today = '2026-10-20';
+  const now1400 = parisTime(today, '14:00');
+  let life = PaulineLife.createEmptyLifeState(now1400);
+
+  // Bruit de point matin sans offre (ne doit PAS polluer les souvenirs récents)
+  PaulineLife.recordLifeLogEntry(
+    life,
+    {
+      id: 'log-agency-noise-1',
+      dateIso: '2026-10-19',
+      period: 'matin',
+      kind: 'agency',
+      title: 'Point matin · Aucune mission proposée',
+      location: 'Tours Intérim Restauration',
+      status: 'done',
+      outcome: 'Aucun appel ni mission proposée ce matin par l’agence.',
+    },
+    parisTime('2026-10-19', '08:10')
+  );
+
+  // Événement récent (il y a 2 jours)
+  PaulineLife.recordLifeLogEntry(
+    life,
+    {
+      id: 'log-recent-shop',
+      dateIso: '2026-10-18',
+      period: 'apres_midi',
+      kind: 'social',
+      title: 'Session shopping rue Nationale avec Éléonore',
+      location: 'Rue Nationale (Tours)',
+      people: ['Éléonore'],
+      status: 'done',
+      outcome: 'Trouvé une jolie blouse bordeaux ensemble',
+      highlight: true,
+    },
+    parisTime('2026-10-18', '17:00')
+  );
+
+  // Souvenirs plus anciens (> 4 jours) sur des sujets distincts : Noémie, cantine, Manon cinéma
+  PaulineLife.recordLifeLogEntry(
+    life,
+    {
+      id: 'log-old-noemie',
+      dateIso: '2026-10-05',
+      period: 'apres_midi',
+      kind: 'social',
+      title: 'Balade en ville et lèche-vitrines à Tours avec Noémie',
+      location: 'Tours centre',
+      people: ['Noémie'],
+      status: 'done',
+      outcome: 'Noémie m’a encore piqué mon écharpe en rigolant',
+      highlight: true,
+    },
+    parisTime('2026-10-05', '17:00')
+  );
+  PaulineLife.recordLifeLogEntry(
+    life,
+    {
+      id: 'log-old-cantine',
+      dateIso: '2026-10-08',
+      period: 'midi',
+      kind: 'mission',
+      missionId: 'm-old-cantine-p4',
+      title: 'Mission intérim · Cantine scolaire Jean-Jaurès (Tours)',
+      location: 'Cantine scolaire Jean-Jaurès (Tours)',
+      status: 'done',
+      outcome: 'Mission effectuée (11:15–14:30) · Bonne équipe en cuisine',
+      highlight: true,
+    },
+    parisTime('2026-10-08', '14:40')
+  );
+  PaulineLife.recordLifeLogEntry(
+    life,
+    {
+      id: 'log-old-cine',
+      dateIso: '2026-10-03',
+      period: 'soiree',
+      kind: 'social',
+      title: 'Séance ciné aux Studios avec Manon',
+      location: 'Cinéma Les Studios (Tours)',
+      people: ['Manon'],
+      status: 'done',
+      outcome: 'Super film français puis chocolat chaud',
+      highlight: true,
+    },
+    parisTime('2026-10-03', '22:00')
+  );
+
+  // 1) Discussion sur sa sœur Noémie -> remonte le souvenir plus ancien sur Noémie + récent avec Éléonore, sans bruit no_offer
+  const selNoemie = PaulineLife.selectRelevantLifeLogEntries(life, now1400, {
+    userMessage: 'Tu as eu des nouvelles de ta sœur Noémie récemment ?',
+    recentMessages: [],
+  });
+  assert.ok(selNoemie.recent.some((e) => e.id === 'log-recent-shop'));
+  assert.equal(selNoemie.recent.some((e) => e.id === 'log-agency-noise-1'), false);
+  assert.ok(selNoemie.topicMatches.some((e) => e.id === 'log-old-noemie'));
+
+  const promptNoemie = PaulineContext.buildPaulineSystemInstruction({
+    userMessage: 'Tu as eu des nouvelles de ta sœur Noémie récemment ?',
+    userName: 'Marc',
+    messages: [],
+    memories: [],
+    events: [],
+    paulineLife: life,
+    now: now1400,
+  });
+  assert.match(promptNoemie, /Session shopping rue Nationale avec Éléonore/);
+  assert.match(promptNoemie, /Noémie m’a encore piqué mon écharpe/);
+  assert.doesNotMatch(promptNoemie, /Point matin · Aucune mission proposée/);
+
+  // 2) Discussion sur son travail en cantine -> remonte la mission cantine du 08/10
+  const promptWork = PaulineContext.buildPaulineSystemInstruction({
+    userMessage: 'Comment s’était passé ton dernier service à la cantine ?',
+    userName: 'Marc',
+    messages: [],
+    memories: [],
+    events: [],
+    paulineLife: life,
+    now: now1400,
+  });
+  assert.match(promptWork, /Cantine scolaire Jean-Jaurès/);
+
+  // 3) Thème tiré de l'historique récent (Manon / cinéma) même si le dernier message est court
+  const selFromHistory = PaulineLife.selectRelevantLifeLogEntries(life, now1400, {
+    userMessage: 'Et ça t’avait plu ?',
+    recentMessages: [{ sender: 'user', text: 'Je pensais à Manon et votre sortie au cinéma.' }],
+  });
+  assert.ok(selFromHistory.topicMatches.some((e) => e.id === 'log-old-cine'));
+});
+
+test('36. Phase 4 : Visibilité J+1 dans buildExtractionPrompt, mise à jour J+1 et lecture seule stricte de state.events', () => {
+  const { PaulineLife, PaulineContext } = loadLifeAndContextHarness();
+  const today = '2026-10-22';
+  const tomorrow = '2026-10-23';
+  const now1030 = parisTime(today, '10:30');
+
+  let life = PaulineLife.createEmptyLifeState(now1030);
+  PaulineLife.proposeOrUpdateMission(
+    life,
+    {
+      id: 'm-j1-boulangerie',
+      dateIso: tomorrow,
+      slot: 'custom',
+      venue: 'Boulangerie La Mie Dorée (SPDC)',
+      status: 'proposed',
+      startTime: '06:45',
+      endTime: '13:00',
+      source: 'agency_chat',
+    },
+    now1030
+  );
+
+  // Événements utilisateur strictement figés (read-only)
+  const frozenEvents = [
+    Object.freeze({
+      id: 'ev-user-1',
+      title: 'Dîner ensemble chez toi',
+      status: 'planned',
+      actor: 'user',
+      people: Object.freeze(['Marc']),
+      steps: Object.freeze([]),
+      scheduledDate: tomorrow,
+      scheduledTime: '20:00',
+      durationMinutes: 120,
+    }),
+  ];
+  Object.freeze(frozenEvents);
+  const eventsSnapshot = JSON.stringify(frozenEvents);
+
+  // Passage dans syncLifeState + formatLifeStateForPrompt : aucune mutation de frozenEvents ni fuite dans lifeLog
+  const synced = PaulineLife.syncLifeState(life, {
+    now: now1030,
+    autonomousLife: true,
+    events: frozenEvents,
+    weather: { city: 'Saint-Pierre-des-Corps', current: { temperature: 16, condition: 'Nuageux', precipitationMm: 0 } },
+  });
+  life = synced.lifeState;
+  assert.equal(JSON.stringify(frozenEvents), eventsSnapshot);
+  assert.equal(
+    life.lifeLog.some((e) => /Dîner ensemble chez toi/i.test(e.title)),
+    false,
+    'Les événements de l’utilisateur ne doivent jamais être recopiés dans lifeLog'
+  );
+
+  // buildExtractionPrompt rend visible J+1 + schéma dateIso
+  const extPrompt = PaulineContext.buildExtractionPrompt({
+    userMessage: 'Tu vas prendre la boulangerie demain matin ?',
+    paulineReply: 'Oui, je viens de confirmer avec l’agence, j’y serai demain de 06 h 45 à 13 h !',
+    existingMemories: [],
+    existingEvents: frozenEvents,
+    paulineLife: life,
+    recentMessages: [],
+    now: now1030,
+  });
+  assert.match(extPrompt, /Missions d’intérim de Pauline aujourd’hui :/);
+  assert.match(extPrompt, /Demain J\+1 \(2026-10-23\) :/);
+  assert.match(extPrompt, /\[m-j1-boulangerie\] \(proposed\) Boulangerie La Mie Dorée \(SPDC\) \[custom 06:45–13:00\]/);
+  assert.match(extPrompt, /"dateIso":"YYYY-MM-DD\?"/);
+
+  // applyExtractionResult sur J+1 met bien à jour J+1 sans créer de doublon sur aujourd'hui ni toucher à events
+  const state = {
+    memories: [],
+    events: frozenEvents,
+    memoryUsage: {},
+    paulineLife: life,
+  };
+  const extRes = PaulineContext.applyExtractionResult(
+    {
+      newMemories: [],
+      eventUpdates: [],
+      paulineLifeUpdates: {
+        missions: [
+          {
+            action: 'accept',
+            id: 'm-j1-boulangerie',
+            dateIso: tomorrow,
+            slot: 'custom',
+            venue: 'Boulangerie La Mie Dorée (SPDC)',
+            startTime: '06:45',
+            endTime: '13:00',
+          },
+        ],
+      },
+    },
+    state,
+    () => 'id-p4',
+    now1030.getTime()
+  );
+  assert.equal(extRes.lifeChanged, true);
+  assert.equal(JSON.stringify(state.events), eventsSnapshot);
+  const j1Mission = state.paulineLife.missions.find((m) => m.id === 'm-j1-boulangerie');
+  assert.ok(j1Mission);
+  assert.equal(j1Mission.dateIso, tomorrow);
+  assert.equal(j1Mission.status, 'accepted');
+  assert.equal(
+    state.paulineLife.missions.filter((m) => m.id === 'm-j1-boulangerie').length,
+    1
+  );
+});
+
+test('37. Phase 4 : Activation réelle dans app.js, zéro doublon aux réouvertures et préservation memories/messages/events', async () => {
+  const day = '2026-10-12';
+  const existingMemories = [
+    { id: 'mem-1', title: 'Musique préférée', detail: 'Aime Tool et Dream Theater', source: 'manual' },
+  ];
+  const existingMessages = [
+    { id: 'msg-1', sender: 'user', text: 'Coucou ma chérie', createdAt: parisTime(day, '08:10').getTime() },
+  ];
+  const existingEvents = [
+    {
+      id: 'ev-marc-soir',
+      title: 'Dîner ensemble chez Marc',
+      status: 'planned',
+      scheduledDate: day,
+      scheduledTime: '20:00',
+      durationMinutes: 120,
+    },
+  ];
+  const initialLogSeed = {
+    version: 1,
+    dateIso: day,
+    missions: [],
+    lifeLog: [
+      {
+        id: 'log-seed-noemie',
+        dateIso: '2026-10-04',
+        period: 'apres_midi',
+        kind: 'social',
+        title: 'Thé et papotage chez Noémie',
+        location: 'Chez Noémie (Tours)',
+        people: ['Noémie'],
+        status: 'done',
+        outcome: 'On a cuisiné des crêpes toutes les deux',
+        highlight: true,
+        updatedAtMs: parisTime('2026-10-04', '17:00').getTime(),
+      },
+    ],
+    manualAvailability: null,
+    pendingMessages: [],
+    notifications: { enabled: true, permission: 'granted', lastObservedState: 'available' },
+  };
+
+  // 1) Démarrage normal de l'app à 08:45 (après la fenêtre matinale d'agence)
+  const hLive = createAppTestHarness({
+    nowIso: day,
+    nowHHMM: '08:45',
+    initialLife: initialLogSeed,
+    initialMemories: existingMemories,
+    initialMessages: existingMessages,
+    initialEvents: existingEvents,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  const lifeAfterInit = hLive.getLife();
+  assert.equal(lifeAfterInit.agency.lastCheckDateIso, day, 'Le moteur pro autonome doit s’exécuter au démarrage normal');
+  assert.equal(lifeAfterInit.dayBrief.personalPlannedDateIso, day, 'Le moteur perso autonome doit s’exécuter au démarrage normal');
+  assert.equal(hLive.getMessages().length, 1, 'Les messages existants doivent être intacts');
+  assert.deepEqual(
+    JSON.parse(hLive.storageMap.get('pauline_pwa_memories_v1')),
+    existingMemories,
+    'Les souvenirs existants doivent être intacts'
+  );
+  assert.deepEqual(
+    JSON.parse(hLive.storageMap.get('pauline_pwa_events_v1')),
+    existingEvents,
+    'Les événements utilisateur ne doivent jamais être altérés par le moteur autonome'
+  );
+
+  // Invariant : aucune activité perso générée à 20h en conflit avec Dîner ensemble chez Marc
+  for (const item of lifeAfterInit.dayBrief.personalPlan || []) {
+    assert.equal(
+      item.startMs < parisTime(day, '22:30').getTime() && parisTime(day, '19:30').getTime() < item.endMs,
+      false,
+      'Le moteur perso activé dans app.js doit respecter state.events en lecture seule'
+    );
+  }
+
+  // 2) Ticks périodiques répétés (30s) : zéro doublon
+  const missionCountBefore = lifeAfterInit.missions.length;
+  const planCountBefore = (lifeAfterInit.dayBrief.personalPlan || []).length;
+  const logCountBefore = lifeAfterInit.lifeLog.length;
+
+  hLive.intervalCbs[1]();
+  hLive.intervalCbs[1]();
+  await new Promise((r) => setTimeout(r, 30));
+
+  const lifeAfterTicks = hLive.getLife();
+  assert.equal(lifeAfterTicks.missions.length, missionCountBefore);
+  assert.equal((lifeAfterTicks.dayBrief.personalPlan || []).length, planCountBefore);
+  assert.equal(lifeAfterTicks.lifeLog.length, logCountBefore);
+
+  // 3) Réouverture simulée de la PWA à 13:15 -> zéro doublon et persistance conservée
+  const hReopen = createAppTestHarness({
+    nowIso: day,
+    nowHHMM: '13:15',
+    initialLife: lifeAfterTicks,
+    initialMessages: hLive.getMessages(),
+    initialEvents: JSON.parse(hLive.storageMap.get('pauline_pwa_events_v1')),
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const lifeReopened = hReopen.getLife();
+  assert.equal(lifeReopened.missions.length, missionCountBefore, 'Zéro doublon de mission à la réouverture');
+  assert.equal(lifeReopened.dayBrief.personalPlan.length, planCountBefore, 'Zéro doublon de programme perso à la réouverture');
+
+  // 4) Envoi d'un message réel à propos de Noémie -> le systemInstruction envoyé à Gemini reçoit vie du jour + J+1 + souvenir Noémie
+  hReopen.dom('chat-input').value = 'Tu as pensé aux crêpes avec Noémie ?';
+  hReopen.dom('chat-form').dispatch('submit');
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(hReopen.geminiCalls.length, 1);
+  const sentSys = hReopen.geminiCalls[0].systemInstruction.parts[0].text;
+  assert.match(sentSys, /Travail & agence/);
+  assert.match(sentSys, /Prochains jours \(J\+1 \/ J\+2/);
+  assert.match(sentSys, /On a cuisiné des crêpes toutes les deux/);
+  assert.match(sentSys, /Dîner ensemble chez Marc/);
+});
+
+test('38. Phase 5 : Interactions complètes vie pro, vie perso, journal, extraction Gemini, prompts et conversations', async () => {
+  const day1 = '2026-10-14';
+  const day2 = '2026-10-15';
+
+  // Custom app.js VM harness allowing controlled extraction payload verification
+  const appCode = fs.readFileSync(path.join(PWA_DIR, 'app.js'), 'utf8');
+  const contextCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-context.js'), 'utf8');
+  const lifeCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-life.js'), 'utf8');
+  const speechCode = fs.readFileSync(path.join(PWA_DIR, 'pauline-speech.js'), 'utf8');
+
+  const sharedStorage = new Map();
+  sharedStorage.set(
+    'pauline_pwa_settings_v1',
+    JSON.stringify({ apiKey: 'test-key', userName: 'Marc', voiceEnabled: false })
+  );
+  sharedStorage.set(
+    'pauline_pwa_memories_v1',
+    JSON.stringify([{ id: 'mem-init', title: 'Café', detail: 'Boit son café noir sans sucre', source: 'manual' }])
+  );
+  sharedStorage.set(
+    'pauline_pwa_events_v1',
+    JSON.stringify([
+      {
+        id: 'ev-marc-diner',
+        title: 'Cinéma avec Marc à Lyon',
+        status: 'planned',
+        actor: 'user',
+        scheduledDate: day2,
+        scheduledTime: '20:30',
+        durationMinutes: 120,
+      },
+    ])
+  );
+
+  let nextExtractionPayload = {
+    newMemories: [{ title: 'Plat préféré', detail: 'Adore les lasagnes maison' }],
+    eventUpdates: [],
+    paulineLifeUpdates: {
+      missions: [
+        {
+          action: 'accept',
+          id: 'm-chat-j1',
+          dateIso: day2,
+          slot: 'lunch',
+          venue: 'Cantine scolaire Curie (SPDC)',
+          startTime: '11:00',
+          endTime: '14:30',
+        },
+      ],
+    },
+    referencedMemoryIds: ['mem-init'],
+  };
+
+  function bootSession(isoDate, hhmm) {
+    let currentNowMs = parisTime(isoDate, hhmm).getTime();
+    const RealDate = Date;
+    function MockDate(...args) {
+      if (!(this instanceof MockDate)) {
+        return args.length === 0 ? new RealDate(currentNowMs).toString() : RealDate(...args);
+      }
+      if (args.length === 0) return new RealDate(currentNowMs);
+      return new RealDate(...args);
+    }
+    MockDate.now = () => currentNowMs;
+    MockDate.UTC = RealDate.UTC;
+    MockDate.parse = RealDate.parse;
+    MockDate.prototype = RealDate.prototype;
+
+    const domMap = new Map();
+    const makeClassList = () => {
+      const s = new Set();
+      return {
+        add: (...n) => n.forEach((x) => s.add(x)),
+        remove: (...n) => n.forEach((x) => s.delete(x)),
+        toggle: (n, f) => (f === undefined ? (s.has(n) ? (s.delete(n), false) : (s.add(n), true)) : (f ? s.add(n) : s.delete(n), Boolean(f))),
+        contains: (n) => s.has(n),
+      };
+    };
+    const makeDomEl = (id) => {
+      const listeners = {};
+      return {
+        id,
+        value: '',
+        textContent: '',
+        innerHTML: '',
+        disabled: false,
+        style: {},
+        dataset: {},
+        scrollHeight: 40,
+        scrollTop: 0,
+        classList: makeClassList(),
+        children: [],
+        appendChild(c) { this.children.push(c); return c; },
+        append(...c) { this.children.push(...c); },
+        prepend(...c) { this.children.unshift(...c); },
+        remove() {},
+        focus() {},
+        setAttribute() {},
+        getAttribute: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener(type, fn) {
+          listeners[type] = listeners[type] || [];
+          listeners[type].push(fn);
+        },
+        dispatch(type) {
+          (listeners[type] || []).forEach((fn) => fn({ preventDefault() {}, stopImmediatePropagation() {}, target: this }));
+        },
+      };
+    };
+    const getEl = (id) => {
+      if (!domMap.has(id)) domMap.set(id, makeDomEl(id));
+      return domMap.get(id);
+    };
+
+    const geminiChatCalls = [];
+    const extractionPrompts = [];
+    const windowObj = {
+      location: { origin: 'https://example.test' },
+      navigator: { onLine: true, userAgent: 'Mozilla/5.0', serviceWorker: { getRegistration: async () => null } },
+      matchMedia: () => ({ matches: false }),
+      addEventListener() {},
+      requestAnimationFrame: (cb) => setTimeout(cb, 0),
+      PaulineVoiceMode: { init() {} },
+    };
+    const documentObj = {
+      visibilityState: 'visible',
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: (tag) => makeDomEl(tag),
+      addEventListener() {},
+    };
+    const ctx = vm.createContext({
+      window: windowObj,
+      document: documentObj,
+      navigator: windowObj.navigator,
+      requestAnimationFrame: windowObj.requestAnimationFrame,
+      localStorage: {
+        getItem: (k) => (sharedStorage.has(k) ? sharedStorage.get(k) : null),
+        setItem: (k, v) => sharedStorage.set(k, String(v)),
+        removeItem: (k) => sharedStorage.delete(k),
+      },
+      fetch: async (url, init) => {
+        if (String(url).includes('open-meteo')) {
+          return {
+            ok: true,
+            json: async () => ({
+              current: { temperature_2m: 18, apparent_temperature: 17, precipitation: 0, rain: 0, weather_code: 1, wind_speed_10m: 9, wind_gusts_10m: 15, is_day: 1 },
+            }),
+          };
+        }
+        const body = init && init.body ? JSON.parse(init.body) : {};
+        const isExtraction = body.generationConfig && body.generationConfig.responseMimeType === 'application/json' && !body.systemInstruction;
+        if (!isExtraction) {
+          geminiChatCalls.push(body);
+          return {
+            ok: true,
+            json: async () => ({
+              candidates: [{ content: { parts: [{ text: JSON.stringify({ reponse: 'Oui mon cœur, j’ai confirmé la cantine pour demain midi !', emotion: 'joie' }) }] } }],
+            }),
+          };
+        }
+        extractionPrompts.push(body.contents[0].parts[0].text);
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: JSON.stringify(nextExtractionPayload) }] } }],
+          }),
+        };
+      },
+      AbortController,
+      Date: MockDate,
+      Intl,
+      Math,
+      Number,
+      String,
+      Array,
+      Object,
+      Set,
+      Map,
+      JSON,
+      RegExp,
+      Promise,
+      Error,
+      URL,
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval() {},
+    });
+    windowObj.window = windowObj;
+    windowObj.document = documentObj;
+    windowObj.localStorage = ctx.localStorage;
+
+    vm.runInContext(contextCode, ctx, { filename: 'pwa/pauline-context.js' });
+    vm.runInContext(lifeCode, ctx, { filename: 'pwa/pauline-life.js' });
+    vm.runInContext(speechCode, ctx, { filename: 'pwa/pauline-speech.js' });
+    vm.runInContext(appCode, ctx, { filename: 'pwa/app.js' });
+
+    return {
+      dom: getEl,
+      geminiChatCalls,
+      extractionPrompts,
+      setNow: (d, t) => { currentNowMs = parisTime(d, t).getTime(); },
+    };
+  }
+
+  // Jour 1 (10:30) : conversation + extraction mémoire + mission J+1 acceptée
+  const s1 = bootSession(day1, '10:30');
+  await new Promise((r) => setTimeout(r, 40));
+  s1.dom('chat-input').value = 'Tu fais quoi demain midi ? Au fait j’adore les lasagnes maison avec mon café noir.';
+  s1.dom('chat-form').dispatch('submit');
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.equal(s1.geminiChatCalls.length, 1);
+  assert.equal(s1.extractionPrompts.length, 1);
+  assert.match(s1.extractionPrompts[0], /Missions d’intérim de Pauline aujourd’hui :/);
+  assert.match(s1.extractionPrompts[0], new RegExp('Demain J\\+1 \\(' + day2 + '\\)'));
+
+  const memoriesAfter1 = JSON.parse(sharedStorage.get('pauline_pwa_memories_v1'));
+  assert.ok(memoriesAfter1.some((m) => m.title === 'Plat préféré'));
+  const usageAfter1 = JSON.parse(sharedStorage.get('pauline_pwa_memory_usage_v1') || '{}');
+  assert.ok(usageAfter1['mem-init'] && usageAfter1['mem-init'].count >= 1);
+  const lifeAfter1 = JSON.parse(sharedStorage.get('pauline_pwa_life_v1'));
+  const j1Accepted = lifeAfter1.missions.find((m) => m.id === 'm-chat-j1');
+  assert.ok(j1Accepted && j1Accepted.dateIso === day2 && j1Accepted.status === 'accepted');
+
+  // Jour 2 à 12:30 (réouverture en plein service à la cantine !) -> in_service, appel bloqué, zéro conflit perso
+  nextExtractionPayload = { newMemories: [], eventUpdates: [] };
+  const s2 = bootSession(day2, '12:30');
+  await new Promise((r) => setTimeout(r, 45));
+  const lifeDay2Service = JSON.parse(sharedStorage.get('pauline_pwa_life_v1'));
+  const mDay2 = lifeDay2Service.missions.find((m) => m.id === 'm-chat-j1');
+  assert.equal(mDay2.status, 'in_service');
+  assert.equal(lifeDay2Service.availability.state, 'busy');
+  assert.equal(lifeDay2Service.availability.canCall, false);
+  for (const pItem of lifeDay2Service.dayBrief.personalPlan || []) {
+    if (pItem.status === 'planned' || pItem.status === 'in_progress') {
+      assert.equal(
+        pItem.startMs < mDay2.endMs && mDay2.startMs < pItem.endMs,
+        false,
+        'Aucune activité perso active ne doit chevaucher le service en cours'
+      );
+    }
+  }
+
+  // Jour 2 à 16:00 (réouverture après service) -> mission completed, archivée dans lifeLog, souvenirs injectés au prompt
+  const s3 = bootSession(day2, '16:00');
+  await new Promise((r) => setTimeout(r, 45));
+  s3.dom('chat-input').value = 'Alors ce service à la cantine aujourd’hui ?';
+  s3.dom('chat-form').dispatch('submit');
+  await new Promise((r) => setTimeout(r, 50));
+
+  const lifeDay2After = JSON.parse(sharedStorage.get('pauline_pwa_life_v1'));
+  assert.equal(lifeDay2After.missions.find((m) => m.id === 'm-chat-j1').status, 'completed');
+  assert.ok(
+    lifeDay2After.lifeLog.some((e) => e.missionId === 'm-chat-j1' && e.status === 'done'),
+    'La mission terminée doit être archivée dans lifeLog'
+  );
+  const sysDay2 = s3.geminiChatCalls[0].systemInstruction.parts[0].text;
+  assert.match(sysDay2, /Cantine scolaire Curie \(SPDC\)/);
+  assert.match(sysDay2, /Plat préféré : Adore les lasagnes maison/);
+  // Vérifie que state.events utilisateur n'a jamais été corrompu ni dupliqué dans lifeLog
+  const eventsAfter = JSON.parse(sharedStorage.get('pauline_pwa_events_v1'));
+  assert.equal(eventsAfter.length, 1);
+  assert.equal(eventsAfter[0].id, 'ev-marc-diner');
+  assert.equal(lifeDay2After.lifeLog.some((e) => /Cinéma avec Marc à Lyon/i.test(e.title)), false);
+});
+
+test('39. Phase 5 : Compatibilité complète avec anciennes données localStorage (V30/V31) et JSON corrompu', async () => {
+  const today = '2026-10-28';
+  const oldCompletedDay = '2026-10-05'; // > 7 jours -> doit migrer dans lifeLog avant purge
+  const legacyMemories = [
+    { id: 'legacy-m1', title: 'Rencontre', detail: 'Plage de la Sylvabelle à La Croix-Valmer' },
+  ];
+  const legacyMessages = [
+    { id: 'legacy-msg1', sender: 'user', text: 'Coucou mon cœur', createdAt: parisTime('2026-10-27', '18:00').getTime() },
+    { id: 'legacy-msg2', sender: 'pauline', text: 'Coucou toi !', createdAt: parisTime('2026-10-27', '18:02').getTime(), emotion: 'amour' },
+  ];
+  const legacyEvents = [
+    { id: 'legacy-ev1', title: 'Week-end ensemble', status: 'planned', scheduledDate: '2026-10-31', scheduledTime: '10:00' },
+  ];
+  // Ancien format V30/V31 sans lifeLog, sans agency, sans personalPlan, avec stale manualAvailability
+  const legacyLifeV30 = {
+    version: 1,
+    dateIso: '2026-10-27',
+    dayBrief: {
+      dateIso: '2026-10-27',
+      chosenActivity: { id: 'old-act', label: 'Lecture au calme', category: 'indoor', status: 'done' },
+      eveningMealDone: false,
+    },
+    missions: [
+      {
+        id: 'm-legacy-old',
+        dateIso: oldCompletedDay,
+        slot: 'lunch',
+        venue: 'Flunch Tours Nord',
+        status: 'completed',
+        startTime: '11:00',
+        endTime: '15:00',
+      },
+      {
+        id: 'm-legacy-today',
+        dateIso: today,
+        slot: 'dinner',
+        venue: 'Restaurant Le Tourangeau (Tours)',
+        status: 'accepted',
+        startTime: '18:30',
+        endTime: '22:00',
+      },
+    ],
+    manualAvailability: {
+      state: 'unavailable',
+      canSms: false,
+      canCall: false,
+      reason: 'Pas de réseau ce soir',
+      untilMs: null,
+      setAtMs: parisTime('2026-10-27', '21:00').getTime(),
+    },
+    pendingMessages: [],
+    notifications: { enabled: true, permission: 'granted', lastObservedState: 'available' },
+  };
+
+  const hLegacy = createAppTestHarness({
+    nowIso: today,
+    nowHHMM: '09:30',
+    initialLife: legacyLifeV30,
+    initialMemories: legacyMemories,
+    initialMessages: legacyMessages,
+    initialEvents: legacyEvents,
+  });
+  await new Promise((r) => setTimeout(r, 45));
+
+  const migratedLife = hLegacy.getLife();
+  assert.equal(migratedLife.manualAvailability, null, 'Ancien verrouillage sans échéance de la veille purgé');
+  assert.equal(migratedLife.availability.state, 'available');
+  assert.ok(migratedLife.agency && migratedLife.agency.name, 'Agence initialisée');
+  assert.equal(migratedLife.missions.some((m) => m.id === 'm-legacy-old'), false, 'Vieille mission >7j purgée du tableau actif');
+  assert.equal(migratedLife.missions.some((m) => m.id === 'm-legacy-today' && m.status === 'accepted'), true, 'Mission du jour conservée');
+  assert.ok(
+    migratedLife.lifeLog.some((e) => e.missionId === 'm-legacy-old' && e.status === 'done'),
+    'Vieille mission migrée dans lifeLog avant purge'
+  );
+  assert.deepEqual(JSON.parse(hLegacy.storageMap.get('pauline_pwa_memories_v1')), legacyMemories);
+  const migratedMsgs = hLegacy.getMessages();
+  assert.equal(migratedMsgs.length, legacyMessages.length);
+  assert.equal(migratedMsgs[0].id, 'legacy-msg1');
+  assert.equal(migratedMsgs[0].text, 'Coucou mon cœur');
+  assert.equal(migratedMsgs[0].parisDate, '2026-10-27');
+  assert.equal(migratedMsgs[0].parisTime, '18:00');
+  assert.equal(migratedMsgs[1].id, 'legacy-msg2');
+  assert.equal(migratedMsgs[1].emotion, 'amour');
+  assert.deepEqual(JSON.parse(hLegacy.storageMap.get('pauline_pwa_events_v1')), legacyEvents);
+
+  // Cas extrême : JSON corrompu dans pauline_pwa_life_v1 -> redémarrage sans crash ni perte de souvenirs
+  const hCorrupt = createAppTestHarness({
+    nowIso: today,
+    nowHHMM: '09:30',
+    initialMemories: legacyMemories,
+    initialMessages: legacyMessages,
+    initialEvents: legacyEvents,
+  });
+  hCorrupt.storageMap.set('pauline_pwa_life_v1', '{broken-json');
+  hCorrupt.intervalCbs[1]();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(hCorrupt.getLife() && Array.isArray(hCorrupt.getLife().lifeLog));
+  assert.deepEqual(JSON.parse(hCorrupt.storageMap.get('pauline_pwa_memories_v1')), legacyMemories);
+});
+
+test('40. Phase 5 : Zéro doublon, zéro contradiction sur 10 jours + météo pluie + transitions DST été/hiver', () => {
+  const { PaulineLife } = loadLifeAndContextHarness();
+  const clearWeather = {
+    city: 'Saint-Pierre-des-Corps',
+    current: { temperature: 19, condition: 'Ensoleillé', precipitationMm: 0, windKmh: 8 },
+  };
+  const rainyWeather = {
+    city: 'Saint-Pierre-des-Corps',
+    current: { temperature: 12, condition: 'Pluie forte et averses', precipitationMm: 6.4, windKmh: 34 },
+  };
+
+  // 1) Simulation avec bascule DST printemps (2026-03-28 -> 2026-04-02) et automne (2026-10-23 -> 2026-10-28)
+  for (const startIso of ['2026-03-27', '2026-10-23']) {
+    let life = PaulineLife.createEmptyLifeState(parisTime(startIso, '07:45'));
+    for (let offset = 0; offset < 7; offset += 1) {
+      const dayIso = PaulineLife.addDaysToIsoDate(startIso, offset);
+      assert.ok(PaulineLife.isValidIsoDate(dayIso));
+      const weather = offset === 2 ? rainyWeather : clearWeather;
+
+      // Multiples réouvertures dans la journée (y compris 08:15, 08:40, 12:30, 15:15, 19:30, 23:10)
+      for (const hhmm of ['08:15', '08:40', '12:30', '15:15', '19:30', '23:10']) {
+        const res = PaulineLife.syncLifeState(JSON.parse(JSON.stringify(life)), {
+          now: parisTime(dayIso, hhmm),
+          autonomousLife: true,
+          weather,
+        });
+        life = res.lifeState;
+
+        // Zéro doublon d'ID dans missions, personalPlan et lifeLog
+        const missionIds = life.missions.map((m) => m.id);
+        assert.equal(new Set(missionIds).size, missionIds.length, 'Doublon ID mission détecté le ' + dayIso);
+        const planIds = (life.dayBrief.personalPlan || []).map((p) => p.id);
+        assert.equal(new Set(planIds).size, planIds.length, 'Doublon ID personalPlan détecté le ' + dayIso);
+        const logIds = life.lifeLog.map((e) => e.id);
+        assert.equal(new Set(logIds).size, logIds.length, 'Doublon ID lifeLog détecté le ' + dayIso);
+
+        // Zéro contradiction : un item 'changed' ou 'cancelled' dans personalPlan ne doit jamais être 'done' dans lifeLog
+        for (const pItem of life.dayBrief.personalPlan || []) {
+          const logEntry = life.lifeLog.find((e) => e.id === pItem.logId);
+          if (logEntry && (pItem.status === 'changed' || pItem.status === 'cancelled')) {
+            assert.equal(logEntry.status, pItem.status, 'Contradiction statut entre personalPlan et lifeLog');
+          }
+        }
+      }
+    }
+    assert.ok(life.lifeLog.length >= 3, 'Journal peuplé sur la fenêtre DST démarrant le ' + startIso);
+  }
+});
+
+test('41. Phase 5 : Intégrité Service Worker (pauline-pwa-v35), assets APP_SHELL présents et fichiers vocaux protégés inchangés', () => {
+  const swSource = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
+  assert.ok(swSource.includes("const CACHE_NAME = 'pauline-pwa-v35';"));
+  assert.ok(swSource.includes('./pauline-context.js'));
+  assert.ok(swSource.includes('./pauline-life.js'));
+  assert.ok(swSource.includes('./app.js'));
+  assert.ok(swSource.includes('!activeCaches.has(key)'));
+
+  const appShellMatch = swSource.match(/const APP_SHELL_ASSETS = \[([\s\S]*?)\];/);
+  assert.ok(appShellMatch, 'APP_SHELL_ASSETS introuvable dans sw.js');
+  const assetPaths = Array.from(appShellMatch[1].matchAll(/'(\.\/[^']*)'/g)).map((m) => m[1]);
+  assert.ok(assetPaths.length >= 20);
+  for (const rel of assetPaths) {
+    if (rel === './') continue;
+    const abs = path.join(PWA_DIR, rel.slice(2));
+    assert.equal(fs.existsSync(abs), true, 'Asset manquant pour APP_SHELL_ASSETS : ' + rel);
+  }
+
+  // Fichiers vocaux protégés strictement intacts
+  assert.equal(fs.statSync(path.join(PWA_DIR, 'piper-worker.js')).size, 41138);
+  assert.equal(fs.statSync(path.join(PWA_DIR, 'pauline-speech.js')).size, 47251);
+  assert.equal(fs.statSync(path.join(PWA_DIR, 'pauline-voice-mode.js')).size, 46314);
+});
+
+
+
+
+
 

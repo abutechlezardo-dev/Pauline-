@@ -3471,6 +3471,12 @@
     state.weather = weather;
     if (refreshed && weather) {
       saveJson(STORAGE_KEYS.weather, weather);
+      if (!options.skipLifeSync) {
+        syncPaulineLifeAndNotify({
+          suppressNotification: Boolean(options.suppressNotification),
+          skipFlushPending: Boolean(options.skipFlushPending),
+        });
+      }
     }
     return state.weather;
   }
@@ -3806,6 +3812,8 @@
     const res = window.PaulineLife.syncLifeState(state.paulineLife, {
       now: options.now,
       weather: state.weather,
+      events: state.events,
+      autonomousLife: options.autonomousLife !== false,
     });
     state.paulineLife = res.lifeState;
 
@@ -4226,12 +4234,13 @@
         }
       }
 
-      await refreshWeatherIfNeeded({ timeoutMs: 3000, signal });
+      await refreshWeatherIfNeeded({ timeoutMs: 3000, signal, skipLifeSync: true });
       if (isTurnStale()) {
         throw createTurnAbortError();
       }
 
       runLocalEventSync();
+      syncPaulineLifeAndNotify({ now: exchangeNow, skipFlushPending: true });
 
       const chatPayload = buildPaulineChatPayload(cleanText, {
         messages: priorMessages,
@@ -4374,7 +4383,7 @@
         }
       }
 
-      await refreshWeatherIfNeeded({ timeoutMs: 2500, signal });
+      await refreshWeatherIfNeeded({ timeoutMs: 2500, signal, skipLifeSync: true });
       if (isStale()) {
         throw createTurnAbortError();
       }

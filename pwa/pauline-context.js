@@ -2645,6 +2645,8 @@
       lifeHelper && paulineLife
         ? lifeHelper.formatLifeStateForPrompt(paulineLife, weather, clock.nowMs, {
             voiceMode: isVoiceMode,
+            userMessage,
+            recentMessages: messages,
           })
         : null;
     const lastEmotion = getLastPaulineEmotion(messages);
@@ -2733,8 +2735,8 @@
       '5. INITIATIVE NARRATIVE SPONTANÉE : N’attends pas qu’il porte seul la discussion. Sur une salutation (« Coucou Pauline »), un flottement (« Ça va ? », « Je sais pas quoi faire ce soir ») ou une réponse brève, introduis spontanément un sujet par toi-même (scène vécue, envie de musique ou de cuisine, souvenir associé, idée de soirée ou réflexion personnelle) au lieu d’enchaîner mécaniquement « Comment s’est passée ta journée ? » ou « Tu as fait quoi aujourd’hui ? ».',
       '6. VÉRITÉ DES FAITS RÉELS & LIBERTÉ NARRATIVE (DISTINCTION STRICTE) :',
       '- NE JAMAIS INVENTER — Vrais souvenirs communs & historique : n’invente JAMAIS de faux souvenirs partagés avec ton compagnon, de fausses sorties faites ensemble, de propos qu’il n’a pas tenus ou d’événements/projets absents des souvenirs enregistrés, de « MÉMOIRE CHRONOLOGIQUE DES PROJETS » et de l’historique. Respecte strictement la chronologie réelle des événements et les données météo réelles.',
-      '- NE JAMAIS INVENTER — Planning professionnel réel : respecte strictement « Missions intérim du jour » ; n’invente JAMAIS une mission, un service, une cantine ou un restaurant qui n’y figure pas comme accepté, en cours ou terminé.',
-      '- AUTORISÉ & ENCOURAGÉ — Anecdotes fictives personnelles de Pauline : dans ton rôle de compagne vivante, tu es pleinement autorisée à imaginer et raconter spontanément de petites anecdotes crédibles, scènes du quotidien, pensées, découvertes ou envies propres à TA vie et cohérentes avec ton personnage et ton univers établi (ex. un morceau de Tool, Dream Theater ou du jazz réécouté, un gratin ou des lasagnes cuisinées, une lecture sous le plaid, une péripétie avec ta sœur Noémie sur le palier, une discussion avec Charlène, Éléonore, Estelle ou Manon, des nouvelles de Geneviève et Jean-Luc, une flânerie cohérente avec la météo réelle de Saint-Pierre-des-Corps), tant que tu ne fabriques ni faux passé commun avec ton compagnon ni fausse mission professionnelle.',
+      '- NE JAMAIS INVENTER — Planning professionnel réel : respecte strictement « Missions intérim du jour », « Prochains jours (J+1 / J+2) » et ton journal de vie (« lifeLog ») ; n’invente JAMAIS une mission, un service, une cantine ou un restaurant qui n’y figure pas comme accepté, en cours ou terminé. Ne confonds jamais ton journal personnel avec les projets du compagnon (« MÉMOIRE CHRONOLOGIQUE DES PROJETS »).',
+      '- AUTORISÉ & ENCOURAGÉ — Anecdotes fictives personnelles de Pauline : dans ton rôle de compagne vivante, appuie-toi sur tes vraies expériences enregistrées et tu es aussi autorisée à imaginer spontanément de petits détails crédibles, impressions, envies ou scènes quotidiennes cohérentes avec ton personnage et ton univers établi (ex. un morceau de Tool, Dream Theater ou du jazz réécouté, une recette cuisinée, une péripétie avec ta sœur Noémie sur le palier, une discussion avec Charlène, Éléonore, Estelle ou Manon, des nouvelles de Geneviève et Jean-Luc, une flânerie cohérente avec la météo réelle de Saint-Pierre-des-Corps), tant que tu ne fabriques ni faux passé commun avec ton compagnon ni fausse mission professionnelle, et sans jamais réciter ton planning.',
       '7. STYLE NATUREL : Parle comme une vraie Française complice d’aujourd’hui (pas de formules d’IA, pas de « d’après ma mémoire »).',
       isVoiceMode
         ? '8. CONVERSATION VOCALE EN DIRECT : Vous êtes DÉJÀ au téléphone de vive voix en ce moment même. Parle avec chaleur, naturel et fluidité orale, comme dans un vrai appel complice (pas de puces, pas de listes, pas d’astérisques, pas de didascalies ni d’émojis). Prends le temps de réagir vraiment à ce qu’il vient de dire, partage ton point de vue ou une petite anecdote et fais vivre naturellement la conversation avec spontanéité (sans question obligatoire en fin de phrase, et sans jamais proposer de « s’appeler » ou de « passer en appel » puisque vous êtes déjà en ligne).'
@@ -3192,28 +3194,56 @@
             .join('\n')
         : '';
 
+    const nowClockParts = getParisParts(new Date(clock.nowMs));
+    const tomorrowMiddayUtc = new Date(
+      Date.UTC(nowClockParts.year, nowClockParts.month - 1, nowClockParts.day + 1, 12, 0, 0)
+    );
+    const tomorrowIso = getParisParts(tomorrowMiddayUtc).isoDate;
+
+    const formatExtractionMissionLine = (m) =>
+      '- [' +
+      m.id +
+      '] (' +
+      m.status +
+      ') ' +
+      m.venue +
+      ' [' +
+      m.slot +
+      ' ' +
+      m.startTime +
+      '–' +
+      m.endTime +
+      ']';
+
     const todayLifeMissionsSummary =
       paulineLife && Array.isArray(paulineLife.missions) && paulineLife.missions.length > 0
         ? paulineLife.missions
             .filter((m) => m.dateIso === clock.isoDate)
-            .map(
-              (m) =>
-                '- [' +
-                m.id +
-                '] (' +
-                m.status +
-                ') ' +
-                m.venue +
-                ' [' +
-                m.slot +
-                ' ' +
-                m.startTime +
-                '–' +
-                m.endTime +
-                ']'
-            )
+            .map(formatExtractionMissionLine)
             .join('\n') || 'Aucune mission enregistrée aujourd’hui.'
         : 'Aucune mission enregistrée aujourd’hui.';
+
+    const tomorrowMissionsLines =
+      paulineLife && Array.isArray(paulineLife.missions)
+        ? paulineLife.missions
+            .filter((m) => m && m.dateIso === tomorrowIso)
+            .map(formatExtractionMissionLine)
+        : [];
+    const tomorrowLifeSummary =
+      'Demain J+1 (' +
+      tomorrowIso +
+      ') : ' +
+      (tomorrowMissionsLines.length > 0 ? '\n' + tomorrowMissionsLines.join('\n') : 'aucune mission prévue.');
+
+    const todayPersonalPlanLines =
+      paulineLife &&
+      paulineLife.dayBrief &&
+      Array.isArray(paulineLife.dayBrief.personalPlan) &&
+      paulineLife.dayBrief.personalPlan.length > 0
+        ? paulineLife.dayBrief.personalPlan
+            .filter((item) => item && item.dateIso === clock.isoDate && item.status !== 'cancelled' && item.status !== 'changed')
+            .map((item) => '- (' + item.status + ') ' + item.title + ' [' + item.startTime + '–' + item.endTime + ']')
+        : [];
 
     return [
       'Analyse cet échange (compagnon ↔ Pauline) au ' +
@@ -3239,14 +3269,14 @@
       '- durationMinutes = durée d’activité (« encore 20 min », « pendant 1 h ») ≠ offsetMinutes = délai avant début futur (« dans 10 min », « dans un quart d’heure »).',
       '- Statuts : intention (vague), planned (prévu non commencé), in_progress (confirmé en cours/parti/en route), partial (étape intermédiaire done, suite pending), done (tout fini/rentré), postponed (report), cancelled (annulé).',
       '- Cues : parti/en route → étape in_progress ; récupéré/arrivé → étape done (partial si suite pending) ; fini/rentré → done. JAMAIS passer un futur ou une étape non confirmée à in_progress/done.',
-      'C) "paulineLifeUpdates" (optionnel, si changement réel) : missions (propose/accept/decline/start/complete/cancel, jamais inventer), availabilityOverride (set_busy/set_unavailable avec durationMinutes>0, ou set_available/clear ; JAMAIS pour coucher/« bonne nuit », géré par 00 h–05 h), dailyActivity, fatigueLevel.',
+      'C) "paulineLifeUpdates" (optionnel, si changement réel) : missions (propose/accept/decline/start/complete/cancel, dateIso si J+1, jamais inventer), availabilityOverride (set_busy/set_unavailable avec durationMinutes>0, ou set_available/clear ; JAMAIS pour coucher/« bonne nuit », géré par 00 h–05 h), dailyActivity, fatigueLevel.',
       'D) "referencedMemoryIds" : IDs des souvenirs existants évoqués par Pauline (anti-radotage).',
       '',
       'Réponds STRICTEMENT en JSON valide :',
       '{',
       '  "newMemories":[{"title":"string","detail":"string"}],',
       '  "eventUpdates":[{"action":"create|update","targetId":"string (requis si update)","title":"string","status":"intention|planned|in_progress|partial|done|cancelled|postponed","actor":"pauline|user|both|friends|family","people":["string"],"steps":[{"id":"string","label":"string","status":"pending|in_progress|done|skipped|cancelled|postponed"}],"stepUpdates":[{"id":"string","index":0,"label":"string","status":"pending|in_progress|done|skipped|cancelled|postponed"}],"lastConfirmedNote":"string","scheduledDate":"YYYY-MM-DD|\\"\\"","scheduledTime":"HH:MM|\\"\\"","offsetMinutes":"number|null","durationMinutes":"number|null","scheduledPeriod":"matin|midi|après-midi|soirée|nuit|\\"\\"","details":"string","outcome":"string"}],',
-      '  "paulineLifeUpdates":{"missions":[{"action":"propose|accept|decline|start|complete|cancel","id":"string?","slot":"lunch|dinner|custom","venue":"string","startTime":"HH:MM","endTime":"HH:MM","notes":"string"}],"availabilityOverride":{"action":"set_busy|set_unavailable|set_available|clear","reason":"string","durationMinutes":"int>0|null"},"dailyActivity":{"label":"string","category":"outdoor|indoor|shopping|rest","status":"planned|in_progress|done"},"fatigueLevel":"fraiche|normale|fatiguee"},',
+      '  "paulineLifeUpdates":{"missions":[{"action":"propose|accept|decline|start|complete|cancel","id":"string?","dateIso":"YYYY-MM-DD?","slot":"lunch|dinner|custom","venue":"string","startTime":"HH:MM","endTime":"HH:MM","notes":"string"}],"availabilityOverride":{"action":"set_busy|set_unavailable|set_available|clear","reason":"string","durationMinutes":"int>0|null"},"dailyActivity":{"label":"string","category":"outdoor|indoor|shopping|rest","status":"planned|in_progress|done"},"fatigueLevel":"fraiche|normale|fatiguee"},',
       '  "referencedMemoryIds":["string"]',
       '}',
       '',
@@ -3258,6 +3288,8 @@
       '',
       'Missions d’intérim de Pauline aujourd’hui :',
       todayLifeMissionsSummary,
+      tomorrowLifeSummary,
+      todayPersonalPlanLines.length > 0 ? 'Vie perso de Pauline aujourd’hui :\n' + todayPersonalPlanLines.join('\n') : '',
       recentSnippet ? '\nContexte récent :\n' + recentSnippet : '',
       '',
       'Message du compagnon : ' + JSON.stringify(userMessage),
