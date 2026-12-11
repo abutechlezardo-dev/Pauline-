@@ -2126,6 +2126,42 @@
     });
   }
 
+  function computePiperPlaybackTiming(sampleCount, sampleRate, audioProfile = null) {
+    const rate = Number(sampleRate) > 0 ? Number(sampleRate) : 22050;
+    const count = Math.max(0, Number(sampleCount) || 0);
+    const profile = audioProfile || {};
+    const baseRate = Math.max(0.97, Math.min(1.03, Number(profile.baseRate) || 1.0));
+    const terminalRateDelta = Math.max(
+      -0.04,
+      Math.min(0.06, Number(profile.terminalRateDelta) || 0)
+    );
+    const endRate = Math.max(0.945, Math.min(1.075, baseRate + terminalRateDelta));
+    const nominalDur = count / rate;
+    const approxDur = nominalDur / baseRate;
+    const hasTerminalRamp = approxDur > 0.30 && Math.abs(endRate - baseRate) >= 0.004;
+
+    let effectiveDur = approxDur;
+    let rampStartOffset = 0;
+    if (hasTerminalRamp) {
+      const rampSpan = Math.min(0.26, approxDur * 0.42);
+      rampStartOffset = Math.max(0.04, approxDur - rampSpan);
+      const consumedBeforeRamp = rampStartOffset * baseRate;
+      const remainingBufferDur = Math.max(0, nominalDur - consumedBeforeRamp);
+      const avgRampRate = (baseRate + endRate) / 2;
+      effectiveDur = rampStartOffset + remainingBufferDur / avgRampRate;
+    }
+
+    return {
+      rate,
+      baseRate,
+      endRate,
+      nominalDur,
+      effectiveDur,
+      rampStartOffset,
+      hasTerminalRamp,
+    };
+  }
+
   function createPiperAudioQueue(audioCtx, runId) {
     let stopped = false;
     let nextStartTime = 0;
@@ -2171,7 +2207,8 @@
       audioProfile = null,
       pauseAfterMs = 0,
       onEndedCb = null,
-      onScheduledCb = null
+      onScheduledCb = null,
+      chunkOptions = null
     ) => {
       if (stopped || runId !== state.speechRunId) {
         return Promise.resolve();
@@ -2181,16 +2218,17 @@
       }
 
       const rate = Number(sampleRate) > 0 ? Number(sampleRate) : 22050;
-      const rawPcmMs = (floatSamples.length / rate) * 1000;
-      const trimmedSamples = trimPcmSilence(floatSamples, rate);
+      const alreadyTrimmed = Boolean(chunkOptions && chunkOptions.alreadyTrimmed);
+      const rawPcmMs =
+        alreadyTrimmed && Number(chunkOptions.rawPcmMs) > 0
+          ? Number(chunkOptions.rawPcmMs)
+          : (floatSamples.length / rate) * 1000;
+      const trimmedSamples = alreadyTrimmed ? floatSamples : trimPcmSilence(floatSamples, rate);
       const trimmedPcmMs = (trimmedSamples.length / rate) * 1000;
       const profile = audioProfile || {};
-      const baseRate = Math.max(0.97, Math.min(1.03, Number(profile.baseRate) || 1.0));
-      const terminalRateDelta = Math.max(
-        -0.04,
-        Math.min(0.06, Number(profile.terminalRateDelta) || 0)
-      );
-      const endRate = Math.max(0.945, Math.min(1.075, baseRate + terminalRateDelta));
+      const timing = computePiperPlaybackTiming(trimmedSamples.length, rate, profile);
+      const baseRate = timing.baseRate;
+      const endRate = timing.endRate;
       const shelfDb = Math.max(-2.5, Math.min(2.5, Number(profile.highShelfDb) || 0));
       const targetGain = Math.max(0.85, Math.min(1.14, Number(profile.gain) || 1.0));
 
@@ -2204,20 +2242,9 @@
       const source = audioCtx.createBufferSource();
       source.buffer = audioBuffer;
 
-      const nominalDur = trimmedSamples.length / rate;
-      const approxDur = nominalDur / baseRate;
-      const hasTerminalRamp = approxDur > 0.30 && Math.abs(endRate - baseRate) >= 0.004;
-
-      let effectiveDur = approxDur;
-      let rampStartOffset = 0;
-      if (hasTerminalRamp) {
-        const rampSpan = Math.min(0.26, approxDur * 0.42);
-        rampStartOffset = Math.max(0.04, approxDur - rampSpan);
-        const consumedBeforeRamp = rampStartOffset * baseRate;
-        const remainingBufferDur = Math.max(0, nominalDur - consumedBeforeRamp);
-        const avgRampRate = (baseRate + endRate) / 2;
-        effectiveDur = rampStartOffset + remainingBufferDur / avgRampRate;
-      }
+      const hasTerminalRamp = timing.hasTerminalRamp;
+      const effectiveDur = timing.effectiveDur;
+      const rampStartOffset = timing.rampStartOffset;
 
       const now = audioCtx.currentTime;
       const hadPrevScheduled = nextStartTime > 0;
@@ -2644,6 +2671,10 @@
     const testLabel = run.testLabel ? ' · ' + run.testLabel : '';
     const globalOnnxRtf = Number(run.globalOnnxRtf || 0).toFixed(2);
     const globalComputeRtf = Number(run.globalComputeRtf || 0).toFixed(2);
+    const prebufferedSuffix =
+      Number(run.prebufferedChunks) > 0
+        ? ` | prebufferedChunks=${Number(run.prebufferedChunks)}`
+        : '';
     const header =
       `[Run #${run.runId} · ${run.timeLabel} · ${voiceLabel} (${rateLabel}) · ${run.segments.length} seg · ${run.emotion || 'neutre'}${testLabel}]\n` +
       `Cause probable : ${run.likelyCause}\n` +
@@ -2656,7 +2687,7 @@
       `uptime=${((run.workerUptimeMs || 0) / 1000).toFixed(1)} s, ` +
       `sessionCold=${run.sessionColdBeforeBatch ? 'oui' : 'non'} | ` +
       `AudioCtx=${run.audioCtxStateStart} (baseLat=${run.audioBaseLatencyMs}ms)\n` +
-      `Segments plus lents que temps réel (RTF>1) : ${run.slowSegmentCount}/${run.segments.length}`;
+      `Segments plus lents que temps réel (RTF>1) : ${run.slowSegmentCount}/${run.segments.length}${prebufferedSuffix}`;
 
     const lines = run.segments.map((s) => {
       const slowFlag = s.slowerThanAudio ? ' [LENT>AUDIO]' : '';
@@ -2714,12 +2745,17 @@
   function recordPiperDiagRun(diagRun) {
     const segs = diagRun.segments;
     diagRun.totalAudioMs = segs.reduce((acc, s) => acc + Number(s.scheduledAudioMs || 0), 0);
+    diagRun.rawTotalAudioMs = segs.reduce((acc, s) => acc + Number(s.rawPcmMs || 0), 0);
     diagRun.totalOnnxMs = segs.reduce((acc, s) => acc + Number(s.onnxInferenceMs || 0), 0);
     diagRun.totalUnderrunMs = segs.reduce((acc, s) => acc + Number(s.audioUnderrunMs || 0), 0);
     diagRun.maxUnderrunMs = segs.reduce((mx, s) => Math.max(mx, Number(s.audioUnderrunMs || 0)), 0);
     diagRun.slowSegmentCount = segs.filter((s) => s.slowerThanAudio).length;
     diagRun.globalOnnxRtf =
       diagRun.totalAudioMs > 0 ? Number((diagRun.totalOnnxMs / diagRun.totalAudioMs).toFixed(3)) : 0;
+    diagRun.rawOnnxRtf =
+      diagRun.rawTotalAudioMs > 0
+        ? Number((diagRun.totalOnnxMs / diagRun.rawTotalAudioMs).toFixed(3))
+        : 0;
     const totalComputeMs = diagRun.totalOnnxMs + Number(diagRun.phonemizeBatchTotalMs || 0);
     diagRun.globalComputeRtf =
       diagRun.totalAudioMs > 0 ? Number((totalComputeMs / diagRun.totalAudioMs).toFixed(3)) : 0;
@@ -2766,6 +2802,145 @@
   }
 
   const PIPER_LOOKAHEAD_CHUNKS = 4;
+  const PIPER_PREBUFFER_MAX_CHUNKS = 3; // segment 0 + max 2 segments supplémentaires
+  const PIPER_PREBUFFER_MAX_AUDIO_MS = 8500;
+  const PIPER_PREBUFFER_DEFAULT_RTF_BY_VOICE = {
+    'fr_FR-siwis-low': 0.85,
+    'fr_FR-siwis-medium': 1.35,
+  };
+
+  function getPiperEffectiveIdCount(phonemeIds) {
+    const rawLen = Array.isArray(phonemeIds)
+      ? phonemeIds.length
+      : Number.isFinite(Number(phonemeIds))
+        ? Number(phonemeIds)
+        : 0;
+    if (rawLen <= 0) return 0;
+    return rawLen > 4 ? rawLen - 3 : rawLen;
+  }
+
+  function resolvePiperAdaptiveRtf(activeVoiceId, currentOnnxMsSum, currentRawMsSum) {
+    const voiceKey = normalizePiperVoiceId(activeVoiceId);
+    const allVoiceRuns = (Array.isArray(state.piper.diagRuns) ? state.piper.diagRuns : []).filter(
+      (r) =>
+        r &&
+        r.voiceId === voiceKey &&
+        (Number(r.rawTotalAudioMs || r.totalAudioMs) || 0) >= 600 &&
+        (Number(r.rawOnnxRtf || r.globalOnnxRtf) || 0) > 0
+    );
+    const warmVoiceRuns = allVoiceRuns.filter((r) => !r.sessionColdBeforeBatch);
+    const candidateRuns = (warmVoiceRuns.length > 0 ? warmVoiceRuns : allVoiceRuns).slice(-3);
+
+    let histRtf = null;
+    if (candidateRuns.length > 0) {
+      let weightedSum = 0;
+      let weightTotal = 0;
+      for (let i = 0; i < candidateRuns.length; i += 1) {
+        const w = i + 1;
+        const rtfVal = Number(candidateRuns[i].rawOnnxRtf || candidateRuns[i].globalOnnxRtf || 0);
+        if (Number.isFinite(rtfVal) && rtfVal > 0) {
+          weightedSum += rtfVal * w;
+          weightTotal += w;
+        }
+      }
+      if (weightTotal > 0) {
+        histRtf = Math.max(0.05, Math.min(3.0, weightedSum / weightTotal));
+      }
+    }
+
+    const priorRtf = PIPER_PREBUFFER_DEFAULT_RTF_BY_VOICE[voiceKey] || 0.85;
+    const baselineRtf = histRtf !== null ? histRtf : priorRtf;
+
+    if (currentRawMsSum > 0 && currentOnnxMsSum > 0) {
+      const observedRawRtf = Math.max(0.05, Math.min(3.0, currentOnnxMsSum / currentRawMsSum));
+      if (currentRawMsSum >= 700) {
+        return histRtf !== null
+          ? 0.55 * observedRawRtf + 0.45 * histRtf
+          : 0.65 * observedRawRtf + 0.35 * priorRtf;
+      }
+      return 0.25 * observedRawRtf + 0.75 * baselineRtf;
+    }
+
+    return baselineRtf;
+  }
+
+  function shouldPrebufferMorePiperChunks(prebuffered, segments, phonemeIdsPerChunk, activeVoiceId) {
+    const k = Array.isArray(prebuffered) ? prebuffered.length : 0;
+    const total = Array.isArray(segments) ? segments.length : 0;
+    if (k <= 0 || k >= total || k >= PIPER_PREBUFFER_MAX_CHUNKS) {
+      return false;
+    }
+
+    let realOnnxSumMs = 0;
+    let realRawSumMs = 0;
+    let realPlaybackBudgetMs = 0;
+    let trimLossSumMs = 0;
+    let scaledIdSum = 0;
+
+    for (let j = 0; j < k; j += 1) {
+      const item = prebuffered[j];
+      if (!item) return false;
+      const seg = segments[j] || {};
+      const lenScale = Number(seg.scales && seg.scales.lengthScale) > 0 ? Number(seg.scales.lengthScale) : 1.0;
+      const pauseMs = j < total - 1 ? Math.max(0, Number(seg.pauseAfterMs) || 0) : 0;
+
+      realOnnxSumMs += Math.max(0, Number(item.onnxInferenceMs) || 0);
+      realRawSumMs += Math.max(0, Number(item.rawPcmMs) || 0);
+      realPlaybackBudgetMs += Math.max(0, Number(item.effectivePlaybackMs) || 0) + pauseMs;
+      trimLossSumMs += Math.max(0, (Number(item.rawPcmMs) || 0) - (Number(item.trimmedNominalMs) || 0));
+      scaledIdSum += getPiperEffectiveIdCount(phonemeIdsPerChunk[j]) * lenScale;
+    }
+
+    if (realPlaybackBudgetMs >= PIPER_PREBUFFER_MAX_AUDIO_MS) {
+      return false;
+    }
+
+    const effectiveRawRtf = resolvePiperAdaptiveRtf(activeVoiceId, realOnnxSumMs, realRawSumMs);
+
+    // Si le modèle est nettement plus lent que le temps réel, ne pas dégrader le TTFA par un long pré-tampon
+    if (effectiveRawRtf >= 1.10) {
+      return false;
+    }
+    if (effectiveRawRtf >= 0.98 && k >= 2) {
+      return false;
+    }
+
+    const rawMsPerScaledId =
+      scaledIdSum > 0 && realRawSumMs >= 400
+        ? Math.max(25, Math.min(110, realRawSumMs / scaledIdSum))
+        : 48;
+    const avgTrimLossMs = Math.max(0, Math.min(140, trimLossSumMs / k));
+
+    const horizonEnd = Math.min(total - 1, k + 1);
+    let cumulativeFutureOnnxMs = 0;
+    let cumulativePlaybackBudgetMs = realPlaybackBudgetMs;
+
+    for (let m = k; m <= horizonEnd; m += 1) {
+      const segM = segments[m] || {};
+      const effectiveIdsM = getPiperEffectiveIdCount(phonemeIdsPerChunk[m]);
+      const lenScaleM =
+        Number(segM.scales && segM.scales.lengthScale) > 0 ? Number(segM.scales.lengthScale) : 1.0;
+      const baseRateM = Math.max(
+        0.97,
+        Math.min(1.03, Number(segM.audioProfile && segM.audioProfile.baseRate) || 1.0)
+      );
+
+      const estRawMsM = Math.max(120, effectiveIdsM * rawMsPerScaledId * lenScaleM);
+      const estOnnxMsM = estRawMsM * effectiveRawRtf + 20;
+      cumulativeFutureOnnxMs += estOnnxMsM;
+
+      const safetyMarginMs = 160 + 0.10 * cumulativeFutureOnnxMs;
+      if (cumulativeFutureOnnxMs + safetyMarginMs > cumulativePlaybackBudgetMs) {
+        return true;
+      }
+
+      const pauseM = m < total - 1 ? Math.max(0, Number(segM.pauseAfterMs) || 0) : 0;
+      const estTrimmedNominalMsM = Math.max(80, estRawMsM - avgTrimLossMs);
+      cumulativePlaybackBudgetMs += estTrimmedNominalMsM / baseRateM + pauseM;
+    }
+
+    return false;
+  }
 
   async function runPiperPhonemizeWithRecovery(chunksText, runId) {
     const activeVoiceId = getActivePiperVoiceId();
@@ -2885,13 +3060,33 @@
           : -1,
       segments: [],
       totalAudioMs: 0,
+      rawTotalAudioMs: 0,
       totalOnnxMs: 0,
       totalUnderrunMs: 0,
       maxUnderrunMs: 0,
       globalOnnxRtf: 0,
+      rawOnnxRtf: 0,
       globalComputeRtf: 0,
       slowSegmentCount: 0,
+      prebufferedChunks: 0,
       likelyCause: 'FLUIDE',
+    };
+
+    const prebuffered = [];
+    let synthPromises = [];
+    const clearPrebuffered = () => {
+      for (let p = 0; p < prebuffered.length; p += 1) {
+        const item = prebuffered[p];
+        if (item) {
+          if (item.audioData) {
+            item.audioData.samples = null;
+          }
+          item.trimmedSamples = null;
+          item.audioData = null;
+          prebuffered[p] = null;
+        }
+      }
+      prebuffered.length = 0;
     };
 
     try {
@@ -2921,7 +3116,7 @@
       }
 
       const total = phonemeIdsPerChunk.length;
-      const synthPromises = new Array(total);
+      synthPromises = new Array(total);
       const segDiagByIdx = new Array(total);
       let nextToEnqueue = 0;
       let completedCount = 0;
@@ -2963,31 +3158,32 @@
       pumpSynthesisQueue(0);
 
       let prevEndDiag = null;
-      for (let i = 0; i < total; i += 1) {
-        if (runId !== state.speechRunId) return;
-        pumpSynthesisQueue(completedCount);
-        const beforeAwaitPerfMs = performance.now();
-        const audioData = await synthPromises[i];
-        const awaitedWaitMs = performance.now() - beforeAwaitPerfMs;
-        synthPromises[i] = null;
-        if (runId !== state.speechRunId) return;
+      const scheduleAndConsumeSegment = async (
+        idx,
+        samplesForQueue,
+        sampleRate,
+        audioDiag,
+        awaitedWaitMs,
+        chunkOptions = null
+      ) => {
+        if (runId !== state.speechRunId) return false;
 
-        const currentSeg = segments[i] || {};
-        const pStat = phonemeStats[i] || {};
-        const wMetrics = (audioData.diag && audioData.diag.metrics) || {};
-        const resolvedPerfMs = (audioData.diag && audioData.diag.resolvedPerfMs) || performance.now();
+        const currentSeg = segments[idx] || {};
+        const pStat = phonemeStats[idx] || {};
+        const wMetrics = (audioDiag && audioDiag.metrics) || {};
+        const resolvedPerfMs = (audioDiag && audioDiag.resolvedPerfMs) || performance.now();
 
         const segEntry = {
-          idx: i,
+          idx,
           kind: currentSeg.kind || 'statement',
           chars: currentSeg.text ? currentSeg.text.length : 0,
           phonemeCount:
-            Number(pStat.phonemeCount || wMetrics.phonemeCount || phonemeIdsPerChunk[i].length),
-          pauseAfterMs: i < total - 1 ? Number(currentSeg.pauseAfterMs || 0) : 0,
+            Number(pStat.phonemeCount || wMetrics.phonemeCount || phonemeIdsPerChunk[idx].length),
+          pauseAfterMs: idx < total - 1 ? Number(currentSeg.pauseAfterMs || 0) : 0,
           phonemizeMs: Number(pStat.phonemizeMs || 0),
           phonemizerCold: Boolean(pStat.phonemizerCold),
           mainToWorkerMs: Number(wMetrics.mainToWorkerMs || 0),
-          workerToMainMs: Number((audioData.diag && audioData.diag.workerToMainMs) || 0),
+          workerToMainMs: Number((audioDiag && audioDiag.workerToMainMs) || 0),
           onnxQueueWaitMs: Number(wMetrics.onnxQueueWaitMs || 0),
           sessionCold: Boolean(wMetrics.sessionCold),
           ensureSessionMs: Number(wMetrics.ensureSessionMs || 0),
@@ -3014,16 +3210,16 @@
           webAudioClockDriftMs: 0,
           audioCtxState: audioCtx ? audioCtx.state : 'fallback',
         };
-        segDiagByIdx[i] = segEntry;
+        segDiagByIdx[idx] = segEntry;
         diagRun.segments.push(segEntry);
 
         if (audioQueue) {
           try {
             audioQueue.scheduleChunk(
-              audioData.samples,
-              audioData.sampleRate,
+              samplesForQueue,
+              sampleRate,
               currentSeg.audioProfile || null,
-              i < total - 1 ? currentSeg.pauseAfterMs : 0,
+              idx < total - 1 ? currentSeg.pauseAfterMs : 0,
               (endInfo) => {
                 completedCount += 1;
                 if (endInfo && segEntry._scheduledInfo) {
@@ -3058,35 +3254,148 @@
                     : 0;
                 segEntry.slowerThanAudio =
                   segEntry.scheduledAudioMs > 0 && computeMs > segEntry.scheduledAudioMs;
-              }
+              },
+              chunkOptions
             );
           } catch (playErr) {
             throw wrapPiperStageError('Lecture Audio', playErr);
           }
-          if (runId !== state.speechRunId) return;
+          if (runId !== state.speechRunId) return false;
           state.piperAudioActive = true;
           playedAnyChunk = true;
-          pumpSynthesisQueue(Math.max(completedCount, i + 1));
-        } else {
-          pumpSynthesisQueue(i + 1);
-          try {
-            await playPcmSamples(
-              audioData.samples,
-              audioData.sampleRate,
-              runId,
-              currentSeg.audioProfile || null
-            );
-          } catch (playErr) {
-            throw wrapPiperStageError('Lecture Audio', playErr);
-          }
-          completedCount += 1;
-          playedAnyChunk = true;
+          pumpSynthesisQueue(Math.max(completedCount, idx + 1));
+          return true;
+        }
 
-          if (i < total - 1 && currentSeg.pauseAfterMs > 0) {
-            await waitSpeechPause(currentSeg.pauseAfterMs, runId);
-            if (runId !== state.speechRunId) return;
+        pumpSynthesisQueue(idx + 1);
+        try {
+          await playPcmSamples(
+            samplesForQueue,
+            sampleRate,
+            runId,
+            currentSeg.audioProfile || null
+          );
+        } catch (playErr) {
+          throw wrapPiperStageError('Lecture Audio', playErr);
+        }
+        completedCount += 1;
+        playedAnyChunk = true;
+
+        if (idx < total - 1 && currentSeg.pauseAfterMs > 0) {
+          await waitSpeechPause(currentSeg.pauseAfterMs, runId);
+          if (runId !== state.speechRunId) return false;
+        }
+        return true;
+      };
+
+      let startLoopIndex = 0;
+      if (audioQueue) {
+        while (prebuffered.length < total) {
+          if (runId !== state.speechRunId) return;
+          const idx = prebuffered.length;
+          pumpSynthesisQueue(completedCount);
+          const beforeAwaitPerfMs = performance.now();
+          let audioData = await synthPromises[idx];
+          const awaitedWaitMs = performance.now() - beforeAwaitPerfMs;
+          synthPromises[idx] = null;
+          if (runId !== state.speechRunId) return;
+          if (!audioData || !audioData.samples || audioData.samples.length === 0) {
+            throw wrapPiperStageError('Lecture Audio', new Error('Échantillons audio vides.'));
+          }
+
+          const rate =
+            Number(audioData.sampleRate) > 0
+              ? Number(audioData.sampleRate)
+              : diagRun.sampleRate || 22050;
+          const rawPcmMs = (audioData.samples.length / rate) * 1000;
+          const trimmedSamples = trimPcmSilence(audioData.samples, rate);
+          audioData.samples = null;
+          const currentSeg = segments[idx] || {};
+          const timing = computePiperPlaybackTiming(
+            trimmedSamples.length,
+            rate,
+            currentSeg.audioProfile || null
+          );
+          const audioDiag = audioData.diag || null;
+          const wMetrics = (audioDiag && audioDiag.metrics) || {};
+          audioData = null;
+
+          prebuffered.push({
+            idx,
+            trimmedSamples,
+            sampleRate: rate,
+            rawPcmMs,
+            trimmedNominalMs: timing.nominalDur * 1000,
+            effectivePlaybackMs: timing.effectiveDur * 1000,
+            onnxInferenceMs: Number(wMetrics.onnxInferenceMs || 0),
+            audioDiag,
+            awaitedWaitMs,
+          });
+
+          if (!shouldPrebufferMorePiperChunks(prebuffered, segments, phonemeIdsPerChunk, activeSpec.id)) {
+            break;
           }
         }
+
+        if (runId !== state.speechRunId) return;
+        diagRun.prebufferedChunks = prebuffered.length;
+        startLoopIndex = prebuffered.length;
+
+        for (let p = 0; p < prebuffered.length; p += 1) {
+          if (runId !== state.speechRunId) return;
+          const item = prebuffered[p];
+          if (!item) continue;
+          const trimmedRef = item.trimmedSamples;
+          const sampleRateRef = item.sampleRate;
+          const rawPcmMsRef = item.rawPcmMs;
+          const diagRef = item.audioDiag;
+          const waitRef = item.awaitedWaitMs;
+          const itemIdx = item.idx;
+          item.trimmedSamples = null;
+          item.audioDiag = null;
+          prebuffered[p] = null;
+
+          const ok = await scheduleAndConsumeSegment(
+            itemIdx,
+            trimmedRef,
+            sampleRateRef,
+            diagRef,
+            waitRef,
+            { alreadyTrimmed: true, rawPcmMs: rawPcmMsRef }
+          );
+          if (!ok) return;
+        }
+        prebuffered.length = 0;
+      } else {
+        diagRun.prebufferedChunks = 1;
+      }
+
+      for (let i = startLoopIndex; i < total; i += 1) {
+        if (runId !== state.speechRunId) return;
+        pumpSynthesisQueue(completedCount);
+        const beforeAwaitPerfMs = performance.now();
+        let audioData = await synthPromises[i];
+        const awaitedWaitMs = performance.now() - beforeAwaitPerfMs;
+        synthPromises[i] = null;
+        if (runId !== state.speechRunId) return;
+
+        const samplesRef = audioData ? audioData.samples : null;
+        const sampleRateRef = audioData ? audioData.sampleRate : diagRun.sampleRate;
+        const diagRef = audioData ? audioData.diag : null;
+        if (audioData) {
+          audioData.samples = null;
+          audioData = null;
+        }
+
+        const ok = await scheduleAndConsumeSegment(
+          i,
+          samplesRef,
+          sampleRateRef,
+          diagRef,
+          awaitedWaitMs,
+          null
+        );
+        if (!ok) return;
       }
 
       if (audioQueue) {
@@ -3119,6 +3428,7 @@
       updateStatusLine();
       updatePiperUI();
     } catch (err) {
+      clearPrebuffered();
       if (audioQueue) {
         audioQueue.stopAll();
       }
@@ -3162,6 +3472,11 @@
         state.isSpeaking = false;
         updateStatusLine();
         updatePiperUI();
+      }
+    } finally {
+      clearPrebuffered();
+      if (Array.isArray(synthPromises)) {
+        synthPromises.fill(null);
       }
     }
   }
