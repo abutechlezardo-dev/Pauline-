@@ -271,6 +271,19 @@
       sampleRate: 22050,
       diagRuns: [],
     },
+    voiceDelayTraces: [],
+    voiceDelayTurnSeq: 0,
+    activeVoiceDelayTurnId: null,
+    voiceDelayCapture: {
+      speechStartPerfMs: null,
+      lastSpeechEndPerfMs: null,
+      lastAnyResultPerfMs: null,
+      lastChangedResultPerfMs: null,
+      lastFinalResultPerfMs: null,
+      lastTextSig: null,
+      lastTextLen: 0,
+      lastFinalSig: null,
+    },
   };
 
   const els = {
@@ -339,6 +352,11 @@
     piperDiagCopyBtn: document.getElementById('piper-diag-copy-btn'),
     piperDiagClearBtn: document.getElementById('piper-diag-clear-btn'),
     piperDiagBox: document.getElementById('piper-diag-box'),
+    voiceDelayDiagDetails: null,
+    voiceDelayDiagPill: null,
+    voiceDelayCopyBtn: null,
+    voiceDelayClearBtn: null,
+    voiceDelayDiagBox: null,
     notifStatusPill: document.getElementById('notif-status-pill'),
     notifEnableBtn: document.getElementById('notif-enable-btn'),
     notifTestBtn: document.getElementById('notif-test-btn'),
@@ -2488,6 +2506,7 @@
     }
     state.isSpeaking = false;
     state.activeSpeedTest = false;
+    markVoiceDelaySpeechRunInterrupted(cancelledRunId);
     updateStatusLine();
     updatePiperUI();
   }
@@ -2613,6 +2632,13 @@
         ? performance.timeOrigin
         : Date.now() - performance.now()
       : Date.now();
+
+  function getHighResNowMs() {
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+      return performance.now();
+    }
+    return Date.now();
+  }
 
   function nowEpochMs() {
     if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
@@ -2769,6 +2795,621 @@
     renderPiperDiagUI();
   }
 
+  const VOICE_DELAY_TRACE_MAX = 5;
+
+  function hashTextSignatureStep(hash, text) {
+    let h = hash >>> 0;
+    for (let i = 0; i < text.length; i += 1) {
+      h ^= text.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function summarizeRecognitionResults(event) {
+    const results = event && event.results;
+    if (!results || typeof results.length !== 'number') {
+      return { nonEmpty: false, textLen: 0, textSig: null, hasFinal: false, finalSig: null };
+    }
+    let textHash = 2166136261;
+    let finalHash = 2166136261;
+    let textLen = 0;
+    let hasFinal = false;
+    for (let i = 0; i < results.length; i += 1) {
+      const res = typeof results.item === 'function' ? results.item(i) : results[i];
+      if (!res) continue;
+      const alt0 = typeof res.item === 'function' ? res.item(0) : res[0];
+      const normalized = alt0 && alt0.transcript ? String(alt0.transcript).trim() : '';
+      if (!normalized) continue;
+      textLen += normalized.length;
+      textHash = hashTextSignatureStep(textHash, i + ':' + normalized + '|');
+      if (res.isFinal) {
+        hasFinal = true;
+        finalHash = hashTextSignatureStep(finalHash, i + ':F:' + normalized + '|');
+      }
+    }
+    if (textLen === 0) {
+      return { nonEmpty: false, textLen: 0, textSig: null, hasFinal: false, finalSig: null };
+    }
+    return {
+      nonEmpty: true,
+      textLen,
+      textSig: textHash,
+      hasFinal,
+      finalSig: hasFinal ? finalHash : null,
+    };
+  }
+
+  function resetVoiceDelayCapture() {
+    state.voiceDelayCapture = {
+      speechStartPerfMs: null,
+      lastSpeechEndPerfMs: null,
+      lastAnyResultPerfMs: null,
+      lastChangedResultPerfMs: null,
+      lastFinalResultPerfMs: null,
+      lastTextSig: null,
+      lastTextLen: 0,
+      lastFinalSig: null,
+    };
+  }
+
+  function snapshotAndResetVoiceDelayCapture() {
+    const prev = state.voiceDelayCapture || {};
+    const snap = {
+      speechStartPerfMs: typeof prev.speechStartPerfMs === 'number' ? prev.speechStartPerfMs : null,
+      lastSpeechEndPerfMs:
+        typeof prev.lastSpeechEndPerfMs === 'number' ? prev.lastSpeechEndPerfMs : null,
+      lastAnyResultPerfMs:
+        typeof prev.lastAnyResultPerfMs === 'number' ? prev.lastAnyResultPerfMs : null,
+      lastChangedResultPerfMs:
+        typeof prev.lastChangedResultPerfMs === 'number' ? prev.lastChangedResultPerfMs : null,
+      lastFinalResultPerfMs:
+        typeof prev.lastFinalResultPerfMs === 'number' ? prev.lastFinalResultPerfMs : null,
+    };
+    resetVoiceDelayCapture();
+    return snap;
+  }
+
+  function getInstrumentedSpeechRecognitionCtor() {
+    const BaseCtor = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!BaseCtor) return null;
+
+    return function InstrumentedSpeechRecognition(...args) {
+      const target = new BaseCtor(...args);
+      const userHandlers = Object.create(null);
+
+      const handleSpeechStart = () => {
+        if (!state.isSpeaking) {
+          const cap = state.voiceDelayCapture;
+          cap.speechStartPerfMs = getHighResNowMs();
+          cap.lastSpeechEndPerfMs = null;
+        }
+      };
+
+      const handleSpeechEnd = () => {
+        if (!state.isSpeaking) {
+          state.voiceDelayCapture.lastSpeechEndPerfMs = getHighResNowMs();
+        }
+      };
+
+      const makeResultWrapper = (userFn) => (event) => {
+        const resultPerfMs = getHighResNowMs();
+        const info = summarizeRecognitionResults(event);
+        let ret;
+        if (typeof userFn === 'function') {
+          ret = userFn.call(target, event);
+        }
+        if (!state.isSpeaking && info.nonEmpty) {
+          const cap = state.voiceDelayCapture;
+          cap.lastAnyResultPerfMs = resultPerfMs;
+          if (info.textSig !== cap.lastTextSig || info.textLen !== cap.lastTextLen) {
+            cap.lastTextSig = info.textSig;
+            cap.lastTextLen = info.textLen;
+            cap.lastChangedResultPerfMs = resultPerfMs;
+          }
+          if (info.hasFinal && info.finalSig !== cap.lastFinalSig) {
+            cap.lastFinalSig = info.finalSig;
+            cap.lastFinalResultPerfMs = resultPerfMs;
+          }
+        }
+        return ret;
+      };
+
+      try {
+        target.onspeechstart = function onSpeechStartHook(...evtArgs) {
+          handleSpeechStart();
+          if (typeof userHandlers.onspeechstart === 'function') {
+            return userHandlers.onspeechstart.apply(target, evtArgs);
+          }
+          return undefined;
+        };
+      } catch {
+        // Ignore if SpeechRecognition property assignment is blocked
+      }
+
+      try {
+        target.onspeechend = function onSpeechEndHook(...evtArgs) {
+          handleSpeechEnd();
+          if (typeof userHandlers.onspeechend === 'function') {
+            return userHandlers.onspeechend.apply(target, evtArgs);
+          }
+          return undefined;
+        };
+      } catch {
+        // Ignore if SpeechRecognition property assignment is blocked
+      }
+
+      try {
+        target.onresult = makeResultWrapper(null);
+      } catch {
+        // Ignore if SpeechRecognition property assignment is blocked
+      }
+
+      return new Proxy(target, {
+        get(obj, prop) {
+          if (prop === 'onspeechstart' || prop === 'onspeechend' || prop === 'onresult') {
+            return Object.prototype.hasOwnProperty.call(userHandlers, prop)
+              ? userHandlers[prop]
+              : null;
+          }
+          const val = obj[prop];
+          return typeof val === 'function' ? val.bind(obj) : val;
+        },
+        set(obj, prop, value) {
+          if (prop === 'onspeechstart') {
+            userHandlers.onspeechstart = typeof value === 'function' ? value : null;
+            obj.onspeechstart = function onSpeechStartWrapped(...evtArgs) {
+              handleSpeechStart();
+              if (typeof userHandlers.onspeechstart === 'function') {
+                return userHandlers.onspeechstart.apply(obj, evtArgs);
+              }
+              return undefined;
+            };
+            return true;
+          }
+          if (prop === 'onspeechend') {
+            userHandlers.onspeechend = typeof value === 'function' ? value : null;
+            obj.onspeechend = function onSpeechEndWrapped(...evtArgs) {
+              handleSpeechEnd();
+              if (typeof userHandlers.onspeechend === 'function') {
+                return userHandlers.onspeechend.apply(obj, evtArgs);
+              }
+              return undefined;
+            };
+            return true;
+          }
+          if (prop === 'onresult') {
+            userHandlers.onresult = typeof value === 'function' ? value : null;
+            obj.onresult = makeResultWrapper(userHandlers.onresult);
+            return true;
+          }
+          obj[prop] = value;
+          return true;
+        },
+      });
+    };
+  }
+
+  function formatVoiceDelayTimeLabel(nowDate) {
+    try {
+      return new Intl.DateTimeFormat('fr-FR', {
+        timeZone: 'Europe/Paris',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      }).format(nowDate);
+    } catch {
+      return '';
+    }
+  }
+
+  function roundPerfDeltaMs(startMs, endMs) {
+    if (typeof startMs !== 'number' || typeof endMs !== 'number') return null;
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+    return Number((endMs - startMs).toFixed(1));
+  }
+
+  function createVoiceTurnTrace({ turnId, t2aPerfMs, sttSnap, userTextChars }) {
+    const snap = sttSnap || {};
+    let t0PerfMs = null;
+    let t0Source = 'unavailable';
+    if (typeof snap.lastSpeechEndPerfMs === 'number') {
+      t0PerfMs = snap.lastSpeechEndPerfMs;
+      t0Source = 'onspeechend';
+    } else if (typeof snap.lastChangedResultPerfMs === 'number') {
+      t0PerfMs = snap.lastChangedResultPerfMs;
+      t0Source = 'last_changed_result';
+    } else if (typeof snap.lastAnyResultPerfMs === 'number') {
+      t0PerfMs = snap.lastAnyResultPerfMs;
+      t0Source = 'last_any_result';
+    }
+
+    let t1PerfMs = null;
+    let t1Source = 'unavailable';
+    if (typeof snap.lastFinalResultPerfMs === 'number') {
+      t1PerfMs = snap.lastFinalResultPerfMs;
+      t1Source = 'isFinal';
+    } else if (typeof snap.lastChangedResultPerfMs === 'number') {
+      t1PerfMs = snap.lastChangedResultPerfMs;
+      t1Source = 'last_result_interim';
+    } else if (typeof snap.lastAnyResultPerfMs === 'number') {
+      t1PerfMs = snap.lastAnyResultPerfMs;
+      t1Source = 'last_result_interim';
+    }
+
+    const activeSpec = getActivePiperVoiceSpec();
+    state.voiceDelayTurnSeq += 1;
+    const trace = {
+      id: state.voiceDelayTurnSeq,
+      turnId,
+      speechRunId: null,
+      timeLabel: formatVoiceDelayTimeLabel(new Date()),
+      status: 'in_progress', // 'in_progress' | 'completed' | 'interrupted' | 'incomplete'
+      interruptedStage: null,
+      incompleteReason: null,
+      voiceEngine: wantsPiperAsPreferredEngine() ? 'piper' : 'browser',
+      model:
+        !state.settings.model || OBSOLETE_MODELS.has(state.settings.model)
+          ? 'gemini-3.5-flash-lite'
+          : state.settings.model,
+      userChars: Number(userTextChars || 0),
+      replyChars: 0,
+      t0Source,
+      t1Source,
+      t3UnavailableReason: 'Non disponible en mode non-streaming (:generateContent)',
+      milestones: {
+        t0PerfMs,
+        t1PerfMs,
+        t2aPerfMs: typeof t2aPerfMs === 'number' ? t2aPerfMs : null,
+        t2bPerfMs: null,
+        t3PerfMs: null,
+        t4PerfMs: null,
+        t5aPerfMs: null,
+        t5bPerfMs: null,
+        t6aPerfMs: null,
+        t6bPerfMs: null,
+        t7PerfMs: null,
+        t8PerfMs: null,
+      },
+      preGemini: {
+        hadPendingExtraction: false,
+        pendingExtractionWaitMs: null,
+        weatherWaitMs: null,
+        prepSyncMs: null,
+      },
+      piper: {
+        voiceId: activeSpec.id,
+        sampleRate: state.piper.sampleRate || activeSpec.sampleRate,
+        segmentCount: 0,
+        prebufferedChunks: 0,
+        t5bEstimatedSeg0: false,
+        workerEnsureMs: null,
+        phonemizeBatchTotalMs: null,
+        seg0PhonemizeMs: null,
+        sessionColdBeforeBatch: false,
+        onnxQueueWaitMs: null,
+        onnxInferenceMs: null,
+        workerTotalMs: null,
+        seg0RawPcmMs: null,
+        seg0SessionCold: false,
+        unavailableReason: null,
+      },
+      audio: {
+        ctxState: 'none',
+        webAudioStartDelayMs: null,
+        baseLatencyMs: null,
+        outputLatencyMs: null,
+        hwLatencyMsUsed: null,
+        t8IsEstimate: true,
+        t8IncludesHwLatency: false,
+        t8UnavailableReason: null,
+      },
+      durations: {},
+    };
+
+    for (let i = 0; i < state.voiceDelayTraces.length; i += 1) {
+      const prev = state.voiceDelayTraces[i];
+      if (prev && prev.status === 'in_progress') {
+        finalizeVoiceTurnTrace(prev, 'incomplete', 'superseded_by_new_turn');
+      }
+    }
+
+    state.voiceDelayTraces.push(trace);
+    while (state.voiceDelayTraces.length > VOICE_DELAY_TRACE_MAX) {
+      state.voiceDelayTraces.shift();
+    }
+    return trace;
+  }
+
+  function getActiveVoiceDelayTrace(turnId) {
+    for (let i = state.voiceDelayTraces.length - 1; i >= 0; i -= 1) {
+      const trace = state.voiceDelayTraces[i];
+      if (trace && trace.turnId === turnId) return trace;
+    }
+    return null;
+  }
+
+  function computeVoiceDelayDurations(trace) {
+    if (!trace || !trace.milestones) return;
+    const m = trace.milestones;
+    if (
+      typeof m.t2aPerfMs === 'number' &&
+      typeof m.t2bPerfMs === 'number' &&
+      trace.preGemini
+    ) {
+      const totalPreGeminiMs = Math.max(0, m.t2bPerfMs - m.t2aPerfMs);
+      const pendingMs = Number(trace.preGemini.pendingExtractionWaitMs || 0);
+      const weatherMs = Number(trace.preGemini.weatherWaitMs || 0);
+      trace.preGemini.prepSyncMs = Number(
+        Math.max(0, totalPreGeminiMs - pendingMs - weatherMs).toFixed(1)
+      );
+    }
+    trace.durations = {
+      t1MinusT0Ms: roundPerfDeltaMs(m.t0PerfMs, m.t1PerfMs),
+      t2aMinusT1Ms: roundPerfDeltaMs(m.t1PerfMs, m.t2aPerfMs),
+      t2bMinusT2aMs: roundPerfDeltaMs(m.t2aPerfMs, m.t2bPerfMs),
+      t4MinusT2bMs: roundPerfDeltaMs(m.t2bPerfMs, m.t4PerfMs),
+      t5aMinusT4Ms: roundPerfDeltaMs(m.t4PerfMs, m.t5aPerfMs),
+      t5bMinusT5aMs: roundPerfDeltaMs(m.t5aPerfMs, m.t5bPerfMs),
+      t6aMinusT5bMs: roundPerfDeltaMs(m.t5bPerfMs, m.t6aPerfMs),
+      t6bMinusT6aMs: roundPerfDeltaMs(m.t6aPerfMs, m.t6bPerfMs),
+      t7MinusT6bMs: roundPerfDeltaMs(m.t6bPerfMs, m.t7PerfMs),
+      t8MinusT7Ms: roundPerfDeltaMs(m.t7PerfMs, m.t8PerfMs),
+      t8MinusT0Ms: roundPerfDeltaMs(m.t0PerfMs, m.t8PerfMs),
+      t8MinusT2aMs: roundPerfDeltaMs(m.t2aPerfMs, m.t8PerfMs),
+    };
+  }
+
+  function finalizeVoiceTurnTrace(trace, status, detailReason = null) {
+    if (!trace || trace.status !== 'in_progress') return;
+    trace.status = status;
+    if (status === 'interrupted') {
+      trace.interruptedStage = detailReason || 'cancelled';
+    } else if (status === 'incomplete') {
+      trace.incompleteReason = detailReason || 'incomplete';
+    }
+    if (state.activeVoiceDelayTurnId === trace.turnId) {
+      state.activeVoiceDelayTurnId = null;
+    }
+    computeVoiceDelayDurations(trace);
+    console.info('[Pauline Voice Delay T0-T8]\n' + formatSingleVoiceDelayTrace(trace));
+    renderVoiceDelayDiagUI();
+  }
+
+  function markVoiceDelaySpeechRunInterrupted(cancelledRunId) {
+    if (!Array.isArray(state.voiceDelayTraces)) return;
+    for (let i = state.voiceDelayTraces.length - 1; i >= 0; i -= 1) {
+      const trace = state.voiceDelayTraces[i];
+      if (!trace || trace.status !== 'in_progress' || trace.speechRunId !== cancelledRunId) {
+        continue;
+      }
+      const m = trace.milestones || {};
+      let stage = 'tts_prepare';
+      if (m.t7PerfMs !== null) {
+        stage = 'audio_playback';
+      } else if (m.t6aPerfMs !== null) {
+        stage = 'piper_onnx';
+      } else if (m.t5aPerfMs !== null) {
+        stage = 'piper_phonemize';
+      } else if (trace.voiceEngine === 'browser') {
+        stage = 'browser_speech';
+      }
+      finalizeVoiceTurnTrace(trace, 'interrupted', stage);
+    }
+  }
+
+  function fmtMsOrNull(val, unavailableLabel = 'null (non atteint)') {
+    if (typeof val !== 'number' || !Number.isFinite(val)) return unavailableLabel;
+    return val.toFixed(1) + ' ms';
+  }
+
+  function fmtRelativeFromT0(trace, milestoneMs, unavailableLabel = 'null (non atteint)') {
+    if (typeof milestoneMs !== 'number' || !Number.isFinite(milestoneMs)) {
+      return unavailableLabel;
+    }
+    const baseMs =
+      trace && trace.milestones && typeof trace.milestones.t0PerfMs === 'number'
+        ? trace.milestones.t0PerfMs
+        : trace && trace.milestones && typeof trace.milestones.t2aPerfMs === 'number'
+          ? trace.milestones.t2aPerfMs
+          : null;
+    if (baseMs === null) return milestoneMs.toFixed(1) + ' ms';
+    const prefix =
+      trace && trace.milestones && typeof trace.milestones.t0PerfMs === 'number' ? 'T0+' : 'T2a+';
+    const rel = milestoneMs - baseMs;
+    return (rel >= 0 ? prefix : prefix + '-') + Math.abs(rel).toFixed(1) + ' ms';
+  }
+
+  function formatSingleVoiceDelayTrace(trace) {
+    computeVoiceDelayDurations(trace);
+    const m = trace.milestones || {};
+    const d = trace.durations || {};
+    const pg = trace.preGemini || {};
+    const p = trace.piper || {};
+    const a = trace.audio || {};
+    const statusText =
+      trace.status === 'interrupted'
+        ? `INTERRUPTED (${trace.interruptedStage || 'cancelled'})`
+        : trace.status === 'incomplete'
+          ? `INCOMPLETE (${trace.incompleteReason || 'error'})`
+          : trace.status.toUpperCase();
+    const totalSummary =
+      typeof d.t8MinusT0Ms === 'number'
+        ? `Total T8-T0 (est.) : ${d.t8MinusT0Ms.toFixed(1)} ms`
+        : typeof d.t8MinusT2aMs === 'number'
+          ? `Total T8-T2a (est., T0=null) : ${d.t8MinusT2aMs.toFixed(1)} ms`
+          : 'Total T8-T0 : null (non atteint)';
+
+    const t5bHint = p.t5bEstimatedSeg0 ? ' [est. seg 0]' : '';
+    const t8Hint =
+      typeof m.t8PerfMs === 'number'
+        ? a.t8IncludesHwLatency
+          ? ' [estimation Web Audio + latence HW]'
+          : ' [estimation Web Audio sans latence HW]'
+        : '';
+    const piperEngineDisabled = trace.voiceEngine !== 'piper';
+    const piperNullMsg = piperEngineDisabled
+      ? `null (${p.unavailableReason || 'voix navigateur'})`
+      : 'null (non atteint)';
+
+    return [
+      `[Tour #${trace.id} · ${trace.timeLabel || '--:--:--'} · ${statusText} · ${trace.voiceEngine} · ${trace.model}]`,
+      `${totalSummary} | U=${trace.userChars} car | R=${trace.replyChars} car`,
+      `  T0  (fin parole)          : ${m.t0PerfMs !== null ? '0.0 ms' : 'null (indisponible)'} [${trace.t0Source}]`,
+      `  T1  (STT final)           : ${fmtRelativeFromT0(trace, m.t1PerfMs, 'null (indisponible)')} [${trace.t1Source}] | T1-T0 = ${fmtMsOrNull(d.t1MinusT0Ms, 'null')}`,
+      `  T2a (envoi tour vocal)    : ${fmtRelativeFromT0(trace, m.t2aPerfMs)} | T2a-T1 = ${fmtMsOrNull(d.t2aMinusT1Ms, 'null')}`,
+      `  T2b (début fetch Gemini)  : ${fmtRelativeFromT0(trace, m.t2bPerfMs)} | T2b-T2a = ${fmtMsOrNull(d.t2bMinusT2aMs, 'null')}`,
+      `      └─ attentes pré-Gemini: pendingExt=${fmtMsOrNull(pg.pendingExtractionWaitMs, 'null')} (${pg.hadPendingExtraction ? 'active' : 'aucune'}) | météo=${fmtMsOrNull(pg.weatherWaitMs, 'null')} | prepSync=${fmtMsOrNull(pg.prepSyncMs, 'null')}`,
+      `  T3  (1er token Gemini)    : null (${trace.t3UnavailableReason})`,
+      `  T4  (réponse complète)    : ${fmtRelativeFromT0(trace, m.t4PerfMs)} | T4-T2b = ${fmtMsOrNull(d.t4MinusT2bMs, 'null')}`,
+      `  T5a (début phonémisation) : ${fmtRelativeFromT0(trace, m.t5aPerfMs, piperNullMsg)} | T5a-T4 = ${fmtMsOrNull(d.t5aMinusT4Ms, 'null')}`,
+      `  T5b (fin phoném. seg 0)   : ${fmtRelativeFromT0(trace, m.t5bPerfMs, piperNullMsg)}${t5bHint} | T5b-T5a = ${fmtMsOrNull(d.t5bMinusT5aMs, 'null')}`,
+      `      └─ workerEnsure=${fmtMsOrNull(p.workerEnsureMs, 'null')} | phonBatch=${fmtMsOrNull(p.phonemizeBatchTotalMs, 'null')} | phonSeg0=${fmtMsOrNull(p.seg0PhonemizeMs, 'null')} | segs=${p.segmentCount || 0}`,
+      `  T6a (file ONNX seg 0)     : ${fmtRelativeFromT0(trace, m.t6aPerfMs, piperNullMsg)} | T6a-T5b = ${fmtMsOrNull(d.t6aMinusT5bMs, 'null')}`,
+      `  T6b (fin ONNX seg 0)      : ${fmtRelativeFromT0(trace, m.t6bPerfMs, piperNullMsg)} | T6b-T6a = ${fmtMsOrNull(d.t6bMinusT6aMs, 'null')}`,
+      `      └─ qWait=${fmtMsOrNull(p.onnxQueueWaitMs, 'null')} | onnx0=${fmtMsOrNull(p.onnxInferenceMs, 'null')} | prebuf=${p.prebufferedChunks || 0} | sessionCold=${p.sessionColdBeforeBatch ? 'oui' : 'non'}`,
+      `  T7  (planif. Web Audio)   : ${fmtRelativeFromT0(trace, m.t7PerfMs, piperNullMsg)} | T7-T6b = ${fmtMsOrNull(d.t7MinusT6bMs, 'null')}`,
+      `  T8  (1er son audible est.): ${fmtRelativeFromT0(trace, m.t8PerfMs, a.t8UnavailableReason ? 'null (' + a.t8UnavailableReason + ')' : piperNullMsg)}${t8Hint} | T8-T7 = ${fmtMsOrNull(d.t8MinusT7Ms, 'null')}`,
+      `      └─ AudioCtx=${a.ctxState} | startDelay=${fmtMsOrNull(a.webAudioStartDelayMs, 'null')} | baseLat=${fmtMsOrNull(a.baseLatencyMs, 'null')} | outLat=${fmtMsOrNull(a.outputLatencyMs, 'null')}`,
+    ].join('\n');
+  }
+
+  function formatVoiceDelayReport() {
+    const traces = state.voiceDelayTraces;
+    if (!traces || traces.length === 0) {
+      return 'Aucune mesure vocale enregistrée pour le moment.';
+    }
+    const activeSpec = getActivePiperVoiceSpec();
+    const header =
+      `Analyse du délai de réponse vocale (T0–T8) — RAM uniquement\n` +
+      `Appareil/UA : ${navigator.userAgent}\n` +
+      `Modèle Piper configuré : ${activeSpec.id} (${activeSpec.sampleRateLabel})\n` +
+      `Tours conservés : ${traces.length}/${VOICE_DELAY_TRACE_MAX} (aucun texte ni donnée personnelle)\n` +
+      `----------------------------------------\n`;
+    return header + traces.slice().reverse().map(formatSingleVoiceDelayTrace).join('\n\n');
+  }
+
+  function ensureVoiceDelayDiagUI() {
+    if (els.voiceDelayDiagDetails || !els.piperDiagDetails) return;
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+
+    const details = document.createElement('details');
+    details.id = 'voice-delay-diag-details';
+    details.className = 'piper-diag-details';
+
+    const summary = document.createElement('summary');
+    summary.className = 'piper-diag-summary-row';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = 'Analyse du délai de réponse vocale (T0–T8)';
+    const pillSpan = document.createElement('span');
+    pillSpan.id = 'voice-delay-diag-pill';
+    pillSpan.className = 'piper-diag-pill';
+    pillSpan.textContent = 'Aucune mesure';
+    summary.appendChild(titleSpan);
+    summary.appendChild(pillSpan);
+
+    const hint = document.createElement('p');
+    hint.className = 'field-hint';
+    hint.textContent =
+      'Mesures en RAM uniquement (5 derniers tours vocaux, aucun texte enregistré). T8 est une estimation Web Audio.';
+
+    const actions = document.createElement('div');
+    actions.className = 'piper-diag-actions';
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.id = 'voice-delay-copy-btn';
+    copyBtn.className = 'ghost-btn mini-btn';
+    copyBtn.textContent = 'Copier';
+    const clearBtn = document.createElement('button');
+    clearBtn.type = 'button';
+    clearBtn.id = 'voice-delay-clear-btn';
+    clearBtn.className = 'ghost-btn mini-btn';
+    clearBtn.textContent = 'Effacer';
+    actions.appendChild(copyBtn);
+    actions.appendChild(clearBtn);
+
+    const box = document.createElement('pre');
+    box.id = 'voice-delay-diag-box';
+    box.className = 'piper-diag-box';
+    box.setAttribute('aria-live', 'polite');
+    box.textContent = 'Aucune mesure vocale enregistrée pour le moment.';
+
+    details.appendChild(summary);
+    details.appendChild(hint);
+    details.appendChild(actions);
+    details.appendChild(box);
+
+    if (typeof els.piperDiagDetails.insertAdjacentElement === 'function') {
+      els.piperDiagDetails.insertAdjacentElement('afterend', details);
+    } else if (
+      els.piperDiagDetails.parentNode &&
+      typeof els.piperDiagDetails.parentNode.insertBefore === 'function'
+    ) {
+      els.piperDiagDetails.parentNode.insertBefore(details, els.piperDiagDetails.nextSibling || null);
+    } else {
+      return;
+    }
+
+    els.voiceDelayDiagDetails = details;
+    els.voiceDelayDiagPill = pillSpan;
+    els.voiceDelayCopyBtn = copyBtn;
+    els.voiceDelayClearBtn = clearBtn;
+    els.voiceDelayDiagBox = box;
+
+    copyBtn.addEventListener('click', async () => {
+      const text = formatVoiceDelayReport();
+      if (!text) return;
+      try {
+        await navigator.clipboard.writeText(text);
+        const oldLabel = copyBtn.textContent;
+        copyBtn.textContent = 'Copié !';
+        setTimeout(() => {
+          copyBtn.textContent = oldLabel;
+        }, 1500);
+      } catch {
+        window.prompt('Copie les mesures ci-dessous :', text);
+      }
+    });
+
+    clearBtn.addEventListener('click', () => {
+      state.voiceDelayTraces = [];
+      state.activeVoiceDelayTurnId = null;
+      renderVoiceDelayDiagUI();
+    });
+  }
+
+  function renderVoiceDelayDiagUI() {
+    if (!els.voiceDelayDiagBox || !els.voiceDelayDiagPill) return;
+    const traces = state.voiceDelayTraces;
+    if (!traces || traces.length === 0) {
+      els.voiceDelayDiagPill.textContent = 'Aucune mesure';
+      els.voiceDelayDiagPill.classList.remove('warn', 'ok');
+      els.voiceDelayDiagBox.textContent = 'Aucune mesure vocale enregistrée pour le moment.';
+      return;
+    }
+    const latest = traces[traces.length - 1];
+    computeVoiceDelayDurations(latest);
+    const totalT8 = latest.durations ? latest.durations.t8MinusT0Ms : null;
+    if (latest.status === 'completed' && typeof totalT8 === 'number') {
+      els.voiceDelayDiagPill.textContent = `T8-T0 ~${(totalT8 / 1000).toFixed(2)} s`;
+      els.voiceDelayDiagPill.classList.toggle('warn', totalT8 > 4000);
+      els.voiceDelayDiagPill.classList.toggle('ok', totalT8 <= 4000);
+    } else if (latest.status === 'interrupted') {
+      els.voiceDelayDiagPill.textContent = `Interrompu (${latest.interruptedStage || 'annulé'})`;
+      els.voiceDelayDiagPill.classList.add('warn');
+      els.voiceDelayDiagPill.classList.remove('ok');
+    } else if (latest.status === 'incomplete') {
+      els.voiceDelayDiagPill.textContent = `Incomplet (${latest.incompleteReason || 'erreur'})`;
+      els.voiceDelayDiagPill.classList.add('warn');
+      els.voiceDelayDiagPill.classList.remove('ok');
+    } else {
+      els.voiceDelayDiagPill.textContent = 'En cours…';
+      els.voiceDelayDiagPill.classList.remove('warn', 'ok');
+    }
+    els.voiceDelayDiagBox.textContent = formatVoiceDelayReport();
+  }
+
   function startPiperChunkSynthesis(runId, phonemeIds, scales = null) {
     const enqueuedPerfMs = performance.now();
     const mainSentEpochMs = nowEpochMs();
@@ -2798,6 +3439,7 @@
     });
     // Prevent unhandled rejections if cancelled while playing the preceding chunk
     promise.catch(() => undefined);
+    promise.enqueuedPerfMs = enqueuedPerfMs;
     return promise;
   }
 
@@ -2998,6 +3640,10 @@
   }
 
   async function speakWithPiper(cleanText, runId, options = {}) {
+    const voiceTrace =
+      options && options.voiceTrace && options.voiceTrace.speechRunId === runId
+        ? options.voiceTrace
+        : null;
     const speechSpeed = getActivePiperSpeechSpeed();
     const fallbackLengthScale =
       speechSpeed !== 1 ? Number((1 / speechSpeed).toFixed(3)) : null;
@@ -3011,7 +3657,12 @@
             audioProfile: null,
             pauseAfterMs: 140,
           }));
-    if (segments.length === 0) return;
+    if (segments.length === 0) {
+      if (voiceTrace) {
+        finalizeVoiceTurnTrace(voiceTrace, 'incomplete', 'no_segments');
+      }
+      return;
+    }
 
     state.isSpeaking = true;
     updateStatusLine();
@@ -3091,8 +3742,20 @@
 
     try {
       const chunksText = segments.map((s) => s.text);
+      const t5aPerfMs = getHighResNowMs();
+      if (voiceTrace) {
+        voiceTrace.voiceEngine = 'piper';
+        voiceTrace.milestones.t5aPerfMs = t5aPerfMs;
+        voiceTrace.piper.voiceId = activeSpec.id;
+      }
       const batch = await runPiperPhonemizeWithRecovery(chunksText, runId);
-      if (!batch || runId !== state.speechRunId) return;
+      const t5BatchEndPerfMs = getHighResNowMs();
+      if (!batch || runId !== state.speechRunId) {
+        if (voiceTrace) {
+          finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_phonemize');
+        }
+        return;
+      }
 
       diagRun.workerEnsureMs = Number(batch.workerEnsureMs || 0);
       diagRun.phonemizeBatchTotalMs = Number(batch.phonemizeBatchTotalMs || 0);
@@ -3116,6 +3779,31 @@
       }
 
       const total = phonemeIdsPerChunk.length;
+      if (voiceTrace) {
+        const seg0PhonMs =
+          phonemeStats[0] && Number.isFinite(Number(phonemeStats[0].phonemizeMs))
+            ? Number(phonemeStats[0].phonemizeMs)
+            : null;
+        let t5bPerfMs = t5BatchEndPerfMs;
+        if (total > 1 && seg0PhonMs !== null) {
+          const seg0EndEstimate =
+            t5aPerfMs +
+            diagRun.workerEnsureMs +
+            diagRun.mainToWorkerPhonemizeMs +
+            diagRun.ensureSessionBeforePhonemizeMs +
+            seg0PhonMs;
+          t5bPerfMs = Math.min(t5BatchEndPerfMs, seg0EndEstimate);
+          voiceTrace.piper.t5bEstimatedSeg0 = true;
+        }
+        voiceTrace.milestones.t5bPerfMs = t5bPerfMs;
+        voiceTrace.piper.sampleRate = diagRun.sampleRate;
+        voiceTrace.piper.segmentCount = total;
+        voiceTrace.piper.workerEnsureMs = diagRun.workerEnsureMs;
+        voiceTrace.piper.phonemizeBatchTotalMs = diagRun.phonemizeBatchTotalMs;
+        voiceTrace.piper.seg0PhonemizeMs = seg0PhonMs;
+        voiceTrace.piper.sessionColdBeforeBatch = diagRun.sessionColdBeforeBatch;
+      }
+
       synthPromises = new Array(total);
       const segDiagByIdx = new Array(total);
       let nextToEnqueue = 0;
@@ -3156,6 +3844,9 @@
 
       // Immediately pipeline the first window of segments into the Worker queue
       pumpSynthesisQueue(0);
+      if (voiceTrace && synthPromises[0] && typeof synthPromises[0].enqueuedPerfMs === 'number') {
+        voiceTrace.milestones.t6aPerfMs = synthPromises[0].enqueuedPerfMs;
+      }
 
       let prevEndDiag = null;
       const scheduleAndConsumeSegment = async (
@@ -3254,6 +3945,35 @@
                     : 0;
                 segEntry.slowerThanAudio =
                   segEntry.scheduledAudioMs > 0 && computeMs > segEntry.scheduledAudioMs;
+                if (idx === 0 && voiceTrace && voiceTrace.milestones.t7PerfMs === null) {
+                  const t7PerfMs = Number(schedInfo.scheduledPerfMs);
+                  const webAudioStartDelayMs = Math.max(
+                    0,
+                    (Number(schedInfo.startAtCtx) - Number(schedInfo.nowCtx)) * 1000
+                  );
+                  const baseLatMs =
+                    typeof diagRun.audioBaseLatencyMs === 'number' && diagRun.audioBaseLatencyMs >= 0
+                      ? diagRun.audioBaseLatencyMs
+                      : null;
+                  const outLatMs =
+                    typeof diagRun.audioOutputLatencyMs === 'number' && diagRun.audioOutputLatencyMs >= 0
+                      ? diagRun.audioOutputLatencyMs
+                      : null;
+                  const hwLatMs = outLatMs !== null ? outLatMs : baseLatMs;
+                  voiceTrace.milestones.t7PerfMs = t7PerfMs;
+                  voiceTrace.milestones.t8PerfMs =
+                    t7PerfMs + webAudioStartDelayMs + (hwLatMs !== null ? hwLatMs : 0);
+                  voiceTrace.audio.ctxState = schedInfo.audioCtxState || diagRun.audioCtxStateStart || 'none';
+                  voiceTrace.audio.webAudioStartDelayMs = Number(webAudioStartDelayMs.toFixed(1));
+                  voiceTrace.audio.baseLatencyMs = baseLatMs;
+                  voiceTrace.audio.outputLatencyMs = outLatMs;
+                  voiceTrace.audio.hwLatencyMsUsed = hwLatMs;
+                  voiceTrace.audio.t8IsEstimate = true;
+                  voiceTrace.audio.t8IncludesHwLatency = hwLatMs !== null;
+                  voiceTrace.audio.t8UnavailableReason = null;
+                  computeVoiceDelayDurations(voiceTrace);
+                  renderVoiceDelayDiagUI();
+                }
               },
               chunkOptions
             );
@@ -3268,6 +3988,14 @@
         }
 
         pumpSynthesisQueue(idx + 1);
+        if (idx === 0 && voiceTrace && voiceTrace.milestones.t7PerfMs === null) {
+          voiceTrace.milestones.t7PerfMs = getHighResNowMs();
+          voiceTrace.milestones.t8PerfMs = null;
+          voiceTrace.audio.ctxState = 'html_audio';
+          voiceTrace.audio.t8UnavailableReason = 'repli Audio HTML (sans Web Audio)';
+          computeVoiceDelayDurations(voiceTrace);
+          renderVoiceDelayDiagUI();
+        }
         try {
           await playPcmSamples(
             samplesForQueue,
@@ -3288,17 +4016,43 @@
         return true;
       };
 
+      const recordSeg0OnnxMetrics = (audioData) => {
+        if (!voiceTrace || voiceTrace.milestones.t6bPerfMs !== null) return;
+        const aDiag = audioData && audioData.diag ? audioData.diag : null;
+        const wMetrics = aDiag && aDiag.metrics ? aDiag.metrics : {};
+        voiceTrace.milestones.t6bPerfMs =
+          aDiag && typeof aDiag.resolvedPerfMs === 'number' ? aDiag.resolvedPerfMs : getHighResNowMs();
+        voiceTrace.piper.onnxQueueWaitMs = Number(wMetrics.onnxQueueWaitMs || 0);
+        voiceTrace.piper.onnxInferenceMs = Number(wMetrics.onnxInferenceMs || 0);
+        voiceTrace.piper.workerTotalMs = Number(wMetrics.workerTotalMs || 0);
+        voiceTrace.piper.seg0RawPcmMs = Number(wMetrics.rawPcmMs || 0);
+        voiceTrace.piper.seg0SessionCold = Boolean(wMetrics.sessionCold);
+      };
+
       let startLoopIndex = 0;
       if (audioQueue) {
         while (prebuffered.length < total) {
-          if (runId !== state.speechRunId) return;
+          if (runId !== state.speechRunId) {
+            if (voiceTrace) {
+              finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_onnx');
+            }
+            return;
+          }
           const idx = prebuffered.length;
           pumpSynthesisQueue(completedCount);
           const beforeAwaitPerfMs = performance.now();
           let audioData = await synthPromises[idx];
           const awaitedWaitMs = performance.now() - beforeAwaitPerfMs;
           synthPromises[idx] = null;
-          if (runId !== state.speechRunId) return;
+          if (runId !== state.speechRunId) {
+            if (voiceTrace) {
+              finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_onnx');
+            }
+            return;
+          }
+          if (idx === 0) {
+            recordSeg0OnnxMetrics(audioData);
+          }
           if (!audioData || !audioData.samples || audioData.samples.length === 0) {
             throw wrapPiperStageError('Lecture Audio', new Error('Échantillons audio vides.'));
           }
@@ -3337,12 +4091,25 @@
           }
         }
 
-        if (runId !== state.speechRunId) return;
+        if (runId !== state.speechRunId) {
+          if (voiceTrace) {
+            finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_onnx');
+          }
+          return;
+        }
         diagRun.prebufferedChunks = prebuffered.length;
+        if (voiceTrace) {
+          voiceTrace.piper.prebufferedChunks = prebuffered.length;
+        }
         startLoopIndex = prebuffered.length;
 
         for (let p = 0; p < prebuffered.length; p += 1) {
-          if (runId !== state.speechRunId) return;
+          if (runId !== state.speechRunId) {
+            if (voiceTrace) {
+              finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'audio_playback');
+            }
+            return;
+          }
           const item = prebuffered[p];
           if (!item) continue;
           const trimmedRef = item.trimmedSamples;
@@ -3363,21 +4130,50 @@
             waitRef,
             { alreadyTrimmed: true, rawPcmMs: rawPcmMsRef }
           );
-          if (!ok) return;
+          if (!ok) {
+            if (voiceTrace) {
+              finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'audio_playback');
+            }
+            return;
+          }
         }
         prebuffered.length = 0;
       } else {
         diagRun.prebufferedChunks = 1;
+        if (voiceTrace) {
+          voiceTrace.piper.prebufferedChunks = 1;
+        }
       }
 
       for (let i = startLoopIndex; i < total; i += 1) {
-        if (runId !== state.speechRunId) return;
+        if (runId !== state.speechRunId) {
+          if (voiceTrace) {
+            finalizeVoiceTurnTrace(
+              voiceTrace,
+              'interrupted',
+              voiceTrace.milestones.t7PerfMs !== null ? 'audio_playback' : 'piper_onnx'
+            );
+          }
+          return;
+        }
         pumpSynthesisQueue(completedCount);
         const beforeAwaitPerfMs = performance.now();
         let audioData = await synthPromises[i];
         const awaitedWaitMs = performance.now() - beforeAwaitPerfMs;
         synthPromises[i] = null;
-        if (runId !== state.speechRunId) return;
+        if (runId !== state.speechRunId) {
+          if (voiceTrace) {
+            finalizeVoiceTurnTrace(
+              voiceTrace,
+              'interrupted',
+              voiceTrace.milestones.t7PerfMs !== null ? 'audio_playback' : 'piper_onnx'
+            );
+          }
+          return;
+        }
+        if (i === 0) {
+          recordSeg0OnnxMetrics(audioData);
+        }
 
         const samplesRef = audioData ? audioData.samples : null;
         const sampleRateRef = audioData ? audioData.sampleRate : diagRun.sampleRate;
@@ -3395,7 +4191,12 @@
           awaitedWaitMs,
           null
         );
-        if (!ok) return;
+        if (!ok) {
+          if (voiceTrace) {
+            finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'audio_playback');
+          }
+          return;
+        }
       }
 
       if (audioQueue) {
@@ -3406,6 +4207,9 @@
       }
 
       if (runId !== state.speechRunId) {
+        if (voiceTrace) {
+          finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'audio_playback');
+        }
         return;
       }
 
@@ -3427,12 +4231,29 @@
       state.isSpeaking = false;
       updateStatusLine();
       updatePiperUI();
+      if (voiceTrace) {
+        finalizeVoiceTurnTrace(
+          voiceTrace,
+          voiceTrace.milestones.t7PerfMs !== null ? 'completed' : 'incomplete',
+          voiceTrace.milestones.t7PerfMs !== null ? null : 'no_audio_scheduled'
+        );
+      }
     } catch (err) {
       clearPrebuffered();
       if (audioQueue) {
         audioQueue.stopAll();
       }
       if ((err && err.cancelled) || runId !== state.speechRunId) {
+        if (voiceTrace) {
+          const m = voiceTrace.milestones;
+          const stage =
+            m.t7PerfMs !== null
+              ? 'audio_playback'
+              : m.t6aPerfMs !== null
+                ? 'piper_onnx'
+                : 'piper_phonemize';
+          finalizeVoiceTurnTrace(voiceTrace, 'interrupted', stage);
+        }
         if (runId === state.speechRunId) {
           state.piperAudioActive = false;
           state.isSpeaking = false;
@@ -3467,11 +4288,25 @@
         if (!options.isTest) {
           showError('Voix Piper indisponible (' + errMsg + '). Voix navigateur utilisée.');
         }
+        if (voiceTrace) {
+          voiceTrace.voiceEngine = 'browser';
+          voiceTrace.piper.unavailableReason = 'repli navigateur après erreur Piper';
+        }
         await speakWithBrowserSynthesis(cleanText, runId, options);
+        if (voiceTrace) {
+          finalizeVoiceTurnTrace(
+            voiceTrace,
+            runId === state.speechRunId ? 'completed' : 'interrupted',
+            runId === state.speechRunId ? null : 'browser_speech'
+          );
+        }
       } else {
         state.isSpeaking = false;
         updateStatusLine();
         updatePiperUI();
+        if (voiceTrace) {
+          finalizeVoiceTurnTrace(voiceTrace, 'incomplete', 'piper_error_mid_playback');
+        }
       }
     } finally {
       clearPrebuffered();
@@ -3599,15 +4434,32 @@
   }
 
   async function speakText(rawText, options = {}) {
+    const voiceTrace = options && options.voiceTrace ? options.voiceTrace : null;
     const ignoreVoiceToggle = Boolean(options.ignoreVoiceToggle);
-    if (!ignoreVoiceToggle && !state.settings.voiceEnabled) return;
+    if (!ignoreVoiceToggle && !state.settings.voiceEnabled) {
+      if (voiceTrace) {
+        finalizeVoiceTurnTrace(voiceTrace, 'incomplete', 'voice_disabled');
+      }
+      return;
+    }
 
     const clean = sanitizeTextForSpeech(rawText, { emotion: options.emotion });
-    if (!clean) return;
+    if (!clean) {
+      if (voiceTrace) {
+        finalizeVoiceTurnTrace(voiceTrace, 'incomplete', 'empty_speech_text');
+      }
+      return;
+    }
 
     stopSpeaking();
     state.activeSpeedTest = Boolean(options.isSpeedTest);
     const runId = state.speechRunId;
+    if (voiceTrace) {
+      voiceTrace.speechRunId = runId;
+      if (state.activeVoiceDelayTurnId === voiceTrace.turnId) {
+        state.activeVoiceDelayTurnId = null;
+      }
+    }
 
     if (shouldWaitForPiperStartup(options)) {
       state.isSpeaking = true;
@@ -3615,6 +4467,9 @@
       updatePiperUI();
       await waitForPiperStartupReady(runId, PIPER_STARTUP_WAIT_TIMEOUT_MS);
       if (runId !== state.speechRunId) {
+        if (voiceTrace) {
+          finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_startup_wait');
+        }
         return;
       }
     }
@@ -3622,7 +4477,20 @@
     if (wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready') {
       await speakWithPiper(clean, runId, options);
     } else {
+      if (voiceTrace) {
+        voiceTrace.voiceEngine = 'browser';
+        voiceTrace.piper.unavailableReason = wantsPiperAsPreferredEngine(options)
+          ? 'Piper non prêt (' + state.piper.status + ')'
+          : 'moteur navigateur sélectionné';
+      }
       await speakWithBrowserSynthesis(clean, runId, options);
+      if (voiceTrace) {
+        finalizeVoiceTurnTrace(
+          voiceTrace,
+          runId === state.speechRunId ? 'completed' : 'interrupted',
+          runId === state.speechRunId ? null : 'browser_speech'
+        );
+      }
     }
     if (runId === state.speechRunId) {
       state.activeSpeedTest = false;
@@ -4307,6 +5175,11 @@
     const timeoutId = setTimeout(() => controller.abort(), 30000);
 
     try {
+      if (options && options.voiceTrace) {
+        options.voiceTrace.milestones.t2bPerfMs = getHighResNowMs();
+        options.voiceTrace.t3UnavailableReason =
+          'Non disponible en mode non-streaming (:generateContent)';
+      }
       const response = await fetch(endpoint, {
         method: 'POST',
         headers: {
@@ -4518,6 +5391,20 @@
     };
 
     const turnChannel = Boolean(options && options.voiceMode) ? 'voice' : 'sms';
+    const voiceTrace = Boolean(options && options.voiceMode)
+      ? createVoiceTurnTrace({
+          turnId,
+          t2aPerfMs:
+            typeof options.voiceDelayT2aPerfMs === 'number'
+              ? options.voiceDelayT2aPerfMs
+              : getHighResNowMs(),
+          sttSnap: options.voiceDelaySttSnap || null,
+          userTextChars: cleanText ? cleanText.length : 0,
+        })
+      : null;
+    if (voiceTrace) {
+      state.activeVoiceDelayTurnId = turnId;
+    }
     if (!skipAddingUserMessage) {
       userMsg = {
         id: createId(),
@@ -4540,16 +5427,40 @@
 
     try {
       if (state.pendingExtractionPromise) {
-        await Promise.race([
-          state.pendingExtractionPromise,
-          new Promise((resolve) => setTimeout(resolve, 1500)),
-        ]);
+        const pendingStartPerfMs = voiceTrace ? getHighResNowMs() : 0;
+        if (voiceTrace) {
+          voiceTrace.preGemini.hadPendingExtraction = true;
+        }
+        try {
+          await Promise.race([
+            state.pendingExtractionPromise,
+            new Promise((resolve) => setTimeout(resolve, 1500)),
+          ]);
+        } finally {
+          if (voiceTrace) {
+            voiceTrace.preGemini.pendingExtractionWaitMs = Number(
+              (getHighResNowMs() - pendingStartPerfMs).toFixed(1)
+            );
+          }
+        }
         if (isTurnStale()) {
           throw createTurnAbortError();
         }
+      } else if (voiceTrace) {
+        voiceTrace.preGemini.hadPendingExtraction = false;
+        voiceTrace.preGemini.pendingExtractionWaitMs = 0;
       }
 
-      await refreshWeatherIfNeeded({ timeoutMs: 3000, signal, skipLifeSync: true });
+      const weatherStartPerfMs = voiceTrace ? getHighResNowMs() : 0;
+      try {
+        await refreshWeatherIfNeeded({ timeoutMs: 3000, signal, skipLifeSync: true });
+      } finally {
+        if (voiceTrace) {
+          voiceTrace.preGemini.weatherWaitMs = Number(
+            (getHighResNowMs() - weatherStartPerfMs).toFixed(1)
+          );
+        }
+      }
       if (isTurnStale()) {
         throw createTurnAbortError();
       }
@@ -4566,6 +5477,7 @@
 
       const rawReply = await callGemini(chatPayload, window.PaulineContext ? 'chat' : false, {
         signal,
+        voiceTrace,
       });
 
       if (isTurnStale()) {
@@ -4582,6 +5494,10 @@
 
       if (isTurnStale()) {
         throw createTurnAbortError();
+      }
+      if (voiceTrace) {
+        voiceTrace.milestones.t4PerfMs = getHighResNowMs();
+        voiceTrace.replyChars = parsedReply.reply.length;
       }
 
       // Si des messages précédents avaient été interrompus avant réponse, on les marque maintenant comme traités
@@ -4656,6 +5572,19 @@
           runLocalEventSync();
         }
       }
+      if (voiceTrace) {
+        const isAbort = Boolean(err && err.name === 'AbortError') || isTurnStale();
+        const m = voiceTrace.milestones;
+        const stage =
+          m.t2bPerfMs === null
+            ? 'pre_gemini'
+            : m.t4PerfMs === null
+              ? isAbort
+                ? 'gemini_inflight'
+                : 'gemini_response'
+              : 'post_gemini';
+        finalizeVoiceTurnTrace(voiceTrace, isAbort ? 'interrupted' : 'incomplete', stage);
+      }
       if (turnId === state.activeTurnId) {
         state.isSending = false;
         updateSendButtonState();
@@ -4670,6 +5599,7 @@
   }
 
   async function fetchVoiceCallGreeting(options = {}) {
+    resetVoiceDelayCapture();
     const signal = options && options.signal ? options.signal : null;
     if (signal && signal.aborted) {
       throw createTurnAbortError();
@@ -5406,6 +6336,10 @@
       updatePiperUI();
       updateNotificationSettingsUI();
     });
+    safeRun('voiceDelayDiag', () => {
+      ensureVoiceDelayDiagUI();
+      renderVoiceDelayDiagUI();
+    });
     safeRun('refreshPiperStoredStatus', () => refreshPiperStoredStatus());
     safeRun('refreshWeatherIfNeeded', () => refreshWeatherIfNeeded());
     safeRun('syncPaulineLifeAndNotify', () =>
@@ -5444,13 +6378,30 @@
           window.PaulineContext && typeof window.PaulineContext.getPaulineEmotionPhoto === 'function'
             ? window.PaulineContext.getPaulineEmotionPhoto(emotion)
             : 'assets/emotions/neutre.jpg',
-        sendVoiceTurn: (cleanText, opts) =>
-          processConversationTurn(cleanText, { ...opts, voiceMode: true }),
+        sendVoiceTurn: (cleanText, opts) => {
+          const voiceDelayT2aPerfMs = getHighResNowMs();
+          const voiceDelaySttSnap = snapshotAndResetVoiceDelayCapture();
+          return processConversationTurn(cleanText, {
+            ...opts,
+            voiceMode: true,
+            voiceDelayT2aPerfMs,
+            voiceDelaySttSnap,
+          });
+        },
         ensureVoiceReady: (opts) => ensureVoiceAudioReady(opts),
         fetchVoiceGreeting: (opts) => fetchVoiceCallGreeting(opts),
         commitVoiceGreeting: (greeting) => commitVoiceCallGreeting(greeting),
-        speakReply: (replyText, opts) =>
-          speakText(replyText, { ...(opts || {}), ignoreVoiceToggle: true }),
+        speakReply: (replyText, opts) => {
+          const activeTrace =
+            state.activeVoiceDelayTurnId === state.activeTurnId
+              ? getActiveVoiceDelayTrace(state.activeVoiceDelayTurnId)
+              : null;
+          const voiceTrace =
+            activeTrace && activeTrace.status === 'in_progress' && activeTrace.speechRunId === null
+              ? activeTrace
+              : null;
+          return speakText(replyText, { ...(opts || {}), ignoreVoiceToggle: true, voiceTrace });
+        },
         stopSpeaking: () => stopSpeaking(),
         isSpeaking: () => state.isSpeaking,
         stopDictation: () => {
@@ -5460,8 +6411,7 @@
         },
         isAudioAnalyserActive: () => Boolean(state.voiceAnalyser && state.piperAudioActive),
         getVoiceEnergyLevel: () => getVoiceAudioEnergyLevel(),
-        getSpeechRecognitionCtor: () =>
-          window.SpeechRecognition || window.webkitSpeechRecognition,
+        getSpeechRecognitionCtor: () => getInstrumentedSpeechRecognitionCtor(),
       });
     }
   }
