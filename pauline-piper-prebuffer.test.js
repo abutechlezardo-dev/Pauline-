@@ -814,7 +814,27 @@ test('2. Réponse de deux segments : démarrage immédiat si seg0 couvre seg1, o
   assert.equal(lastRun.prebufferDecisionReason, 'immediate_seg0_sufficient');
   assert.equal(lastRun.seg1OnnxMs, 1950);
 
-  // Cas 2b : seg0 très court (700 ms) suivi d'un seg1 long (4200 ms) -> prebuf = 2 (wait_seg1_complete)
+  // Cas 2b : seg0 court (800 ms) suivi d'un seg1 compatible avec le plafond de 800 ms -> prebuf = 2 (wait_seg1_complete)
+  h.setReplySpec({
+    reply:
+      'Coucou ! Je repensais justement à notre dernière grande promenade au bord de la mer sous le soleil couchant.',
+    emotion: 'tendresse',
+  });
+  h.setSegmentPlans([
+    { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: 21, wallDelayMs: 5 },
+    { rawPcmMs: 1650, onnxInferenceMs: 1280, phonemeCount: 39, wallDelayMs: 15 },
+  ]);
+  await h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Tu penses à quoi ?');
+  await waitUntil(() => h.getDiagRuns().length >= 3);
+
+  lastRun = h.getDiagRuns()[h.getDiagRuns().length - 1];
+  assert.equal(lastRun.segments.length, 2);
+  assert.equal(lastRun.prebufferedChunks, 2);
+  assert.equal(lastRun.prebufferDecisionReason, 'wait_seg1_complete');
+  assert.equal(lastRun.seg1OnnxMs, 1280);
+  assert.ok(lastRun.prebufferWaitMs >= 10);
+
+  // Cas 2c : seg0 court (700 ms) suivi d'un seg1 très long (déficit > 800 ms) -> démarrage immédiat (immediate_deficit_exceeds_cap)
   h.setReplySpec({
     reply:
       'Coucou ! Je repensais justement à notre dernière grande promenade au bord de la mer sous le soleil couchant.',
@@ -824,15 +844,15 @@ test('2. Réponse de deux segments : démarrage immédiat si seg0 couvre seg1, o
     { rawPcmMs: 750, onnxInferenceMs: 580, phonemeCount: 18, wallDelayMs: 5 },
     { rawPcmMs: 4200, onnxInferenceMs: 3250, phonemeCount: 140, wallDelayMs: 12 },
   ]);
-  await h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Tu penses à quoi ?');
-  await waitUntil(() => h.getDiagRuns().length >= 3);
+  await h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Et ensuite ?');
+  await waitUntil(() => h.getDiagRuns().length >= 4);
 
   lastRun = h.getDiagRuns()[h.getDiagRuns().length - 1];
   assert.equal(lastRun.segments.length, 2);
-  assert.equal(lastRun.prebufferedChunks, 2);
-  assert.equal(lastRun.prebufferDecisionReason, 'wait_seg1_complete');
+  assert.equal(lastRun.prebufferedChunks, 1);
+  assert.equal(lastRun.prebufferDecisionReason, 'immediate_deficit_exceeds_cap');
+  assert.equal(lastRun.prebufferWaitMs, 0);
   assert.equal(lastRun.seg1OnnxMs, 3250);
-  assert.ok(lastRun.prebufferWaitMs >= 5);
   h.PaulineVoiceMode.close();
 });
 
@@ -844,7 +864,7 @@ test('3. Réponse multi-segments (4 segments) : aucun 3e segment (seg2) ne retar
   assert.equal(h.PaulineVoiceMode.open(), true);
   await waitUntil(() => h.getStoredMessages().length === 1 && h.PaulineVoiceMode.getState().phase === 'listening');
 
-  // seg0 court (800 ms), seg1 long (3600 ms), seg2 très long (5000 ms, lent dans worker)
+  // seg0 court (800 ms), seg1 compatible plafond 800 ms (39 ids), seg2 très long (3800 ms, lent dans worker)
   let seg2StartedSchedulingCheck = null;
   h.setReplySpec({
     reply:
@@ -852,8 +872,8 @@ test('3. Réponse multi-segments (4 segments) : aucun 3e segment (seg2) ne retar
     emotion: 'joie',
   });
   h.setSegmentPlans([
-    { rawPcmMs: 850, onnxInferenceMs: 660, phonemeCount: 20, wallDelayMs: 5 },
-    { rawPcmMs: 3600, onnxInferenceMs: 2800, phonemeCount: 120, wallDelayMs: 10 },
+    { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: 21, wallDelayMs: 5 },
+    { rawPcmMs: 1650, onnxInferenceMs: 1300, phonemeCount: 39, wallDelayMs: 15 },
     {
       rawPcmMs: 3800,
       onnxInferenceMs: 2950,
@@ -879,12 +899,12 @@ test('3. Réponse multi-segments (4 segments) : aucun 3e segment (seg2) ne retar
   );
   // Tous les 4 segments ont bien été synthétisés et lus normalement
   assert.equal(lastRun.segments.map((s) => s.idx).join(','), '0,1,2,3');
-  assert.equal(lastRun.seg1OnnxMs, 2800);
+  assert.equal(lastRun.seg1OnnxMs, 1300);
 
   const lastTrace = h.getVoiceDelayTraces()[h.getVoiceDelayTraces().length - 1];
   assert.equal(lastTrace.status, 'completed');
   assert.equal(lastTrace.piper.prebufferedChunks, 2);
-  assert.equal(lastTrace.piper.seg1OnnxMs, 2800);
+  assert.equal(lastTrace.piper.seg1OnnxMs, 1300);
   h.PaulineVoiceMode.close();
 });
 
@@ -908,24 +928,35 @@ test('4 & 5. Décision directe : seg0 suffisant => démarrage immédiat ; seg0 c
   assert.equal(decisionLong.shouldWait, false);
   assert.equal(decisionLong.reason, 'immediate_seg0_sufficient');
 
-  // Cas seg0 trop court (800 ms effectif) suivi de seg1 > 2x plus long
+  // Cas seg0 court (800 ms effectif, 25 ids) suivi de seg1 modéré dans le plafond (46 ids => déficit ~440 ms <= 800 ms)
+  const idsWithinCap = [new Array(25).fill(1), new Array(46).fill(1), new Array(150).fill(1)];
   const decisionShort = h.evalDecision(
     [{ onnxInferenceMs: 620, rawPcmMs: 920, trimmedNominalMs: 800, effectivePlaybackMs: 800 }],
     segs,
-    ids,
+    idsWithinCap,
     'fr_FR-siwis-low'
   );
   assert.equal(decisionShort.shouldWait, true);
   assert.equal(decisionShort.reason, 'wait_seg1');
 
+  // Cas seg0 court suivi d'un seg1 dont le déficit dépasse le plafond de 800 ms => démarrage immédiat
+  const decisionExceedsCap = h.evalDecision(
+    [{ onnxInferenceMs: 620, rawPcmMs: 920, trimmedNominalMs: 800, effectivePlaybackMs: 800 }],
+    segs,
+    ids,
+    'fr_FR-siwis-low'
+  );
+  assert.equal(decisionExceedsCap.shouldWait, false);
+  assert.equal(decisionExceedsCap.reason, 'immediate_deficit_exceeds_cap');
+
   // Même si seg2 est énorme, à k=2 on ne doit JAMAIS attendre seg2
   const decisionAtLimit = h.evalDecision(
     [
       { onnxInferenceMs: 620, rawPcmMs: 920, trimmedNominalMs: 800, effectivePlaybackMs: 800 },
-      { onnxInferenceMs: 2400, rawPcmMs: 3200, trimmedNominalMs: 3000, effectivePlaybackMs: 3000 },
+      { onnxInferenceMs: 1280, rawPcmMs: 1650, trimmedNominalMs: 1550, effectivePlaybackMs: 1550 },
     ],
     segs,
-    ids,
+    idsWithinCap,
     'fr_FR-siwis-low',
     'wait_seg1'
   );
@@ -989,17 +1020,17 @@ test('8. Annulation de l’appel pendant le préchargement (attente seg1) : arr�
   const sourcesBefore = h.scheduledSources.length;
   h.setReplySpec({
     reply:
-      'Coucou ! Attends que je termine ma grande histoire très longue qui va déclencher le préchargement du segment suivant.',
+      'Coucou ! Je repensais justement à notre dernière grande promenade au bord de la mer sous le soleil couchant.',
     emotion: 'joie',
   });
   h.setSegmentPlans([
-    { rawPcmMs: 750, onnxInferenceMs: 580, phonemeCount: 18, wallDelayMs: 8 },
-    { rawPcmMs: 4200, onnxInferenceMs: 3200, phonemeCount: 150, wallDelayMs: 150 },
+    { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: 21, wallDelayMs: 8 },
+    { rawPcmMs: 1650, onnxInferenceMs: 1300, phonemeCount: 39, wallDelayMs: 220 },
   ]);
 
   const resolvedBefore = h.workerResolvedEvents.length;
   const turnPromise = h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Dis-moi tout');
-  // Attendre que seg0 du NOUVEAU tour soit résolu et que le worker soit en plein calcul de seg1 (dans le préchargement)
+  // Attendre que seg0 du NOUVEAU tour soit résolu et que le worker soit en plein calcul de seg1 (dans l'attente bornée)
   await waitUntil(() =>
     h.workerResolvedEvents.slice(resolvedBefore).some((e) => e.segIdx === 0)
   );
@@ -1012,7 +1043,7 @@ test('8. Annulation de l’appel pendant le préchargement (attente seg1) : arr�
   // Raccrocher pendant l'attente de seg1
   h.getEl('voice-hangup-btn').click();
   await turnPromise;
-  await flushTime(180);
+  await flushTime(240);
 
   assert.equal(h.PaulineVoiceMode.getState().isOpen, false);
   assert.equal(
@@ -1039,8 +1070,8 @@ test('9. Erreur de synthèse d’un segment pendant le préchargement : repli pr
     emotion: 'joie',
   });
   h.setSegmentPlans([
-    { rawPcmMs: 750, onnxInferenceMs: 580, phonemeCount: 18, wallDelayMs: 5 },
-    { rawPcmMs: 4200, phonemeCount: 150, wallDelayMs: 10, failWithError: '[Inférence Tensor] Erreur simulée seg1' },
+    { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: 21, wallDelayMs: 5 },
+    { rawPcmMs: 1650, phonemeCount: 39, wallDelayMs: 15, failWithError: '[Inférence Tensor] Erreur simulée seg1' },
   ]);
 
   await h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Test erreur seg1');
