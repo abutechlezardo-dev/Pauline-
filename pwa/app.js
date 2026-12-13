@@ -226,6 +226,7 @@
     })(),
     isSending: false,
     isFlushingPending: false,
+    chatRenderPendingAfterVoiceCall: false,
     activeTurnId: 0,
     pendingExtractionPromise: null,
     isListening: false,
@@ -707,6 +708,11 @@
   }
 
   function renderMessages() {
+    if (isVoiceCallActive()) {
+      state.chatRenderPendingAfterVoiceCall = true;
+      return;
+    }
+    state.chatRenderPendingAfterVoiceCall = false;
     els.chatMessages.innerHTML = '';
 
     if (state.messages.length === 0 && !state.isSending) {
@@ -4929,6 +4935,12 @@
     );
   }
 
+  function flushDeferredChatRenderAfterVoiceCall() {
+    if (!isVoiceCallActive() && state.chatRenderPendingAfterVoiceCall) {
+      renderMessages();
+    }
+  }
+
   async function flushPendingMessagesIfPossible() {
     if (!window.PaulineLife || !state.paulineLife) return;
     if (state.isSending || state.isFlushingPending) return;
@@ -6402,7 +6414,10 @@
               : null;
           return speakText(replyText, { ...(opts || {}), ignoreVoiceToggle: true, voiceTrace });
         },
-        stopSpeaking: () => stopSpeaking(),
+        stopSpeaking: () => {
+          stopSpeaking();
+          flushDeferredChatRenderAfterVoiceCall();
+        },
         isSpeaking: () => state.isSpeaking,
         stopDictation: () => {
           if (state.isListening) {
