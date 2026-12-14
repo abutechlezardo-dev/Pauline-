@@ -661,6 +661,22 @@
     return new Date(Date.now());
   }
 
+  const LIFE_PARIS_PARTS_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Europe/Paris',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+    hourCycle: 'h23',
+  });
+  const LIFE_PARIS_WEEKDAY_FORMATTER = new Intl.DateTimeFormat('fr-FR', {
+    weekday: 'long',
+    timeZone: 'Europe/Paris',
+  });
+
   function getParisParts(nowInput) {
     const safeDate = toSafeDate(nowInput);
     const ctx = getContextHelper();
@@ -668,37 +684,31 @@
       return ctx.getParisParts(safeDate);
     }
     const date = safeDate;
-    const parts = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Europe/Paris',
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-      hourCycle: 'h23',
-    }).formatToParts(date);
+    const parts = LIFE_PARIS_PARTS_FORMATTER.formatToParts(date);
 
-    const getNum = (type, fallback) => {
-      const found = parts.find((p) => p.type === type);
-      const n = Number(found && found.value);
-      return Number.isFinite(n) ? n : fallback;
-    };
+    let year = date.getUTCFullYear();
+    let month = date.getUTCMonth() + 1;
+    let day = date.getUTCDate();
+    let hour = 0;
+    let minute = 0;
+    let second = 0;
 
-    const year = getNum('year', date.getUTCFullYear());
-    const month = getNum('month', date.getUTCMonth() + 1);
-    const day = getNum('day', date.getUTCDate());
-    const hour = getNum('hour', 0) % 24;
-    const minute = getNum('minute', 0);
-    const second = getNum('second', 0);
+    for (let i = 0; i < parts.length; i += 1) {
+      const p = parts[i];
+      const n = Number(p.value);
+      if (!Number.isFinite(n)) continue;
+      if (p.type === 'year') year = n;
+      else if (p.type === 'month') month = n;
+      else if (p.type === 'day') day = n;
+      else if (p.type === 'hour') hour = n % 24;
+      else if (p.type === 'minute') minute = n;
+      else if (p.type === 'second') second = n;
+    }
+
     const pad2 = (n) => String(n).padStart(2, '0');
     const isoDate = year + '-' + pad2(month) + '-' + pad2(day);
     const timeStr = pad2(hour) + ':' + pad2(minute);
-    const weekday = new Intl.DateTimeFormat('fr-FR', {
-      weekday: 'long',
-      timeZone: 'Europe/Paris',
-    }).format(date);
+    const weekday = LIFE_PARIS_WEEKDAY_FORMATTER.format(date);
 
     return { year, month, day, hour, minute, second, isoDate, timeStr, weekday };
   }
@@ -4236,13 +4246,25 @@
 
   function formatLifeStateForPrompt(lifeStateInput, weather, nowInput, options = {}) {
     const isVoiceMode = Boolean(options && options.voiceMode);
-    const synced = syncLifeState(lifeStateInput, {
-      now: nowInput,
-      weather,
-      events: options.events,
-    });
-    const life = synced.lifeState;
     const nowMs = resolveNowMs(nowInput);
+    const canSkipSync = Boolean(
+      options &&
+        options.skipSync === true &&
+        lifeStateInput &&
+        typeof lifeStateInput === 'object' &&
+        lifeStateInput.availability &&
+        Number(lifeStateInput.availability.updatedAtMs) === nowMs &&
+        lifeStateInput.dateIso &&
+        lifeStateInput.lastSyncedDateIso === lifeStateInput.dateIso
+    );
+    const synced = canSkipSync
+      ? { lifeState: lifeStateInput }
+      : syncLifeState(lifeStateInput, {
+          now: nowMs,
+          weather,
+          events: options.events,
+        });
+    const life = synced.lifeState;
     const p = getParisParts(nowMs);
     const avail = life.availability;
     const todayMissions = (life.missions || []).filter((m) => m.dateIso === p.isoDate);

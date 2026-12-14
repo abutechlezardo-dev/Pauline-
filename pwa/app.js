@@ -229,6 +229,7 @@
     chatRenderPendingAfterVoiceCall: false,
     activeTurnId: 0,
     pendingExtractionPromise: null,
+    pendingWeatherRefreshPromise: null,
     isListening: false,
     isSpeaking: false,
     activeSpeedTest: false,
@@ -600,19 +601,87 @@
     };
   }
 
-  function formatMsgClockParis(msgOrTs) {
-    if (window.PaulineContext && typeof window.PaulineContext.formatMessageClockParis === 'function') {
-      return window.PaulineContext.formatMessageClockParis(msgOrTs);
-    }
-    const ms = resolveMsgEpochMs(msgOrTs);
-    if (ms === null) return '';
+  const APP_PARIS_HM_FORMATTER = (() => {
     try {
       return new Intl.DateTimeFormat('fr-FR', {
         timeZone: 'Europe/Paris',
         hour: '2-digit',
         minute: '2-digit',
         hourCycle: 'h23',
-      }).format(new Date(ms));
+      });
+    } catch {
+      return null;
+    }
+  })();
+
+  const APP_PARIS_ISO_FORMATTER = (() => {
+    try {
+      return new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Europe/Paris',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      });
+    } catch {
+      return null;
+    }
+  })();
+
+  const APP_PARIS_WEEKDAY_FORMATTER = (() => {
+    try {
+      return new Intl.DateTimeFormat('fr-FR', {
+        weekday: 'long',
+        timeZone: 'Europe/Paris',
+      });
+    } catch {
+      return null;
+    }
+  })();
+
+  const APP_PARIS_DAY_NUM_FORMATTER = (() => {
+    try {
+      return new Intl.DateTimeFormat('fr-FR', {
+        day: 'numeric',
+        timeZone: 'Europe/Paris',
+      });
+    } catch {
+      return null;
+    }
+  })();
+
+  const APP_PARIS_MONTH_LONG_FORMATTER = (() => {
+    try {
+      return new Intl.DateTimeFormat('fr-FR', {
+        month: 'long',
+        timeZone: 'Europe/Paris',
+      });
+    } catch {
+      return null;
+    }
+  })();
+
+  const APP_PARIS_HMS_FORMATTER = (() => {
+    try {
+      return new Intl.DateTimeFormat('fr-FR', {
+        timeZone: 'Europe/Paris',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hourCycle: 'h23',
+      });
+    } catch {
+      return null;
+    }
+  })();
+
+  function formatMsgClockParis(msgOrTs) {
+    if (window.PaulineContext && typeof window.PaulineContext.formatMessageClockParis === 'function') {
+      return window.PaulineContext.formatMessageClockParis(msgOrTs);
+    }
+    const ms = resolveMsgEpochMs(msgOrTs);
+    if (ms === null || !APP_PARIS_HM_FORMATTER) return '';
+    try {
+      return APP_PARIS_HM_FORMATTER.format(new Date(ms));
     } catch {
       return '';
     }
@@ -625,12 +694,7 @@
       if (window.PaulineContext && typeof window.PaulineContext.getParisParts === 'function') {
         return window.PaulineContext.getParisParts(new Date(ms)).isoDate;
       }
-      return new Intl.DateTimeFormat('en-CA', {
-        timeZone: 'Europe/Paris',
-        year: 'numeric',
-        month: '2-digit',
-        day: '2-digit',
-      }).format(new Date(ms));
+      return APP_PARIS_ISO_FORMATTER ? APP_PARIS_ISO_FORMATTER.format(new Date(ms)) : '';
     } catch {
       return '';
     }
@@ -645,20 +709,9 @@
     try {
       const d = new Date(ms);
       if (Number.isNaN(d.getTime())) return '';
-      const weekday = new Intl.DateTimeFormat('fr-FR', {
-        weekday: 'long',
-        timeZone: 'Europe/Paris',
-      }).format(d);
-      const dayNum = Number(
-        new Intl.DateTimeFormat('fr-FR', {
-          day: 'numeric',
-          timeZone: 'Europe/Paris',
-        }).format(d)
-      );
-      const monthLong = new Intl.DateTimeFormat('fr-FR', {
-        month: 'long',
-        timeZone: 'Europe/Paris',
-      }).format(d);
+      const weekday = APP_PARIS_WEEKDAY_FORMATTER ? APP_PARIS_WEEKDAY_FORMATTER.format(d) : '';
+      const dayNum = APP_PARIS_DAY_NUM_FORMATTER ? Number(APP_PARIS_DAY_NUM_FORMATTER.format(d)) : d.getUTCDate();
+      const monthLong = APP_PARIS_MONTH_LONG_FORMATTER ? APP_PARIS_MONTH_LONG_FORMATTER.format(d) : '';
       const capWeekday = weekday ? weekday.charAt(0).toUpperCase() + weekday.slice(1) : '';
       const dayLabel = dayNum === 1 ? '1er' : String(dayNum);
       return [capWeekday, dayLabel, monthLong].filter(Boolean).join(' ');
@@ -3010,14 +3063,9 @@
   }
 
   function formatVoiceDelayTimeLabel(nowDate) {
+    if (!APP_PARIS_HMS_FORMATTER) return '';
     try {
-      return new Intl.DateTimeFormat('fr-FR', {
-        timeZone: 'Europe/Paris',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hourCycle: 'h23',
-      }).format(nowDate);
+      return APP_PARIS_HMS_FORMATTER.format(nowDate);
     } catch {
       return '';
     }
@@ -3095,7 +3143,16 @@
         hadPendingExtraction: false,
         pendingExtractionWaitMs: null,
         weatherWaitMs: null,
+        weatherMode: null,
+        lifeSyncMs: null,
+        buildPayloadMs: null,
+        memorySelectionMs: null,
+        dateFormattingMs: null,
         prepSyncMs: null,
+      },
+      postGemini: {
+        postT4PreparationMs: null,
+        extractionPromptBuildMs: null,
       },
       piper: {
         voiceId: activeSpec.id,
@@ -3251,6 +3308,7 @@
     const m = trace.milestones || {};
     const d = trace.durations || {};
     const pg = trace.preGemini || {};
+    const postG = trace.postGemini || {};
     const p = trace.piper || {};
     const a = trace.audio || {};
     const statusText =
@@ -3285,9 +3343,11 @@
       `  T1  (STT final)           : ${fmtRelativeFromT0(trace, m.t1PerfMs, 'null (indisponible)')} [${trace.t1Source}] | T1-T0 = ${fmtMsOrNull(d.t1MinusT0Ms, 'null')}`,
       `  T2a (envoi tour vocal)    : ${fmtRelativeFromT0(trace, m.t2aPerfMs)} | T2a-T1 = ${fmtMsOrNull(d.t2aMinusT1Ms, 'null')}`,
       `  T2b (début fetch Gemini)  : ${fmtRelativeFromT0(trace, m.t2bPerfMs)} | T2b-T2a = ${fmtMsOrNull(d.t2bMinusT2aMs, 'null')}`,
-      `      └─ attentes pré-Gemini: pendingExt=${fmtMsOrNull(pg.pendingExtractionWaitMs, 'null')} (${pg.hadPendingExtraction ? 'active' : 'aucune'}) | météo=${fmtMsOrNull(pg.weatherWaitMs, 'null')} | prepSync=${fmtMsOrNull(pg.prepSyncMs, 'null')}`,
+      `      └─ attentes pré-Gemini: pendingExt=${fmtMsOrNull(pg.pendingExtractionWaitMs, 'null')} (${pg.hadPendingExtraction ? 'active' : 'aucune'}) | météo=${fmtMsOrNull(pg.weatherWaitMs, 'null')} (${pg.weatherMode || 'n/a'}) | prepSync=${fmtMsOrNull(pg.prepSyncMs, 'null')}`,
+      `      └─ détail prépa: buildPayload=${fmtMsOrNull(pg.buildPayloadMs, 'null')} | lifeSync=${fmtMsOrNull(pg.lifeSyncMs, 'null')} | memSelect=${fmtMsOrNull(pg.memorySelectionMs, 'null')} | dateFmt=${fmtMsOrNull(pg.dateFormattingMs, 'null')}`,
       `  T3  (1er token Gemini)    : null (${trace.t3UnavailableReason})`,
       `  T4  (réponse complète)    : ${fmtRelativeFromT0(trace, m.t4PerfMs)} | T4-T2b = ${fmtMsOrNull(d.t4MinusT2bMs, 'null')}`,
+      `      └─ post-T4: postT4Prep=${fmtMsOrNull(postG.postT4PreparationMs, 'null')} | extPromptBuild=${fmtMsOrNull(postG.extractionPromptBuildMs, 'null')}`,
       `  T5a (début phonémisation) : ${fmtRelativeFromT0(trace, m.t5aPerfMs, piperNullMsg)} | T5a-T4 = ${fmtMsOrNull(d.t5aMinusT4Ms, 'null')}`,
       `  T5b (fin phoném. seg 0)   : ${fmtRelativeFromT0(trace, m.t5bPerfMs, piperNullMsg)}${t5bHint} | T5b-T5a = ${fmtMsOrNull(d.t5bMinusT5aMs, 'null')}`,
       `      └─ workerEnsure=${fmtMsOrNull(p.workerEnsureMs, 'null')} | phonBatch=${fmtMsOrNull(p.phonemizeBatchTotalMs, 'null')} | phonSeg0=${fmtMsOrNull(p.seg0PhonemizeMs, 'null')} | segs=${p.segmentCount || 0}`,
@@ -3794,18 +3854,7 @@
     let diagRecorded = false;
     const nowDate = new Date();
     const activeSpec = getActivePiperVoiceSpec();
-    let diagTimeLabel = '';
-    try {
-      diagTimeLabel = new Intl.DateTimeFormat('fr-FR', {
-        timeZone: 'Europe/Paris',
-        hour: '2-digit',
-        minute: '2-digit',
-        second: '2-digit',
-        hourCycle: 'h23',
-      }).format(nowDate);
-    } catch {
-      diagTimeLabel = '';
-    }
+    const diagTimeLabel = formatVoiceDelayTimeLabel(nowDate);
     const diagRun = {
       runId,
       voiceId: activeSpec.id,
@@ -4933,12 +4982,55 @@
     }
     if (!window.PaulineContext) return state.weather;
 
-    const weatherPromise = window.PaulineContext.ensureFreshWeather(
-      state.weather,
-      options
-    );
+    let weatherPromise = !options.force && state.pendingWeatherRefreshPromise
+      ? state.pendingWeatherRefreshPromise
+      : null;
 
-    let result;
+    if (!weatherPromise) {
+      const requestSnapshotFetchedAt = Number(
+        state.weather && state.weather.fetchedAt ? state.weather.fetchedAt : 0
+      );
+      const task = (async () => {
+        const result = await window.PaulineContext.ensureFreshWeather(
+          state.weather,
+          options
+        );
+        const { weather, refreshed } = result || {};
+        const currentFetchedAt = Number(
+          state.weather && state.weather.fetchedAt ? state.weather.fetchedAt : 0
+        );
+        const nextFetchedAt = Number(weather && weather.fetchedAt ? weather.fetchedAt : 0);
+        if (
+          refreshed &&
+          weather &&
+          weather.current &&
+          Number.isFinite(nextFetchedAt) &&
+          nextFetchedAt > 0 &&
+          nextFetchedAt >= Math.max(requestSnapshotFetchedAt, currentFetchedAt)
+        ) {
+          state.weather = weather;
+          saveJson(STORAGE_KEYS.weather, weather);
+          if (!options.skipLifeSync) {
+            syncPaulineLifeAndNotify({
+              suppressNotification: Boolean(options.suppressNotification),
+              skipFlushPending: Boolean(options.skipFlushPending),
+            });
+          }
+        } else if (!state.weather && weather && weather.current) {
+          state.weather = weather;
+        }
+        return state.weather;
+      })()
+        .catch(() => state.weather)
+        .finally(() => {
+          if (state.pendingWeatherRefreshPromise === task) {
+            state.pendingWeatherRefreshPromise = null;
+          }
+        });
+      state.pendingWeatherRefreshPromise = task;
+      weatherPromise = task;
+    }
+
     if (signal) {
       let onAbort = null;
       const abortPromise = new Promise((_, reject) => {
@@ -4946,7 +5038,7 @@
         signal.addEventListener('abort', onAbort, { once: true });
       });
       try {
-        result = await Promise.race([weatherPromise, abortPromise]);
+        await Promise.race([weatherPromise, abortPromise]);
       } finally {
         if (onAbort) {
           signal.removeEventListener('abort', onAbort);
@@ -4955,22 +5047,35 @@
       if (signal.aborted) {
         throw createTurnAbortError();
       }
-    } else {
-      result = await weatherPromise;
+      return state.weather;
     }
 
-    const { weather, refreshed } = result || {};
-    state.weather = weather;
-    if (refreshed && weather) {
-      saveJson(STORAGE_KEYS.weather, weather);
-      if (!options.skipLifeSync) {
-        syncPaulineLifeAndNotify({
-          suppressNotification: Boolean(options.suppressNotification),
-          skipFlushPending: Boolean(options.skipFlushPending),
-        });
-      }
+    return weatherPromise;
+  }
+
+  function triggerBackgroundWeatherRefresh(options = {}) {
+    if (!window.PaulineContext) return 'unavailable';
+    const maxAgeMs =
+      Number(options.maxAgeMs) > 0
+        ? Number(options.maxAgeMs)
+        : Number(window.PaulineContext.WEATHER_REFRESH_INTERVAL_MS) || 60 * 60 * 1000;
+    const w = state.weather;
+    const isFresh = Boolean(
+      w && w.current && Number(w.fetchedAt) > 0 && Date.now() - Number(w.fetchedAt) < maxAgeMs
+    );
+    if (isFresh && !options.force) {
+      return 'cached';
     }
-    return state.weather;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return 'offline';
+    }
+    void refreshWeatherIfNeeded({
+      timeoutMs: Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 3000,
+      skipLifeSync: options.skipLifeSync !== false,
+      suppressNotification: options.suppressNotification !== false,
+      skipFlushPending: options.skipFlushPending !== false,
+    });
+    return 'background_refresh';
   }
 
   // ---- Pauline Daily Life, Availability & Notifications ----
@@ -5425,6 +5530,8 @@
         paulineLife: state.paulineLife,
         now: new Date(exchangeNowMs),
         voiceMode: Boolean(timeContext.voiceMode),
+        lifeAlreadySynced: Boolean(timeContext.lifeAlreadySynced),
+        _perf: timeContext._perf || null,
       });
     }
 
@@ -5545,11 +5652,28 @@
     userMessage,
     paulineReply,
     exchangeNowMs = Date.now(),
-    priorMessagesSnapshot = null
+    priorMessagesSnapshot = null,
+    options = {}
   ) {
+    const previousExtractionTask = state.pendingExtractionPromise;
+    const voiceTrace = options && options.voiceTrace ? options.voiceTrace : null;
+    const deferPromptBuild = Boolean(options && options.deferPromptBuild);
+
     const task = (async () => {
       try {
+        if (deferPromptBuild) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        }
+        if (previousExtractionTask) {
+          try {
+            await previousExtractionTask;
+          } catch {
+            // Poursuite séquentielle sans bloquer les extractions suivantes
+          }
+        }
+
         if (window.PaulineContext) {
+          const extPerfStart = getHighResNowMs();
           const prompt = window.PaulineContext.buildExtractionPrompt({
             userMessage,
             paulineReply,
@@ -5561,6 +5685,12 @@
               : state.messages.slice(-6),
             now: new Date(exchangeNowMs),
           });
+          const extPromptMs = Number(Math.max(0, getHighResNowMs() - extPerfStart).toFixed(1));
+          if (voiceTrace && voiceTrace.postGemini) {
+            voiceTrace.postGemini.extractionPromptBuildMs = extPromptMs;
+            renderVoiceDelayDiagUI();
+          }
+
           const raw = await callGemini(prompt, true);
           if (!raw) return;
           const parsed = window.PaulineContext.parseGeminiJsonSafe(raw);
@@ -5585,41 +5715,47 @@
           return;
         }
 
-      const existingSummary =
-        state.memories.length === 0
-          ? 'Aucun souvenir existant.'
-          : state.memories
-              .slice(0, 30)
-              .map((m) => '- ' + m.title + ': ' + m.detail)
-              .join('\n');
+        const extPerfStart = getHighResNowMs();
+        const existingSummary =
+          state.memories.length === 0
+            ? 'Aucun souvenir existant.'
+            : state.memories
+                .slice(0, 30)
+                .map((m) => '- ' + m.title + ': ' + m.detail)
+                .join('\n');
 
-      const prompt = [
-        "Analyse cet échange entre l'utilisateur (le fiancé) et Pauline.",
-        'Réponds strictement en JSON : {"shouldSave": boolean, "title": string, "detail": string}.',
-        '',
-        'Souvenirs existants :',
-        existingSummary,
-        '',
-        'Message utilisateur : ' + JSON.stringify(userMessage),
-        'Réponse de Pauline : ' + JSON.stringify(paulineReply),
-      ].join('\n');
+        const prompt = [
+          "Analyse cet échange entre l'utilisateur (le fiancé) et Pauline.",
+          'Réponds strictement en JSON : {"shouldSave": boolean, "title": string, "detail": string}.',
+          '',
+          'Souvenirs existants :',
+          existingSummary,
+          '',
+          'Message utilisateur : ' + JSON.stringify(userMessage),
+          'Réponse de Pauline : ' + JSON.stringify(paulineReply),
+        ].join('\n');
+        const extPromptMs = Number(Math.max(0, getHighResNowMs() - extPerfStart).toFixed(1));
+        if (voiceTrace && voiceTrace.postGemini) {
+          voiceTrace.postGemini.extractionPromptBuildMs = extPromptMs;
+          renderVoiceDelayDiagUI();
+        }
 
-      const raw = await callGemini(prompt, true);
-      if (!raw) return;
-      const parsed = JSON.parse(raw);
-      if (parsed && parsed.shouldSave && parsed.title && parsed.detail) {
-        const newMemory = {
-          id: createId(),
-          title: String(parsed.title).trim().slice(0, 120),
-          detail: String(parsed.detail).trim().slice(0, 1000),
-          source: 'auto',
-          createdAt: Date.now(),
-        };
-        state.memories.unshift(newMemory);
-        saveJson(STORAGE_KEYS.memories, state.memories);
-        renderMemories();
-        showMemoryNotice(newMemory.title);
-      }
+        const raw = await callGemini(prompt, true);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.shouldSave && parsed.title && parsed.detail) {
+          const newMemory = {
+            id: createId(),
+            title: String(parsed.title).trim().slice(0, 120),
+            detail: String(parsed.detail).trim().slice(0, 1000),
+            source: 'auto',
+            createdAt: Date.now(),
+          };
+          state.memories.unshift(newMemory);
+          saveJson(STORAGE_KEYS.memories, state.memories);
+          renderMemories();
+          showMemoryNotice(newMemory.title);
+        }
       } catch {
         // Ne bloque pas la discussion si l'extraction échoue
       } finally {
@@ -5742,24 +5878,32 @@
 
     try {
       if (state.pendingExtractionPromise) {
-        const pendingStartPerfMs = voiceTrace ? getHighResNowMs() : 0;
-        if (voiceTrace) {
-          voiceTrace.preGemini.hadPendingExtraction = true;
-        }
-        try {
-          await Promise.race([
-            state.pendingExtractionPromise,
-            new Promise((resolve) => setTimeout(resolve, 1500)),
-          ]);
-        } finally {
+        if (options && options.voiceMode) {
+          // Appel vocal : ne pas bloquer avant Gemini ; maybeExtractMemory sérialise en FIFO après la réponse
           if (voiceTrace) {
-            voiceTrace.preGemini.pendingExtractionWaitMs = Number(
-              (getHighResNowMs() - pendingStartPerfMs).toFixed(1)
-            );
+            voiceTrace.preGemini.hadPendingExtraction = true;
+            voiceTrace.preGemini.pendingExtractionWaitMs = 0;
           }
-        }
-        if (isTurnStale()) {
-          throw createTurnAbortError();
+        } else {
+          const pendingStartPerfMs = voiceTrace ? getHighResNowMs() : 0;
+          if (voiceTrace) {
+            voiceTrace.preGemini.hadPendingExtraction = true;
+          }
+          try {
+            await Promise.race([
+              state.pendingExtractionPromise,
+              new Promise((resolve) => setTimeout(resolve, 1500)),
+            ]);
+          } finally {
+            if (voiceTrace) {
+              voiceTrace.preGemini.pendingExtractionWaitMs = Number(
+                (getHighResNowMs() - pendingStartPerfMs).toFixed(1)
+              );
+            }
+          }
+          if (isTurnStale()) {
+            throw createTurnAbortError();
+          }
         }
       } else if (voiceTrace) {
         voiceTrace.preGemini.hadPendingExtraction = false;
@@ -5767,28 +5911,54 @@
       }
 
       const weatherStartPerfMs = voiceTrace ? getHighResNowMs() : 0;
-      try {
-        await refreshWeatherIfNeeded({ timeoutMs: 3000, signal, skipLifeSync: true });
-      } finally {
-        if (voiceTrace) {
-          voiceTrace.preGemini.weatherWaitMs = Number(
-            (getHighResNowMs() - weatherStartPerfMs).toFixed(1)
-          );
-        }
+      const weatherMode = triggerBackgroundWeatherRefresh({
+        timeoutMs: 3000,
+        skipLifeSync: true,
+        suppressNotification: true,
+        skipFlushPending: true,
+      });
+      if (voiceTrace) {
+        voiceTrace.preGemini.weatherWaitMs = Number(
+          (getHighResNowMs() - weatherStartPerfMs).toFixed(1)
+        );
+        voiceTrace.preGemini.weatherMode = weatherMode;
       }
       if (isTurnStale()) {
         throw createTurnAbortError();
       }
 
       runLocalEventSync();
-      syncPaulineLifeAndNotify({ now: exchangeNow, skipFlushPending: true });
 
+      const lifeSyncStartPerfMs = voiceTrace ? getHighResNowMs() : 0;
+      syncPaulineLifeAndNotify({ now: exchangeNow, skipFlushPending: true });
+      const lifeSyncElapsedMs = voiceTrace
+        ? Math.max(0, getHighResNowMs() - lifeSyncStartPerfMs)
+        : 0;
+
+      const perfCollector = voiceTrace
+        ? { dateFormattingMs: 0, memorySelectionMs: 0, lifeFormatMs: 0 }
+        : null;
+      const buildPayloadStartPerfMs = voiceTrace ? getHighResNowMs() : 0;
       const chatPayload = buildPaulineChatPayload(cleanText, {
         messages: priorMessages,
         previousExchangeAt,
         nowMs: exchangeNow,
         voiceMode: Boolean(options.voiceMode),
+        lifeAlreadySynced: true,
+        _perf: perfCollector,
       });
+      if (voiceTrace) {
+        voiceTrace.preGemini.buildPayloadMs = Number(
+          Math.max(0, getHighResNowMs() - buildPayloadStartPerfMs).toFixed(1)
+        );
+        voiceTrace.preGemini.lifeSyncMs = Number(lifeSyncElapsedMs.toFixed(1));
+        voiceTrace.preGemini.memorySelectionMs = Number(
+          (perfCollector.memorySelectionMs || 0).toFixed(1)
+        );
+        voiceTrace.preGemini.dateFormattingMs = Number(
+          (perfCollector.dateFormattingMs || 0).toFixed(1)
+        );
+      }
 
       const rawReply = await callGemini(chatPayload, window.PaulineContext ? 'chat' : false, {
         signal,
@@ -5862,7 +6032,15 @@
         interruptedTexts.length > 0
           ? Array.from(new Set([...interruptedTexts, cleanText].filter(Boolean))).join('\n')
           : cleanText;
-      maybeExtractMemory(extractionUserText, parsedReply.reply, exchangeNow, priorMessages.slice(-6));
+      maybeExtractMemory(extractionUserText, parsedReply.reply, exchangeNow, priorMessages.slice(-6), {
+        deferPromptBuild: true,
+        voiceTrace,
+      });
+      if (voiceTrace && voiceTrace.postGemini && typeof voiceTrace.milestones.t4PerfMs === 'number') {
+        voiceTrace.postGemini.postT4PreparationMs = Number(
+          Math.max(0, getHighResNowMs() - voiceTrace.milestones.t4PerfMs).toFixed(1)
+        );
+      }
       return {
         reply: parsedReply.reply,
         emotion: parsedReply.emotion,
@@ -5943,12 +6121,17 @@
         }
       }
 
-      await refreshWeatherIfNeeded({ timeoutMs: 2500, signal, skipLifeSync: true });
+      triggerBackgroundWeatherRefresh({
+        timeoutMs: 2500,
+        skipLifeSync: true,
+        suppressNotification: true,
+        skipFlushPending: true,
+      });
       if (isStale()) {
         throw createTurnAbortError();
       }
 
-      syncPaulineLifeAndNotify({ skipFlushPending: true });
+      syncPaulineLifeAndNotify({ now: exchangeNow, skipFlushPending: true });
       const callAvail = getEffectiveAvailability();
       if (!callAvail.canCall) {
         throw new Error(getCallBlockedMessage(callAvail));
@@ -5966,6 +6149,7 @@
               memoryUsage: state.memoryUsage,
               paulineLife: state.paulineLife,
               now: new Date(exchangeNow),
+              lifeAlreadySynced: true,
             })
           : buildPaulinePrompt(
               'Ton compagnon vient de lancer un appel vocal. Décroche spontanément en commençant par « Allô ? ».',

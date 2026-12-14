@@ -186,6 +186,10 @@
       .trim();
   }
 
+  const NORMALIZED_ASSOCIATION_GROUPS = ASSOCIATION_GROUPS.map((group) =>
+    group.map((term) => normalizeText(term))
+  );
+
   function extractKeywords(text) {
     const norm = normalizeText(text);
     if (!norm) return [];
@@ -250,71 +254,112 @@
     return 'nuit';
   }
 
+  const PARIS_PARTS_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+    timeZone: PARIS_TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+    hourCycle: 'h23',
+  });
+  const PARIS_WEEKDAY_LONG_FORMATTER = new Intl.DateTimeFormat('fr-FR', {
+    weekday: 'long',
+    timeZone: PARIS_TIME_ZONE,
+  });
+  const PARIS_WEEKDAY_SHORT_FORMATTER = new Intl.DateTimeFormat('fr-FR', {
+    weekday: 'short',
+    timeZone: PARIS_TIME_ZONE,
+  });
+  const PARIS_MONTH_LONG_FORMATTER = new Intl.DateTimeFormat('fr-FR', {
+    month: 'long',
+    timeZone: PARIS_TIME_ZONE,
+  });
+  const PARIS_FULL_DATE_FORMATTER = new Intl.DateTimeFormat('fr-FR', {
+    weekday: 'long',
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+    timeZone: PARIS_TIME_ZONE,
+  });
+
+  let activePerfCollector = null;
+
+  function getPerfNowMs() {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  function withPerfCollector(perfObj, fn) {
+    if (!perfObj || typeof perfObj !== 'object') {
+      return fn();
+    }
+    const prev = activePerfCollector;
+    activePerfCollector = perfObj;
+    try {
+      return fn();
+    } finally {
+      activePerfCollector = prev;
+    }
+  }
+
   function getParisParts(dateInput) {
-    const date = toSafeDate(dateInput);
-    const parts = new Intl.DateTimeFormat('en-GB', {
-      timeZone: PARIS_TIME_ZONE,
-      year: 'numeric',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      second: '2-digit',
-      hour12: false,
-      hourCycle: 'h23',
-    }).formatToParts(date);
+    const perfStart = activePerfCollector ? getPerfNowMs() : 0;
+    try {
+      const date = toSafeDate(dateInput);
+      const parts = PARIS_PARTS_FORMATTER.formatToParts(date);
 
-    const getNum = (type, fallback) => {
-      const found = parts.find((p) => p.type === type);
-      const n = Number(found && found.value);
-      return Number.isFinite(n) ? n : fallback;
-    };
+      let year = date.getUTCFullYear();
+      let month = date.getUTCMonth() + 1;
+      let day = date.getUTCDate();
+      let hour = 0;
+      let minute = 0;
+      let second = 0;
 
-    const year = getNum('year', date.getUTCFullYear());
-    const month = getNum('month', date.getUTCMonth() + 1);
-    const day = getNum('day', date.getUTCDate());
-    const hour = getNum('hour', 0) % 24;
-    const minute = getNum('minute', 0);
-    const second = getNum('second', 0);
+      for (let i = 0; i < parts.length; i += 1) {
+        const p = parts[i];
+        const n = Number(p.value);
+        if (!Number.isFinite(n)) continue;
+        if (p.type === 'year') year = n;
+        else if (p.type === 'month') month = n;
+        else if (p.type === 'day') day = n;
+        else if (p.type === 'hour') hour = n % 24;
+        else if (p.type === 'minute') minute = n;
+        else if (p.type === 'second') second = n;
+      }
 
-    const pad2 = (n) => String(n).padStart(2, '0');
-    const isoDate = year + '-' + pad2(month) + '-' + pad2(day);
-    const timeStr = pad2(hour) + ':' + pad2(minute);
+      const pad2 = (n) => String(n).padStart(2, '0');
+      const isoDate = year + '-' + pad2(month) + '-' + pad2(day);
+      const timeStr = pad2(hour) + ':' + pad2(minute);
 
-    const weekday = new Intl.DateTimeFormat('fr-FR', {
-      weekday: 'long',
-      timeZone: PARIS_TIME_ZONE,
-    }).format(date);
-    const weekdayShort = new Intl.DateTimeFormat('fr-FR', {
-      weekday: 'short',
-      timeZone: PARIS_TIME_ZONE,
-    }).format(date);
-    const monthLong = new Intl.DateTimeFormat('fr-FR', {
-      month: 'long',
-      timeZone: PARIS_TIME_ZONE,
-    }).format(date);
-    const fullDate = new Intl.DateTimeFormat('fr-FR', {
-      weekday: 'long',
-      day: 'numeric',
-      month: 'long',
-      year: 'numeric',
-      timeZone: PARIS_TIME_ZONE,
-    }).format(date);
+      const weekday = PARIS_WEEKDAY_LONG_FORMATTER.format(date);
+      const weekdayShort = PARIS_WEEKDAY_SHORT_FORMATTER.format(date);
+      const monthLong = PARIS_MONTH_LONG_FORMATTER.format(date);
+      const fullDate = PARIS_FULL_DATE_FORMATTER.format(date);
 
-    return {
-      year,
-      month,
-      day,
-      hour,
-      minute,
-      second,
-      isoDate,
-      timeStr,
-      weekday,
-      weekdayShort,
-      monthLong,
-      fullDate,
-    };
+      return {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        isoDate,
+        timeStr,
+        weekday,
+        weekdayShort,
+        monthLong,
+        fullDate,
+      };
+    } finally {
+      if (activePerfCollector) {
+        activePerfCollector.dateFormattingMs =
+          (activePerfCollector.dateFormattingMs || 0) + (getPerfNowMs() - perfStart);
+      }
+    }
   }
 
   function getParisUtcOffsetMinutes(dateInput) {
@@ -805,13 +850,18 @@
 
   function computeAssociationGroupsHit(keywords) {
     const groupsHit = new Set();
-    for (let g = 0; g < ASSOCIATION_GROUPS.length; g += 1) {
-      const group = ASSOCIATION_GROUPS[g];
-      for (let i = 0; i < keywords.length; i += 1) {
+    for (let g = 0; g < NORMALIZED_ASSOCIATION_GROUPS.length; g += 1) {
+      const group = NORMALIZED_ASSOCIATION_GROUPS[g];
+      let matched = false;
+      for (let i = 0; i < keywords.length && !matched; i += 1) {
         const kw = keywords[i];
-        if (group.some((term) => normalizeText(term).includes(kw) || kw.includes(normalizeText(term)))) {
-          groupsHit.add(g);
-          break;
+        for (let t = 0; t < group.length; t += 1) {
+          const normTerm = group[t];
+          if (normTerm.includes(kw) || kw.includes(normTerm)) {
+            groupsHit.add(g);
+            matched = true;
+            break;
+          }
         }
       }
     }
@@ -2603,6 +2653,7 @@
     const lastMessageAt = resolveLastSubstantialExchangeMs(messages, previousExchangeAt);
     const clock = getRealtimeClockContext(lastMessageAt, now);
 
+    const memPerfStart = activePerfCollector ? getPerfNowMs() : 0;
     const { associative, recentGeneral } = selectRelevantMemories(
       userMessage,
       messages,
@@ -2610,6 +2661,10 @@
       memoryUsage,
       clock.nowMs
     );
+    if (activePerfCollector) {
+      activePerfCollector.memorySelectionMs =
+        (activePerfCollector.memorySelectionMs || 0) + (getPerfNowMs() - memPerfStart);
+    }
 
     const associativeBlock =
       associative.length === 0
@@ -2641,14 +2696,21 @@
     const eventsBlock = formatEventsForPrompt(events, clock, messages);
     const weatherBlock = formatWeatherForPrompt(weather, clock.nowMs);
     const lifeHelper = typeof window !== 'undefined' && window.PaulineLife ? window.PaulineLife : null;
+    const lifePerfStart = activePerfCollector ? getPerfNowMs() : 0;
     const lifeBlock =
       lifeHelper && paulineLife
         ? lifeHelper.formatLifeStateForPrompt(paulineLife, weather, clock.nowMs, {
             voiceMode: isVoiceMode,
             userMessage,
             recentMessages: messages,
+            events,
+            skipSync: Boolean(params && params.lifeAlreadySynced),
           })
         : null;
+    if (activePerfCollector) {
+      activePerfCollector.lifeFormatMs =
+        (activePerfCollector.lifeFormatMs || 0) + (getPerfNowMs() - lifePerfStart);
+    }
     const lastEmotion = getLastPaulineEmotion(messages);
     const timeMoodGuidance = buildTimeOfDayMoodGuidance(clock);
     const timelineBlock = formatChronologicalTimelineForPrompt(messages, userMessage, clock);
@@ -2886,10 +2948,10 @@
   }
 
   function buildPaulineGeminiPayload(params) {
-    return {
+    return withPerfCollector(params && params._perf, () => ({
       systemInstruction: buildPaulineSystemInstruction(params),
       contents: buildPaulineConversationContents(params),
-    };
+    }));
   }
 
   function ensureAlloGreetingPrefix(rawReply) {
@@ -2941,7 +3003,7 @@
       elapsedNote +
       '] (Ton compagnon vient d’appuyer pour t’appeler de vive voix. Tu décroches le téléphone maintenant : commence naturellement par « Allô ? » selon ton humeur, le moment de la journée et votre histoire.)';
 
-    return {
+    return withPerfCollector(params && params._perf, () => ({
       systemInstruction: buildPaulineSystemInstruction({
         ...(params || {}),
         userMessage: '',
@@ -2954,7 +3016,7 @@
         voiceMode: true,
         voiceGreeting: true,
       }),
-    };
+    }));
   }
 
   function buildPaulinePrompt(params) {
@@ -3013,16 +3075,17 @@
   }
 
   function buildExtractionPrompt(params) {
-    const {
-      userMessage,
-      paulineReply,
-      existingMemories,
-      existingEvents,
-      recentMessages,
-      paulineLife,
-      now,
-    } = params;
-    const clock = getRealtimeClockContext(null, now);
+    return withPerfCollector(params && params._perf, () => {
+      const {
+        userMessage,
+        paulineReply,
+        existingMemories,
+        existingEvents,
+        recentMessages,
+        paulineLife,
+        now,
+      } = params;
+      const clock = getRealtimeClockContext(null, now);
 
     const windowMemories = Array.isArray(existingMemories) ? existingMemories.slice(0, 35) : [];
     const ONE_DAY_MS = 24 * 3600 * 1000;
@@ -3297,6 +3360,7 @@
     ]
       .filter((l) => l !== '')
       .join('\n');
+    });
   }
 
   function parseGeminiJsonSafe(rawText) {
