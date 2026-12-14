@@ -1133,12 +1133,170 @@
     const INTERJECTION_MAX_CHARS = 26;
     const AFTER_SHORT_MAX_CHARS = 84;
 
+    const FIRST_SEG_SHORT_MAX_CHARS = 26;
+    const FIRST_SEG_MERGE_MAX_CHARS = 75;
+    const FIRST_SEG_CLAUSE_PREFERRED_CHARS = 70;
+    const FIRST_SEG_CLAUSE_MAX_CHARS = 75;
+    const SECOND_SEG_MERGE_MAX_CHARS = 85;
+    const SECOND_SEG_CLAUSE_PREFERRED_CHARS = 85;
+    const SECOND_SEG_CLAUSE_MAX_CHARS = 90;
+    const MIN_NATURAL_SPLIT_PREFIX_CHARS = 26;
+    const MIN_NATURAL_SPLIT_TAIL_CHARS = 16;
+
+    const NATURAL_CLAUSE_BOUNDARIES = [
+      ', mais ',
+      ', alors ',
+      ', parce que ',
+      ', donc ',
+      ', puis ',
+      ', et ',
+      ' ; ',
+      ' : ',
+      ': ',
+      ', ',
+    ];
+
+    const findNaturalClauseCut = (text, maxChars) => {
+      if (!text || text.length <= maxChars) return -1;
+      const windowSlice = text.slice(0, maxChars);
+
+      for (let k = 0; k < NATURAL_CLAUSE_BOUNDARIES.length; k += 1) {
+        const hint = NATURAL_CLAUSE_BOUNDARIES[k];
+        let searchFrom = windowSlice.length;
+        while (searchFrom >= 0) {
+          const idx = windowSlice.lastIndexOf(hint, searchFrom);
+          if (idx < 0) break;
+          const cut = hint === ' ; ' || hint === ' : ' ? idx + 2 : idx + 1;
+          if (cut >= MIN_NATURAL_SPLIT_PREFIX_CHARS) {
+            const tailLen = text.slice(cut).trim().length;
+            if (tailLen >= MIN_NATURAL_SPLIT_TAIL_CHARS) {
+              return cut;
+            }
+          }
+          searchFrom = idx - 1;
+        }
+      }
+      return -1;
+    };
+
+    const takeNextClausePart = (remainingText, defaultMaxChars, slotIndex, currentSentenceKind) => {
+      if (slotIndex === 0) {
+        if (remainingText.length <= FIRST_SEG_CLAUSE_MAX_CHARS) {
+          return { part: remainingText, rest: '', isFinal: true };
+        }
+        let cut = findNaturalClauseCut(remainingText, FIRST_SEG_CLAUSE_PREFERRED_CHARS);
+        if (cut < 0) {
+          cut = findNaturalClauseCut(remainingText, FIRST_SEG_CLAUSE_MAX_CHARS);
+        }
+        if (cut > 0) {
+          const part = remainingText.slice(0, cut).trim();
+          const rest = remainingText.slice(cut).trim();
+          if (part && rest) {
+            return { part, rest, isFinal: false };
+          }
+        }
+        if (remainingText.length <= defaultMaxChars) {
+          return { part: remainingText, rest: '', isFinal: true };
+        }
+        const fallbackParts = splitClauseAtNaturalBoundary(remainingText, defaultMaxChars).filter((c) =>
+          /[\p{L}\p{N}]/u.test(c)
+        );
+        if (fallbackParts.length > 1) {
+          return {
+            part: fallbackParts[0],
+            rest: fallbackParts.slice(1).join(' ').trim(),
+            isFinal: false,
+          };
+        }
+        return { part: remainingText, rest: '', isFinal: true };
+      }
+
+      if (slotIndex === 1) {
+        const seg0 = merged[0];
+        if (
+          seg0 &&
+          seg0.text.length <= FIRST_SEG_SHORT_MAX_CHARS &&
+          !seg0.isSplitFragment &&
+          seg0.kind !== 'ellipsis' &&
+          currentSentenceKind !== 'ellipsis' &&
+          seg0.mergedCount < 3
+        ) {
+          const roomInSeg0 = FIRST_SEG_MERGE_MAX_CHARS - seg0.text.length - 1;
+          if (roomInSeg0 >= MIN_NATURAL_SPLIT_PREFIX_CHARS && remainingText.length > roomInSeg0) {
+            const openerClauseCut = findNaturalClauseCut(remainingText, roomInSeg0);
+            if (openerClauseCut > 0) {
+              const part = remainingText.slice(0, openerClauseCut).trim();
+              const rest = remainingText.slice(openerClauseCut).trim();
+              if (part && rest) {
+                return { part, rest, isFinal: false };
+              }
+            }
+          }
+        }
+        if (remainingText.length <= SECOND_SEG_CLAUSE_MAX_CHARS) {
+          return { part: remainingText, rest: '', isFinal: true };
+        }
+        let cut = findNaturalClauseCut(remainingText, SECOND_SEG_CLAUSE_PREFERRED_CHARS);
+        if (cut < 0) {
+          cut = findNaturalClauseCut(remainingText, SECOND_SEG_CLAUSE_MAX_CHARS);
+        }
+        if (cut > 0) {
+          const part = remainingText.slice(0, cut).trim();
+          const rest = remainingText.slice(cut).trim();
+          if (part && rest) {
+            return { part, rest, isFinal: false };
+          }
+        }
+        if (remainingText.length <= defaultMaxChars) {
+          return { part: remainingText, rest: '', isFinal: true };
+        }
+        const fallbackParts = splitClauseAtNaturalBoundary(remainingText, defaultMaxChars).filter((c) =>
+          /[\p{L}\p{N}]/u.test(c)
+        );
+        if (fallbackParts.length > 1) {
+          return {
+            part: fallbackParts[0],
+            rest: fallbackParts.slice(1).join(' ').trim(),
+            isFinal: false,
+          };
+        }
+        return { part: remainingText, rest: '', isFinal: true };
+      }
+
+      const tailParts = splitClauseAtNaturalBoundary(remainingText, defaultMaxChars).filter((c) =>
+        /[\p{L}\p{N}]/u.test(c)
+      );
+      if (tailParts.length === 0) {
+        return { part: '', rest: '', isFinal: true };
+      }
+      if (tailParts.length === 1) {
+        return { part: tailParts[0], rest: '', isFinal: true };
+      }
+      return {
+        part: tailParts[0],
+        rest: tailParts.slice(1).join(' ').trim(),
+        isFinal: false,
+      };
+    };
+
+    const merged = [];
+
     const canShortMerge = (prevSeg, nextText, nextKind, nextIsSplitFragment) => {
-      if (!prevSeg || prevSeg.text.length > SHORT_SEGMENT_MAX_CHARS) return false;
+      if (!prevSeg) return false;
+      const isSeg0 = merged.length === 1 && prevSeg === merged[0];
+      const isSeg1 = merged.length === 2 && prevSeg === merged[1];
+      const shortMaxChars = isSeg0 ? FIRST_SEG_SHORT_MAX_CHARS : SHORT_SEGMENT_MAX_CHARS;
+      const mergeMaxChars = isSeg0
+        ? FIRST_SEG_MERGE_MAX_CHARS
+        : isSeg1
+          ? SECOND_SEG_MERGE_MAX_CHARS
+          : SHORT_MERGE_MAX_CHARS;
+
+      if (prevSeg.text.length > shortMaxChars) return false;
       if (prevSeg.isSplitFragment || prevSeg.kind === 'ellipsis' || nextKind === 'ellipsis') {
         return false;
       }
-      if (prevSeg.text.length + 1 + nextText.length > SHORT_MERGE_MAX_CHARS) {
+      if (prevSeg.text.length + 1 + nextText.length > mergeMaxChars) {
         return false;
       }
       if (nextIsSplitFragment && prevSeg.text.length > INTERJECTION_MAX_CHARS) {
@@ -1157,12 +1315,15 @@
       return true;
     };
 
-    const merged = [];
     for (let i = 0; i < rawSentences.length; i += 1) {
       const sentence = rawSentences[i];
       const sentenceKind = detectSentenceKind(sentence);
       const prev = merged.length > 0 ? merged[merged.length - 1] : null;
-      const prevIsShort = Boolean(prev && prev.text.length <= SHORT_SEGMENT_MAX_CHARS);
+      const prevShortLimit =
+        merged.length === 1 && prev === merged[0]
+          ? FIRST_SEG_SHORT_MAX_CHARS
+          : SHORT_SEGMENT_MAX_CHARS;
+      const prevIsShort = Boolean(prev && prev.text.length <= prevShortLimit);
 
       if (canShortMerge(prev, sentence, sentenceKind, false)) {
         prev.text = prev.text + ' ' + sentence;
@@ -1175,16 +1336,22 @@
 
       // Keep questions intact longer unless immediately following an unmerged short segment
       const defaultMaxClauseChars = sentenceKind === 'question' ? 185 : 160;
-      const maxClauseChars = prevIsShort
-        ? Math.min(defaultMaxClauseChars, AFTER_SHORT_MAX_CHARS)
-        : defaultMaxClauseChars;
-      const splitParts = splitClauseAtNaturalBoundary(sentence, maxClauseChars).filter((c) =>
-        /[\p{L}\p{N}]/u.test(c)
-      );
+      const maxClauseChars =
+        prevIsShort && merged.length >= 2
+          ? Math.min(defaultMaxClauseChars, AFTER_SHORT_MAX_CHARS)
+          : defaultMaxClauseChars;
 
-      for (let j = 0; j < splitParts.length; j += 1) {
-        const partText = splitParts[j];
-        const isFinalPartOfSentence = j === splitParts.length - 1;
+      let remainingSentence = sentence;
+      while (remainingSentence) {
+        const slotIndex = merged.length;
+        const chunk = takeNextClausePart(remainingSentence, maxClauseChars, slotIndex, sentenceKind);
+        const partText = chunk.part;
+        remainingSentence = chunk.rest;
+        if (!partText || !/[\p{L}\p{N}]/u.test(partText)) {
+          continue;
+        }
+
+        const isFinalPartOfSentence = chunk.isFinal || !remainingSentence;
         const partKind = isFinalPartOfSentence ? sentenceKind : 'clause';
         const isSplitFragment = !isFinalPartOfSentence;
         const curPrev = merged.length > 0 ? merged[merged.length - 1] : null;
@@ -1200,11 +1367,16 @@
         }
 
         const isFirstSegment = merged.length === 1;
-        const maxStatementMergeChars =
-          curPrev && curPrev.afterShortUnmerged
-            ? AFTER_SHORT_MAX_CHARS
-            : isFirstSegment
-              ? 90
+        const isSecondSegment = merged.length === 2;
+        const maxStatementMergeChars = isFirstSegment
+          ? FIRST_SEG_MERGE_MAX_CHARS
+          : isSecondSegment
+            ? Math.min(
+                SECOND_SEG_MERGE_MAX_CHARS,
+                curPrev && curPrev.afterShortUnmerged ? AFTER_SHORT_MAX_CHARS : SECOND_SEG_MERGE_MAX_CHARS
+              )
+            : curPrev && curPrev.afterShortUnmerged
+              ? AFTER_SHORT_MAX_CHARS
               : 160;
         const canStatementMerge =
           curPrev &&
@@ -1224,7 +1396,11 @@
             kind: partKind,
             mergedCount: 1,
             isSplitFragment,
-            afterShortUnmerged: Boolean(curPrev && curPrev.text.length <= SHORT_SEGMENT_MAX_CHARS),
+            afterShortUnmerged: Boolean(
+              curPrev &&
+                curPrev.text.length <=
+                  (merged.length === 1 ? FIRST_SEG_SHORT_MAX_CHARS : SHORT_SEGMENT_MAX_CHARS)
+            ),
             hasExpressivePunct: partKind === 'question' || partKind === 'exclamation',
           });
         }

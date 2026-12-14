@@ -383,6 +383,7 @@ function createTimeoutPrebufferHarness(options = {}) {
   const workerResolvedEvents = [];
   const workerCancelledRuns = new Set();
   const workerSeqByRun = new Map();
+  const phonemizeBatchRuns = [];
   const browserSpokenTexts = [];
 
   class MockPiperWorker {
@@ -449,6 +450,11 @@ function createTimeoutPrebufferHarness(options = {}) {
           phonemeCount: phonemeIdsPerChunk[idx].length,
         }));
         workerSeqByRun.set(payload.runId, 0);
+        phonemizeBatchRuns.push({
+          runId: payload.runId,
+          chunks: chunks.slice(),
+          phonemeCounts: phonemeIdsPerChunk.map((ids) => ids.length),
+        });
         queueMicrotask(() => {
           this.onmessage &&
             this.onmessage({
@@ -744,6 +750,7 @@ function createTimeoutPrebufferHarness(options = {}) {
     getEl,
     scheduledSources,
     workerResolvedEvents,
+    phonemizeBatchRuns,
     browserSpokenTexts,
     getActiveTimersCount: () => activeTimeoutEntries.size,
     getActiveTimerDelays: () => Array.from(activeTimeoutEntries.values()).map((e) => e.delay),
@@ -1215,7 +1222,7 @@ test('8. Réponse à un seul segment : démarrage immédiat sans timer ni attent
   }
 });
 
-test('9. Réponse multi-segments (4 segments) avec timeout sur seg1 : tous les segments sont lus dans l’ordre (0,1,2,3)', async () => {
+test('9. Réponse multi-segments (5 segments après Phase 4) avec timeout sur seg1 : tous les segments sont lus dans l’ordre (0,1,2,3,4)', async () => {
   const h = createTimeoutPrebufferHarness({
     segmentPlans: [{ rawPcmMs: 900, onnxInferenceMs: 600, wallDelayMs: 3 }],
   });
@@ -1230,24 +1237,65 @@ test('9. Réponse multi-segments (4 segments) avec timeout sur seg1 : tous les s
         'Oui ! Je suis vraiment super contente de te retrouver enfin à la maison ce soir. Au bureau toute mon équipe a couru partout pour terminer ce grand dossier urgent. Ensuite je suis passée prendre de superbes fraises bien sucrées chez le primeur du quartier. Tu veux qu’on prépare un délicieux dessert tous les deux devant notre série ?',
       emotion: 'joie',
     });
-    // seg0 ("Oui !") est court ; seg1 estimé modéré (33 ids) mais réel > 800 ms => timeout -> lecture seg0 puis seg1,2,3 dans l'ordre
+    // Après Phase 4 (FIRST_SEG_MERGE_MAX_CHARS = 75), "Oui !" (4 car.) ne fusionne plus avec
+    // "Je suis vraiment super contente..." (74 car., total 79 > 75) -> 5 segments (0..4).
+    // seg0 ("Oui!") est court ; seg1 estimé modéré (39 ids) mais réel > 800 ms => timeout -> lecture seg0 puis seg1..seg4 dans l'ordre.
+    const expectedPhonemeCounts = [21, 39, 70, 80, 65];
     h.setSegmentPlans([
-      { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: 21, wallDelayMs: 5 },
-      { rawPcmMs: 1650, onnxInferenceMs: 1350, phonemeCount: 39, wallDelayMs: 920 },
-      { rawPcmMs: 2400, onnxInferenceMs: 1850, phonemeCount: 70, wallDelayMs: 10 },
-      { rawPcmMs: 2100, onnxInferenceMs: 1600, phonemeCount: 65, wallDelayMs: 10 },
+      { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: expectedPhonemeCounts[0], wallDelayMs: 5 },
+      { rawPcmMs: 1650, onnxInferenceMs: 1350, phonemeCount: expectedPhonemeCounts[1], wallDelayMs: 920 },
+      { rawPcmMs: 2400, onnxInferenceMs: 1850, phonemeCount: expectedPhonemeCounts[2], wallDelayMs: 10 },
+      { rawPcmMs: 2600, onnxInferenceMs: 2000, phonemeCount: expectedPhonemeCounts[3], wallDelayMs: 10 },
+      { rawPcmMs: 2100, onnxInferenceMs: 1600, phonemeCount: expectedPhonemeCounts[4], wallDelayMs: 10 },
     ]);
 
     await h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Raconte tout !');
     await waitUntil(() => h.getDiagRuns().length >= 2);
 
     const lastRun = h.getDiagRuns()[h.getDiagRuns().length - 1];
-    assert.equal(lastRun.segments.length, 4);
-    assert.equal(lastRun.segments.map((s) => s.idx).join(','), '0,1,2,3');
+    const lastBatch = h.phonemizeBatchRuns[h.phonemizeBatchRuns.length - 1];
+    assert.ok(lastBatch && lastBatch.chunks);
+    const batchChunks = Array.from(lastBatch.chunks);
+    assert.equal(batchChunks.length, 5, 'La segmentation Phase 4 produit 5 segments distincts');
+    assert.deepEqual(batchChunks, [
+      'Oui!',
+      'Je suis vraiment super contente de te retrouver enfin à la maison ce soir.',
+      'Au bureau toute mon équipe a couru partout pour terminer ce grand dossier urgent.',
+      'Ensuite je suis passée prendre de superbes fraises bien sucrées chez le primeur du quartier.',
+      'Tu veux qu’on prépare un délicieux dessert tous les deux devant notre série?',
+    ]);
+    assert.ok(
+      batchChunks.every((c) => typeof c === 'string' && c.trim().length > 0 && /[\p{L}\p{N}]/u.test(c)),
+      'Aucun segment vide ne doit être transmis au worker Piper'
+    );
+    assert.deepEqual(Array.from(lastBatch.phonemeCounts), expectedPhonemeCounts);
+
+    assert.equal(lastRun.segments.length, 5);
+    assert.equal(lastRun.segments.map((s) => s.idx).join(','), '0,1,2,3,4');
+    assert.deepEqual(
+      Array.from(lastRun.segments.map((s) => s.chars)),
+      batchChunks.map((c) => c.length)
+    );
+    assert.deepEqual(
+      Array.from(lastRun.segments.map((s) => s.phonemeCount)),
+      expectedPhonemeCounts
+    );
+    assert.deepEqual(
+      Array.from(lastRun.segments.map((s) => s.kind)),
+      ['exclamation', 'statement', 'statement', 'statement', 'question']
+    );
+
     assert.equal(lastRun.prebufferedChunks, 1);
     assert.equal(lastRun.prebufferTimedOut, true);
     assert.equal(lastRun.prebufferDecisionReason, 'wait_seg1_timeout');
-    assert.equal(h.scheduledSources.length - sourcesBefore, 4);
+    assert.ok(lastRun.prebufferWaitMs >= 770 && lastRun.prebufferWaitMs <= 920);
+    assert.ok(lastRun.seg1RemainingAfterPrebufferMs >= 100);
+    assert.equal(h.scheduledSources.length - sourcesBefore, 5);
+
+    const lastTrace = h.getVoiceDelayTraces()[h.getVoiceDelayTraces().length - 1];
+    assert.equal(lastTrace.status, 'completed');
+    assert.equal(lastTrace.piper.prebufferTimedOut, true);
+    assert.equal(lastTrace.piper.prebufferDecisionReason, 'wait_seg1_timeout');
     h.PaulineVoiceMode.close();
   } finally {
     h.destroy();

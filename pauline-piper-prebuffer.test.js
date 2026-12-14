@@ -350,6 +350,7 @@ function createPiperPrebufferHarness(options = {}) {
   let workerQueue = Promise.resolve();
   const workerResolvedEvents = [];
   const workerCancelledRuns = new Set();
+  const phonemizeBatchRuns = [];
   const browserSpokenTexts = [];
 
   class MockPiperWorker {
@@ -417,6 +418,11 @@ function createPiperPrebufferHarness(options = {}) {
         }));
         // Reset per-synth counter for this runId
         workerSeqByRun.set(payload.runId, 0);
+        phonemizeBatchRuns.push({
+          runId: payload.runId,
+          chunks: chunks.slice(),
+          phonemeCounts: phonemeIdsPerChunk.map((ids) => ids.length),
+        });
         queueMicrotask(() => {
           this.onmessage &&
             this.onmessage({
@@ -712,6 +718,7 @@ function createPiperPrebufferHarness(options = {}) {
     chatMessagesEl,
     scheduledSources,
     workerResolvedEvents,
+    phonemizeBatchRuns,
     browserSpokenTexts,
     consoleInfoLogs,
     getChatDomRebuildCount: () => chatDomRebuildCount,
@@ -856,7 +863,7 @@ test('2. Réponse de deux segments : démarrage immédiat si seg0 couvre seg1, o
   h.PaulineVoiceMode.close();
 });
 
-test('3. Réponse multi-segments (4 segments) : aucun 3e segment (seg2) ne retarde le démarrage et tous les segments sont lus', async () => {
+test('3. Réponse multi-segments (5 segments après Phase 4) : aucun 3e segment (seg2) ne retarde le démarrage et tous les segments sont lus', async () => {
   const h = createPiperPrebufferHarness({
     segmentPlans: [{ rawPcmMs: 900, onnxInferenceMs: 600, wallDelayMs: 3 }],
   });
@@ -864,41 +871,79 @@ test('3. Réponse multi-segments (4 segments) : aucun 3e segment (seg2) ne retar
   assert.equal(h.PaulineVoiceMode.open(), true);
   await waitUntil(() => h.getStoredMessages().length === 1 && h.PaulineVoiceMode.getState().phase === 'listening');
 
+  // Après Phase 4 (FIRST_SEG_MERGE_MAX_CHARS = 75), l'ouverture "Coucou mon cœur !" (16 car.) ne fusionne plus
+  // avec la phrase suivante (74 car., total 91 > 75), produisant 5 segments cohérents au lieu de 4.
   // seg0 court (800 ms), seg1 compatible plafond 800 ms (39 ids), seg2 très long (3800 ms, lent dans worker)
   let seg2StartedSchedulingCheck = null;
+  const replyText =
+    'Coucou mon cœur ! Je suis vraiment super contente de te retrouver enfin à la maison ce soir. Au bureau toute mon équipe a couru partout pour terminer ce grand dossier urgent. Ensuite je suis passée prendre de superbes fraises bien sucrées chez le primeur du quartier. Tu veux qu’on prépare un délicieux dessert tous les deux devant notre série ?';
   h.setReplySpec({
-    reply:
-      'Coucou mon cœur ! Je suis vraiment super contente de te retrouver enfin à la maison ce soir. Au bureau toute mon équipe a couru partout pour terminer ce grand dossier urgent. Ensuite je suis passée prendre de superbes fraises bien sucrées chez le primeur du quartier. Tu veux qu’on prépare un délicieux dessert tous les deux devant notre série ?',
+    reply: replyText,
     emotion: 'joie',
   });
+  const expectedPhonemeCounts = [21, 39, 130, 80, 68];
   h.setSegmentPlans([
-    { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: 21, wallDelayMs: 5 },
-    { rawPcmMs: 1650, onnxInferenceMs: 1300, phonemeCount: 39, wallDelayMs: 15 },
+    { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: expectedPhonemeCounts[0], wallDelayMs: 5 },
+    { rawPcmMs: 1650, onnxInferenceMs: 1300, phonemeCount: expectedPhonemeCounts[1], wallDelayMs: 15 },
     {
       rawPcmMs: 3800,
       onnxInferenceMs: 2950,
-      phonemeCount: 130,
+      phonemeCount: expectedPhonemeCounts[2],
       wallDelayMs: 65,
       onResolved: ({ scheduledSourcesCount }) => {
         seg2StartedSchedulingCheck = scheduledSourcesCount;
       },
     },
-    { rawPcmMs: 2400, onnxInferenceMs: 1850, phonemeCount: 80, wallDelayMs: 10 },
+    { rawPcmMs: 2400, onnxInferenceMs: 1850, phonemeCount: expectedPhonemeCounts[3], wallDelayMs: 10 },
+    { rawPcmMs: 2100, onnxInferenceMs: 1600, phonemeCount: expectedPhonemeCounts[4], wallDelayMs: 10 },
   ]);
 
+  const sourcesBefore = h.scheduledSources.length;
   await h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Raconte-moi ta journée !');
   await waitUntil(() => h.getDiagRuns().length >= 2);
 
   const lastRun = h.getDiagRuns()[h.getDiagRuns().length - 1];
-  assert.equal(lastRun.segments.length, 4);
+  const lastBatch = h.phonemizeBatchRuns[h.phonemizeBatchRuns.length - 1];
+  assert.ok(lastBatch && lastBatch.chunks);
+  const batchChunks = Array.from(lastBatch.chunks);
+  assert.equal(batchChunks.length, 5, 'La segmentation Phase 4 produit 5 segments distincts');
+  assert.deepEqual(batchChunks, [
+    'Coucou mon cœur!',
+    'Je suis vraiment super contente de te retrouver enfin à la maison ce soir.',
+    'Au bureau toute mon équipe a couru partout pour terminer ce grand dossier urgent.',
+    'Ensuite je suis passée prendre de superbes fraises bien sucrées chez le primeur du quartier.',
+    'Tu veux qu’on prépare un délicieux dessert tous les deux devant notre série?',
+  ]);
+  assert.ok(
+    batchChunks.every((c) => typeof c === 'string' && c.trim().length > 0 && /[\p{L}\p{N}]/u.test(c)),
+    'Aucun segment vide ne doit être transmis au worker Piper'
+  );
+  assert.deepEqual(Array.from(lastBatch.phonemeCounts), expectedPhonemeCounts);
+
+  assert.equal(lastRun.segments.length, 5);
+  assert.equal(lastRun.segments.map((s) => s.idx).join(','), '0,1,2,3,4');
+  assert.deepEqual(
+    Array.from(lastRun.segments.map((s) => s.chars)),
+    batchChunks.map((c) => c.length),
+    'Les longueurs enregistrées pour le préchargement doivent correspondre exactement aux chunks segmentés'
+  );
+  assert.deepEqual(
+    Array.from(lastRun.segments.map((s) => s.phonemeCount)),
+    expectedPhonemeCounts,
+    'Les comptages de phonèmes doivent correspondre à chaque segment dans l’ordre'
+  );
+  assert.deepEqual(
+    Array.from(lastRun.segments.map((s) => s.kind)),
+    ['exclamation', 'statement', 'statement', 'statement', 'question']
+  );
+  assert.equal(h.scheduledSources.length - sourcesBefore, 5, 'Les 5 segments doivent être planifiés sur Web Audio');
+
   assert.equal(lastRun.prebufferedChunks, 2, 'Le préchargement est strictement plafonné à 2 segments');
   assert.equal(lastRun.prebufferDecisionReason, 'wait_seg1_limit_reached');
   assert.ok(
     seg2StartedSchedulingCheck >= 2,
     'Les segments 0 et 1 doivent déjà être planifiés sur Web Audio AVANT la fin de seg2'
   );
-  // Tous les 4 segments ont bien été synthétisés et lus normalement
-  assert.equal(lastRun.segments.map((s) => s.idx).join(','), '0,1,2,3');
   assert.equal(lastRun.seg1OnnxMs, 1300);
 
   const lastTrace = h.getVoiceDelayTraces()[h.getVoiceDelayTraces().length - 1];
