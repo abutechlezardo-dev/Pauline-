@@ -798,7 +798,7 @@ test('1. T0 et T1 provenant de la même instance produisent une mesure valide et
   assert.equal(tr.sttRestartCountSinceT0, 0);
   assert.equal(tr.hadSpeechStartBeforeT1, true);
   assert.equal(tr.durations.t1MinusT0Ms, 180);
-  assert.equal(tr.durations.t2aMinusT1Ms, 1250);
+  assert.equal(tr.durations.t2aMinusT1Ms, 950);
   assert.ok(typeof tr.milestones.t2aPerfMs === 'number');
   assert.ok(typeof tr.milestones.t4PerfMs === 'number');
   assert.ok(typeof tr.milestones.t7PerfMs === 'number');
@@ -941,7 +941,7 @@ test('5. Interruption de Pauline pendant une reconnaissance (barge-in) nettoie r
   await h.advanceTime(80);
   rec1.onresult(makeSpeechResultEvent([{ transcript: 'Raconte-moi.', isFinal: true }]));
   // Avancer jusqu'au passage en phase speaking + >400ms (fenêtre echo barge-in), tout en restant pendant les 600ms audio
-  await h.advanceTime(1250);
+  await h.advanceTime(970);
   for (let i = 0; i < 50 && h.PaulineVoiceMode.getState().phase !== 'speaking'; i += 1) {
     await h.advanceTime(20);
   }
@@ -1196,7 +1196,7 @@ test('11. Absence de double envoi et préservation exacte des temporisateurs com
   await h.advanceTime(2500);
   assert.equal(h.getGeminiChatCalls().length, 1);
   assert.equal(h.getTraces().length, 1);
-  assert.equal(h.getTraces()[0].durations.t2aMinusT1Ms, 1650);
+  assert.equal(h.getTraces()[0].durations.t2aMinusT1Ms, 1300);
 
   h.PaulineVoiceMode.close();
 });

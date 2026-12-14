@@ -29,6 +29,9 @@
 
   const HESITATION_SUFFIX_RE =
     /(?:[,…]|\.\.\.|(?:\b(?:et|mais|donc|alors|puis|car|ou|si|quand|comme|enfin|euh|ben|voila|attends|parce que|du coup|tu vois)))$/i;
+  const HESITATION_INLINE_RE = /\b(?:euh|hum|hmm)\b/i;
+  const PURE_HESITATION_RE = /^(?:euh|hum|hmm)[.!?…,\s]*$/i;
+  const ELLIPSIS_SUFFIX_RE = /(?:\.\.\.|…)$/;
   const TERMINAL_PUNCT_RE = /[.!?]$/;
 
   function splitNormalizedWords(text) {
@@ -53,7 +56,7 @@
     return h >>> 0;
   }
 
-  function computeSilenceDelayMs(transcript) {
+  function computeSilenceDelayMs(transcript, options = {}) {
     const clean = String(transcript || '').replace(/\s+/g, ' ').trim();
     if (!clean) return 1800;
 
@@ -63,20 +66,51 @@
       .replace(/[\u0300-\u036f]/g, '')
       .trim();
 
-    if (HESITATION_SUFFIX_RE.test(normalizedTail)) {
+    const hasEllipsis = ELLIPSIS_SUFFIX_RE.test(normalizedTail);
+    const hasTerminalPunct = !hasEllipsis && TERMINAL_PUNCT_RE.test(clean);
+
+    if (
+      HESITATION_SUFFIX_RE.test(normalizedTail) ||
+      PURE_HESITATION_RE.test(normalizedTail) ||
+      (!hasTerminalPunct && HESITATION_INLINE_RE.test(normalizedTail))
+    ) {
       return 2250;
     }
 
     const words = splitNormalizedWords(clean);
-    if (words.length <= 2 && !TERMINAL_PUNCT_RE.test(clean)) {
+    if (words.length === 0) {
+      return 1800;
+    }
+
+    if (words.length <= 2 && !hasTerminalPunct) {
       return 2050;
     }
 
-    if (TERMINAL_PUNCT_RE.test(clean)) {
-      return 1250;
+    const isFinal =
+      options && typeof options === 'object' && typeof options.isFinal === 'boolean'
+        ? options.isFinal
+        : null;
+
+    if (isFinal === null) {
+      if (hasTerminalPunct) {
+        return 1250;
+      }
+      return 1650;
     }
 
-    return 1650;
+    if (isFinal === false) {
+      return 1650;
+    }
+
+    if (hasTerminalPunct) {
+      return 950;
+    }
+
+    if (words.length >= 8) {
+      return 1150;
+    }
+
+    return 1300;
   }
 
   function isLikelyAcousticEcho(candidateText, activeSpokenText) {
@@ -160,6 +194,9 @@
       echoWatermarkIdx: 0,
       ignoredInterimEcho: null,
       sawUnfinalizedEchoDuringSpeech: false,
+      lastAcceptedResultIsFinal: null,
+      lastAcceptedResultRec: null,
+      lastScheduledSilenceDelayMs: null,
       silenceTimerId: null,
       restartTimerId: null,
       echoTailTimerId: null,
@@ -294,6 +331,7 @@
         clearTimeout(voiceState.silenceTimerId);
         voiceState.silenceTimerId = null;
       }
+      voiceState.lastScheduledSilenceDelayMs = null;
       if (voiceState.restartTimerId !== null) {
         clearTimeout(voiceState.restartTimerId);
         voiceState.restartTimerId = null;
@@ -326,6 +364,8 @@
     function stopRecognitionInstance(useAbort = true) {
       const rec = voiceState.recognition;
       voiceState.recognition = null;
+      voiceState.lastAcceptedResultIsFinal = null;
+      voiceState.lastAcceptedResultRec = null;
       if (!rec) return;
       try {
         rec.onspeechstart = null;
@@ -432,6 +472,8 @@
       voiceState.accumulatedTranscript = String(seed || '').trim();
       voiceState.sessionFinalTranscript = '';
       voiceState.sessionInterimTranscript = '';
+      voiceState.lastAcceptedResultIsFinal = null;
+      voiceState.lastAcceptedResultRec = null;
     }
 
     function commitCurrentSessionBuffer() {
@@ -442,24 +484,46 @@
       return merged;
     }
 
-    function scheduleSilenceEvaluation(explicitText = null) {
+    function scheduleSilenceEvaluation(explicitText = null, evalOptions = null) {
       if (voiceState.silenceTimerId !== null) {
         clearTimeout(voiceState.silenceTimerId);
         voiceState.silenceTimerId = null;
       }
+      voiceState.lastScheduledSilenceDelayMs = null;
+
       const text = explicitText !== null ? explicitText : getCombinedTranscript();
-      if (!text || !voiceState.isOpen || voiceState.phase !== 'listening') {
+      if (
+        !text ||
+        !voiceState.isOpen ||
+        voiceState.isMicMuted ||
+        voiceState.phase !== 'listening' ||
+        voiceState.isSendingTurn
+      ) {
         return;
+      }
+
+      let isFinal = null;
+      if (evalOptions && typeof evalOptions === 'object' && typeof evalOptions.isFinal === 'boolean') {
+        isFinal = evalOptions.isFinal;
+      } else if (
+        explicitText === null &&
+        voiceState.recognition &&
+        voiceState.lastAcceptedResultRec === voiceState.recognition &&
+        typeof voiceState.lastAcceptedResultIsFinal === 'boolean'
+      ) {
+        isFinal = voiceState.lastAcceptedResultIsFinal;
       }
 
       const expectedSessionId = voiceState.sessionId;
       const expectedTurnId = voiceState.turnId;
-      const delayMs = computeSilenceDelayMs(text);
+      const delayMs = computeSilenceDelayMs(text, { isFinal });
+      voiceState.lastScheduledSilenceDelayMs = delayMs;
 
       voiceState.silenceTimerId = setTimeout(() => {
         voiceState.silenceTimerId = null;
         if (
           !voiceState.isOpen ||
+          voiceState.isMicMuted ||
           voiceState.sessionId !== expectedSessionId ||
           voiceState.turnId !== expectedTurnId ||
           voiceState.phase !== 'listening' ||
@@ -539,7 +603,7 @@
         stopRecognitionInstance(true);
         scheduleRecognitionRestart(80);
         if (cleanSeed) {
-          scheduleSilenceEvaluation(cleanSeed);
+          scheduleSilenceEvaluation(cleanSeed, { isFinal: false });
         }
       }
     }
@@ -574,11 +638,14 @@
       voiceState.echoWatermarkIdx = 0;
       voiceState.ignoredInterimEcho = null;
       voiceState.sawUnfinalizedEchoDuringSpeech = false;
+      voiceState.lastAcceptedResultIsFinal = null;
+      voiceState.lastAcceptedResultRec = null;
       voiceState.lastErrorWasNoSpeech = false;
       voiceState.hadListeningSpeechActivity = false;
 
       recognition.onspeechstart = () => {
         if (!voiceState.isOpen || voiceState.sessionId !== expectedSessionId) return;
+        if (voiceState.isMicMuted || voiceState.recognition !== recognition) return;
         if (voiceState.phase === 'listening') {
           voiceState.consecutiveNoSpeechCount = 0;
           voiceState.hadListeningSpeechActivity = true;
@@ -586,11 +653,13 @@
         if (voiceState.silenceTimerId !== null) {
           clearTimeout(voiceState.silenceTimerId);
           voiceState.silenceTimerId = null;
+          voiceState.lastScheduledSilenceDelayMs = null;
         }
       };
 
       recognition.onresult = (event) => {
         if (!voiceState.isOpen || voiceState.sessionId !== expectedSessionId) return;
+        if (voiceState.isMicMuted || voiceState.recognition !== recognition) return;
 
         const nowMs = Date.now();
         const inAcousticGuard =
@@ -607,6 +676,8 @@
 
         let finals = '';
         let interim = '';
+        let lastAcceptedSlotIsFinal = null;
+        let sawUncertainSlot = false;
         const startIdx = Math.max(0, voiceState.echoWatermarkIdx);
         for (let i = startIdx; i < event.results.length; i += 1) {
           const res = event.results[i];
@@ -627,10 +698,16 @@
             continue;
           }
 
-          if (res.isFinal) {
+          if (typeof res.isFinal !== 'boolean') {
+            sawUncertainSlot = true;
+            interim += (interim ? ' ' : '') + chunk.trim();
+            lastAcceptedSlotIsFinal = null;
+          } else if (res.isFinal) {
             finals += (finals ? ' ' : '') + chunk.trim();
+            lastAcceptedSlotIsFinal = true;
           } else {
             interim += (interim ? ' ' : '') + chunk.trim();
+            lastAcceptedSlotIsFinal = false;
           }
         }
 
@@ -735,12 +812,23 @@
           finalSig: finals ? hashVoiceTextSig(finals) : null,
         });
 
+        const resolvedFinalStatus =
+          sawUncertainSlot
+            ? null
+            : lastAcceptedSlotIsFinal === true && Boolean(finals) && !interim
+              ? true
+              : lastAcceptedSlotIsFinal === false || Boolean(interim)
+                ? false
+                : null;
+
         voiceState.consecutiveStartErrors = 0;
         voiceState.consecutiveNoSpeechCount = 0;
         voiceState.lastErrorWasNoSpeech = false;
         voiceState.hadListeningSpeechActivity = true;
         voiceState.sessionFinalTranscript = finals;
         voiceState.sessionInterimTranscript = interim;
+        voiceState.lastAcceptedResultIsFinal = resolvedFinalStatus;
+        voiceState.lastAcceptedResultRec = recognition;
         updateOverlayUI();
         scheduleSilenceEvaluation();
       };
@@ -1155,6 +1243,7 @@
           clearTimeout(voiceState.silenceTimerId);
           voiceState.silenceTimerId = null;
         }
+        voiceState.lastScheduledSilenceDelayMs = null;
         if (voiceState.restartTimerId !== null) {
           clearTimeout(voiceState.restartTimerId);
           voiceState.restartTimerId = null;
@@ -1443,6 +1532,8 @@
         useHalfDuplexGuard: voiceState.useHalfDuplexGuard,
         consecutiveNoSpeechCount: voiceState.consecutiveNoSpeechCount,
         bufferedTranscript: getCombinedTranscript(),
+        lastAcceptedResultIsFinal: voiceState.lastAcceptedResultIsFinal,
+        lastScheduledSilenceDelayMs: voiceState.lastScheduledSilenceDelayMs,
       }),
       __testHooks: {
         splitNormalizedWords,
