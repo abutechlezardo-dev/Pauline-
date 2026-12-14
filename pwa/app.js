@@ -275,16 +275,31 @@
     },
     voiceDelayTraces: [],
     voiceDelayTurnSeq: 0,
+    voiceDelayRecognitionSeq: 0,
+    voiceTelemetryProvider: null,
+    voicePendingResultOutcome: null,
     activeVoiceDelayTurnId: null,
     voiceDelayCapture: {
+      activeRecId: null,
       speechStartPerfMs: null,
+      speechStartRecId: null,
       lastSpeechEndPerfMs: null,
+      lastSpeechEndRecId: null,
+      pendingEchoSpeechEndPerfMs: null,
+      pendingEchoSpeechEndRecId: null,
       lastAnyResultPerfMs: null,
+      lastAnyResultRecId: null,
       lastChangedResultPerfMs: null,
+      lastChangedResultRecId: null,
       lastFinalResultPerfMs: null,
+      lastFinalResultRecId: null,
       lastTextSig: null,
       lastTextLen: 0,
       lastFinalSig: null,
+      sttRestartCountSinceT0: 0,
+      hadSpeechStartBeforeT1: false,
+      acceptedResultInCurrentUtterance: false,
+      echoRejectedInCurrentBurst: false,
     },
   };
 
@@ -2868,6 +2883,7 @@
   }
 
   const VOICE_DELAY_TRACE_MAX = 5;
+  const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
   function hashTextSignatureStep(hash, text) {
     let h = hash >>> 0;
@@ -2913,33 +2929,88 @@
   }
 
   function resetVoiceDelayCapture() {
+    state.voicePendingResultOutcome = null;
     state.voiceDelayCapture = {
+      activeRecId: null,
       speechStartPerfMs: null,
+      speechStartRecId: null,
       lastSpeechEndPerfMs: null,
+      lastSpeechEndRecId: null,
+      pendingEchoSpeechEndPerfMs: null,
+      pendingEchoSpeechEndRecId: null,
       lastAnyResultPerfMs: null,
+      lastAnyResultRecId: null,
       lastChangedResultPerfMs: null,
+      lastChangedResultRecId: null,
       lastFinalResultPerfMs: null,
+      lastFinalResultRecId: null,
       lastTextSig: null,
       lastTextLen: 0,
       lastFinalSig: null,
+      sttRestartCountSinceT0: 0,
+      hadSpeechStartBeforeT1: false,
+      acceptedResultInCurrentUtterance: false,
+      echoRejectedInCurrentBurst: false,
     };
   }
 
   function snapshotAndResetVoiceDelayCapture() {
     const prev = state.voiceDelayCapture || {};
     const snap = {
+      activeRecId: typeof prev.activeRecId === 'number' ? prev.activeRecId : null,
       speechStartPerfMs: typeof prev.speechStartPerfMs === 'number' ? prev.speechStartPerfMs : null,
+      speechStartRecId: typeof prev.speechStartRecId === 'number' ? prev.speechStartRecId : null,
       lastSpeechEndPerfMs:
         typeof prev.lastSpeechEndPerfMs === 'number' ? prev.lastSpeechEndPerfMs : null,
+      lastSpeechEndRecId:
+        typeof prev.lastSpeechEndRecId === 'number' ? prev.lastSpeechEndRecId : null,
       lastAnyResultPerfMs:
         typeof prev.lastAnyResultPerfMs === 'number' ? prev.lastAnyResultPerfMs : null,
+      lastAnyResultRecId:
+        typeof prev.lastAnyResultRecId === 'number' ? prev.lastAnyResultRecId : null,
       lastChangedResultPerfMs:
         typeof prev.lastChangedResultPerfMs === 'number' ? prev.lastChangedResultPerfMs : null,
+      lastChangedResultRecId:
+        typeof prev.lastChangedResultRecId === 'number' ? prev.lastChangedResultRecId : null,
       lastFinalResultPerfMs:
         typeof prev.lastFinalResultPerfMs === 'number' ? prev.lastFinalResultPerfMs : null,
+      lastFinalResultRecId:
+        typeof prev.lastFinalResultRecId === 'number' ? prev.lastFinalResultRecId : null,
+      sttRestartCountSinceT0: Number(prev.sttRestartCountSinceT0 || 0),
+      hadSpeechStartBeforeT1: Boolean(prev.hadSpeechStartBeforeT1),
     };
     resetVoiceDelayCapture();
     return snap;
+  }
+
+  function getVoiceTelemetrySnapshot() {
+    if (typeof state.voiceTelemetryProvider === 'function') {
+      try {
+        return state.voiceTelemetryProvider() || null;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function isVoiceEchoGuardActive() {
+    if (state.isSpeaking) return true;
+    const tel = getVoiceTelemetrySnapshot();
+    if (!tel) return false;
+    if (tel.phase === 'speaking') return true;
+    const nowMs = typeof tel.nowMs === 'number' ? tel.nowMs : Date.now();
+    return (
+      typeof tel.echoGuardUntilMs === 'number' &&
+      tel.echoGuardUntilMs > 0 &&
+      nowMs < tel.echoGuardUntilMs
+    );
+  }
+
+  function isVoiceListeningPhaseActive() {
+    const tel = getVoiceTelemetrySnapshot();
+    if (!tel) return !state.isSpeaking;
+    return tel.phase === 'listening';
   }
 
   function getInstrumentedSpeechRecognitionCtor() {
@@ -2949,41 +3020,199 @@
     return function InstrumentedSpeechRecognition(...args) {
       const target = new BaseCtor(...args);
       const userHandlers = Object.create(null);
+      const recognitionInstanceId = (state.voiceDelayRecognitionSeq += 1);
+      let instanceClosed = false;
+
+      const initCap = state.voiceDelayCapture;
+      if (initCap) {
+        initCap.activeRecId = recognitionInstanceId;
+        initCap.lastTextSig = null;
+        initCap.lastTextLen = 0;
+        initCap.lastFinalSig = null;
+        initCap.acceptedResultInCurrentUtterance = false;
+        initCap.echoRejectedInCurrentBurst = false;
+        if (initCap.speechStartRecId !== null && initCap.speechStartRecId !== recognitionInstanceId) {
+          initCap.speechStartPerfMs = null;
+          initCap.speechStartRecId = null;
+        }
+        if (
+          initCap.pendingEchoSpeechEndRecId !== null &&
+          initCap.pendingEchoSpeechEndRecId !== recognitionInstanceId
+        ) {
+          initCap.pendingEchoSpeechEndPerfMs = null;
+          initCap.pendingEchoSpeechEndRecId = null;
+        }
+        if (
+          initCap.lastSpeechEndPerfMs !== null &&
+          initCap.lastSpeechEndRecId !== null &&
+          initCap.lastSpeechEndRecId !== recognitionInstanceId
+        ) {
+          initCap.sttRestartCountSinceT0 = Number(initCap.sttRestartCountSinceT0 || 0) + 1;
+        }
+      }
 
       const handleSpeechStart = () => {
-        if (!state.isSpeaking) {
-          const cap = state.voiceDelayCapture;
-          cap.speechStartPerfMs = getHighResNowMs();
-          cap.lastSpeechEndPerfMs = null;
+        if (instanceClosed || state.isSpeaking) return;
+        if (!isVoiceListeningPhaseActive()) return;
+        const cap = state.voiceDelayCapture;
+        cap.activeRecId = recognitionInstanceId;
+        cap.speechStartPerfMs = getHighResNowMs();
+        cap.speechStartRecId = recognitionInstanceId;
+        cap.pendingEchoSpeechEndPerfMs = null;
+        cap.pendingEchoSpeechEndRecId = null;
+        cap.lastSpeechEndPerfMs = null;
+        cap.lastSpeechEndRecId = null;
+        cap.sttRestartCountSinceT0 = 0;
+        cap.acceptedResultInCurrentUtterance = false;
+        cap.echoRejectedInCurrentBurst = false;
+        if (cap.lastAnyResultRecId !== null && cap.lastAnyResultRecId !== recognitionInstanceId) {
+          cap.lastAnyResultPerfMs = null;
+          cap.lastAnyResultRecId = null;
+          cap.hadSpeechStartBeforeT1 = false;
+        }
+        if (
+          cap.lastChangedResultRecId !== null &&
+          cap.lastChangedResultRecId !== recognitionInstanceId
+        ) {
+          cap.lastChangedResultPerfMs = null;
+          cap.lastChangedResultRecId = null;
+        }
+        if (
+          cap.lastFinalResultRecId !== null &&
+          cap.lastFinalResultRecId !== recognitionInstanceId
+        ) {
+          cap.lastFinalResultPerfMs = null;
+          cap.lastFinalResultRecId = null;
         }
       };
 
       const handleSpeechEnd = () => {
-        if (!state.isSpeaking) {
-          state.voiceDelayCapture.lastSpeechEndPerfMs = getHighResNowMs();
+        if (instanceClosed || state.isSpeaking) return;
+        if (!isVoiceListeningPhaseActive()) return;
+        const cap = state.voiceDelayCapture;
+        const endPerfMs = getHighResNowMs();
+        if (isVoiceEchoGuardActive() && !cap.acceptedResultInCurrentUtterance) {
+          if (cap.echoRejectedInCurrentBurst) {
+            return;
+          }
+          cap.pendingEchoSpeechEndPerfMs = endPerfMs;
+          cap.pendingEchoSpeechEndRecId = recognitionInstanceId;
+          return;
+        }
+        cap.pendingEchoSpeechEndPerfMs = null;
+        cap.pendingEchoSpeechEndRecId = null;
+        cap.lastSpeechEndPerfMs = endPerfMs;
+        cap.lastSpeechEndRecId = recognitionInstanceId;
+        cap.sttRestartCountSinceT0 = 0;
+      };
+
+      const recordAcceptedResultMetrics = (resultPerfMs, summary) => {
+        const cap = state.voiceDelayCapture;
+        if (
+          cap.pendingEchoSpeechEndPerfMs !== null &&
+          cap.pendingEchoSpeechEndRecId === recognitionInstanceId &&
+          cap.lastSpeechEndPerfMs === null &&
+          !cap.echoRejectedInCurrentBurst &&
+          resultPerfMs - cap.pendingEchoSpeechEndPerfMs <= 2500
+        ) {
+          cap.lastSpeechEndPerfMs = cap.pendingEchoSpeechEndPerfMs;
+          cap.lastSpeechEndRecId = recognitionInstanceId;
+          cap.sttRestartCountSinceT0 = 0;
+        }
+        cap.pendingEchoSpeechEndPerfMs = null;
+        cap.pendingEchoSpeechEndRecId = null;
+        cap.acceptedResultInCurrentUtterance = true;
+        cap.echoRejectedInCurrentBurst = false;
+
+        if (cap.lastAnyResultRecId !== null && cap.lastAnyResultRecId !== recognitionInstanceId) {
+          cap.lastAnyResultPerfMs = null;
+          cap.lastAnyResultRecId = null;
+          cap.lastChangedResultPerfMs = null;
+          cap.lastChangedResultRecId = null;
+          cap.lastFinalResultPerfMs = null;
+          cap.lastFinalResultRecId = null;
+          cap.lastTextSig = null;
+          cap.lastTextLen = 0;
+          cap.lastFinalSig = null;
+        }
+
+        cap.hadSpeechStartBeforeT1 = Boolean(
+          cap.speechStartPerfMs !== null && cap.speechStartRecId === recognitionInstanceId
+        );
+        cap.lastAnyResultPerfMs = resultPerfMs;
+        cap.lastAnyResultRecId = recognitionInstanceId;
+        if (summary.textSig !== cap.lastTextSig || summary.textLen !== cap.lastTextLen) {
+          cap.lastTextSig = summary.textSig;
+          cap.lastTextLen = summary.textLen;
+          cap.lastChangedResultPerfMs = resultPerfMs;
+          cap.lastChangedResultRecId = recognitionInstanceId;
+        }
+        if (summary.hasFinal && summary.finalSig !== cap.lastFinalSig) {
+          cap.lastFinalSig = summary.finalSig;
+          cap.lastFinalResultPerfMs = resultPerfMs;
+          cap.lastFinalResultRecId = recognitionInstanceId;
         }
       };
 
       const makeResultWrapper = (userFn) => (event) => {
+        if (instanceClosed) {
+          return undefined;
+        }
         const resultPerfMs = getHighResNowMs();
-        const info = summarizeRecognitionResults(event);
+        state.voicePendingResultOutcome = null;
         let ret;
         if (typeof userFn === 'function') {
           ret = userFn.call(target, event);
         }
-        if (!state.isSpeaking && info.nonEmpty) {
-          const cap = state.voiceDelayCapture;
-          cap.lastAnyResultPerfMs = resultPerfMs;
-          if (info.textSig !== cap.lastTextSig || info.textLen !== cap.lastTextLen) {
-            cap.lastTextSig = info.textSig;
-            cap.lastTextLen = info.textLen;
-            cap.lastChangedResultPerfMs = resultPerfMs;
-          }
-          if (info.hasFinal && info.finalSig !== cap.lastFinalSig) {
-            cap.lastFinalSig = info.finalSig;
-            cap.lastFinalResultPerfMs = resultPerfMs;
-          }
+        const outcome = state.voicePendingResultOutcome;
+        state.voicePendingResultOutcome = null;
+
+        if (instanceClosed || state.isSpeaking) {
+          return ret;
         }
+
+        const cap = state.voiceDelayCapture;
+        if (outcome) {
+          if (!outcome.accepted) {
+            if (outcome.rejectedAsEcho) {
+              cap.echoRejectedInCurrentBurst = true;
+              if (
+                cap.speechStartRecId === recognitionInstanceId &&
+                !cap.acceptedResultInCurrentUtterance
+              ) {
+                cap.speechStartPerfMs = null;
+                cap.speechStartRecId = null;
+              }
+              if (cap.pendingEchoSpeechEndRecId === recognitionInstanceId) {
+                cap.pendingEchoSpeechEndPerfMs = null;
+                cap.pendingEchoSpeechEndRecId = null;
+              }
+            }
+            return ret;
+          }
+          if (!isVoiceListeningPhaseActive()) {
+            return ret;
+          }
+          recordAcceptedResultMetrics(resultPerfMs, outcome);
+          return ret;
+        }
+
+        if (!isVoiceListeningPhaseActive() || isVoiceEchoGuardActive()) {
+          return ret;
+        }
+        const info = summarizeRecognitionResults(event);
+        if (info.nonEmpty) {
+          recordAcceptedResultMetrics(resultPerfMs, info);
+        }
+        return ret;
+      };
+
+      const makeEndWrapper = (userFn) => (...evtArgs) => {
+        let ret;
+        if (typeof userFn === 'function') {
+          ret = userFn.apply(target, evtArgs);
+        }
+        instanceClosed = true;
         return ret;
       };
 
@@ -3017,12 +3246,46 @@
         // Ignore if SpeechRecognition property assignment is blocked
       }
 
+      try {
+        target.onend = makeEndWrapper(null);
+      } catch {
+        // Ignore if SpeechRecognition property assignment is blocked
+      }
+
       return new Proxy(target, {
         get(obj, prop) {
-          if (prop === 'onspeechstart' || prop === 'onspeechend' || prop === 'onresult') {
+          if (
+            prop === 'onspeechstart' ||
+            prop === 'onspeechend' ||
+            prop === 'onresult' ||
+            prop === 'onend'
+          ) {
             return Object.prototype.hasOwnProperty.call(userHandlers, prop)
               ? userHandlers[prop]
               : null;
+          }
+          if (prop === 'recognitionInstanceId') {
+            return recognitionInstanceId;
+          }
+          if (prop === 'start') {
+            return (...startArgs) => {
+              instanceClosed = false;
+              return obj.start(...startArgs);
+            };
+          }
+          if (prop === 'abort') {
+            return (...abortArgs) => {
+              instanceClosed = true;
+              return obj.abort(...abortArgs);
+            };
+          }
+          if (prop === 'stop') {
+            return (...stopArgs) => {
+              if (userHandlers.onresult === null) {
+                instanceClosed = true;
+              }
+              return obj.stop(...stopArgs);
+            };
           }
           const val = obj[prop];
           return typeof val === 'function' ? val.bind(obj) : val;
@@ -3030,29 +3293,41 @@
         set(obj, prop, value) {
           if (prop === 'onspeechstart') {
             userHandlers.onspeechstart = typeof value === 'function' ? value : null;
-            obj.onspeechstart = function onSpeechStartWrapped(...evtArgs) {
-              handleSpeechStart();
-              if (typeof userHandlers.onspeechstart === 'function') {
-                return userHandlers.onspeechstart.apply(obj, evtArgs);
-              }
-              return undefined;
-            };
+            obj.onspeechstart =
+              typeof value === 'function'
+                ? function onSpeechStartWrapped(...evtArgs) {
+                    handleSpeechStart();
+                    if (typeof userHandlers.onspeechstart === 'function') {
+                      return userHandlers.onspeechstart.apply(obj, evtArgs);
+                    }
+                    return undefined;
+                  }
+                : null;
             return true;
           }
           if (prop === 'onspeechend') {
             userHandlers.onspeechend = typeof value === 'function' ? value : null;
-            obj.onspeechend = function onSpeechEndWrapped(...evtArgs) {
-              handleSpeechEnd();
-              if (typeof userHandlers.onspeechend === 'function') {
-                return userHandlers.onspeechend.apply(obj, evtArgs);
-              }
-              return undefined;
-            };
+            obj.onspeechend =
+              typeof value === 'function'
+                ? function onSpeechEndWrapped(...evtArgs) {
+                    handleSpeechEnd();
+                    if (typeof userHandlers.onspeechend === 'function') {
+                      return userHandlers.onspeechend.apply(obj, evtArgs);
+                    }
+                    return undefined;
+                  }
+                : null;
             return true;
           }
           if (prop === 'onresult') {
             userHandlers.onresult = typeof value === 'function' ? value : null;
-            obj.onresult = makeResultWrapper(userHandlers.onresult);
+            obj.onresult =
+              typeof value === 'function' ? makeResultWrapper(userHandlers.onresult) : null;
+            return true;
+          }
+          if (prop === 'onend') {
+            userHandlers.onend = typeof value === 'function' ? value : null;
+            obj.onend = typeof value === 'function' ? makeEndWrapper(userHandlers.onend) : null;
             return true;
           }
           obj[prop] = value;
@@ -3079,30 +3354,84 @@
 
   function createVoiceTurnTrace({ turnId, t2aPerfMs, sttSnap, userTextChars }) {
     const snap = sttSnap || {};
-    let t0PerfMs = null;
-    let t0Source = 'unavailable';
-    if (typeof snap.lastSpeechEndPerfMs === 'number') {
-      t0PerfMs = snap.lastSpeechEndPerfMs;
-      t0Source = 'onspeechend';
-    } else if (typeof snap.lastChangedResultPerfMs === 'number') {
-      t0PerfMs = snap.lastChangedResultPerfMs;
-      t0Source = 'last_changed_result';
-    } else if (typeof snap.lastAnyResultPerfMs === 'number') {
-      t0PerfMs = snap.lastAnyResultPerfMs;
-      t0Source = 'last_any_result';
-    }
+    const sttRestartCountSinceT0 = Number(snap.sttRestartCountSinceT0 || 0);
+    const hadSpeechStartBeforeT1 = Boolean(snap.hadSpeechStartBeforeT1);
 
     let t1PerfMs = null;
     let t1Source = 'unavailable';
+    let t1RecId = null;
+    let t1IsFinal = false;
     if (typeof snap.lastFinalResultPerfMs === 'number') {
       t1PerfMs = snap.lastFinalResultPerfMs;
       t1Source = 'isFinal';
+      t1RecId = typeof snap.lastFinalResultRecId === 'number' ? snap.lastFinalResultRecId : null;
+      t1IsFinal = true;
     } else if (typeof snap.lastChangedResultPerfMs === 'number') {
       t1PerfMs = snap.lastChangedResultPerfMs;
       t1Source = 'last_result_interim';
+      t1RecId = typeof snap.lastChangedResultRecId === 'number' ? snap.lastChangedResultRecId : null;
+      t1IsFinal = false;
     } else if (typeof snap.lastAnyResultPerfMs === 'number') {
       t1PerfMs = snap.lastAnyResultPerfMs;
       t1Source = 'last_result_interim';
+      t1RecId = typeof snap.lastAnyResultRecId === 'number' ? snap.lastAnyResultRecId : null;
+      t1IsFinal = false;
+    }
+
+    let rawT0PerfMs = null;
+    let rawT0Source = 'unavailable';
+    let rawT0RecId = null;
+    if (typeof snap.lastSpeechEndPerfMs === 'number') {
+      rawT0PerfMs = snap.lastSpeechEndPerfMs;
+      rawT0Source = 'onspeechend';
+      rawT0RecId = typeof snap.lastSpeechEndRecId === 'number' ? snap.lastSpeechEndRecId : null;
+    } else if (typeof snap.lastChangedResultPerfMs === 'number') {
+      rawT0PerfMs = snap.lastChangedResultPerfMs;
+      rawT0Source = 'last_changed_result';
+      rawT0RecId =
+        typeof snap.lastChangedResultRecId === 'number' ? snap.lastChangedResultRecId : null;
+    } else if (typeof snap.lastAnyResultPerfMs === 'number') {
+      rawT0PerfMs = snap.lastAnyResultPerfMs;
+      rawT0Source = 'last_any_result';
+      rawT0RecId = typeof snap.lastAnyResultRecId === 'number' ? snap.lastAnyResultRecId : null;
+    }
+
+    let t0PerfMs = rawT0PerfMs;
+    let t0Source = rawT0Source;
+    const t0RecId = rawT0RecId;
+    let t0T1Valid = false;
+    let t0T1InvalidReason = null;
+
+    if (rawT0PerfMs === null && t1PerfMs === null) {
+      t0T1Valid = false;
+      t0T1InvalidReason = 't0_and_t1_unavailable';
+    } else if (rawT0PerfMs === null) {
+      t0T1Valid = false;
+      t0T1InvalidReason = 't0_unavailable';
+    } else if (t1PerfMs === null) {
+      t0PerfMs = null;
+      t0Source = 'unavailable';
+      t0T1Valid = false;
+      t0T1InvalidReason = 't1_unavailable';
+    } else if (t0RecId === null || t1RecId === null || t0RecId !== t1RecId) {
+      t0PerfMs = null;
+      t0Source = 'unavailable';
+      t0T1Valid = false;
+      t0T1InvalidReason = 'instance_mismatch';
+    } else if (
+      t1PerfMs - rawT0PerfMs > VOICE_DELAY_STALE_T0_MAX_MS ||
+      (typeof t2aPerfMs === 'number' && t2aPerfMs - rawT0PerfMs > VOICE_DELAY_STALE_T0_MAX_MS)
+    ) {
+      t0PerfMs = null;
+      t0Source = 'unavailable';
+      t0T1Valid = false;
+      t0T1InvalidReason = 't0_too_old';
+    } else if (t1PerfMs < rawT0PerfMs) {
+      t0T1Valid = false;
+      t0T1InvalidReason = 't1_before_t0';
+    } else {
+      t0T1Valid = true;
+      t0T1InvalidReason = null;
     }
 
     const activeSpec = getActivePiperVoiceSpec();
@@ -3124,6 +3453,13 @@
       replyChars: 0,
       t0Source,
       t1Source,
+      t1IsFinal,
+      t0RecId,
+      t1RecId,
+      sttRestartCountSinceT0,
+      hadSpeechStartBeforeT1,
+      t0T1Valid,
+      t0T1InvalidReason,
       t3UnavailableReason: 'Non disponible en mode non-streaming (:generateContent)',
       milestones: {
         t0PerfMs,
@@ -3228,7 +3564,8 @@
       );
     }
     trace.durations = {
-      t1MinusT0Ms: roundPerfDeltaMs(m.t0PerfMs, m.t1PerfMs),
+      t1MinusT0Ms:
+        trace.t0T1Valid === false ? null : roundPerfDeltaMs(m.t0PerfMs, m.t1PerfMs),
       t2aMinusT1Ms: roundPerfDeltaMs(m.t1PerfMs, m.t2aPerfMs),
       t2bMinusT2aMs: roundPerfDeltaMs(m.t2aPerfMs, m.t2bPerfMs),
       t4MinusT2bMs: roundPerfDeltaMs(m.t2bPerfMs, m.t4PerfMs),
@@ -3340,7 +3677,8 @@
       `[Tour #${trace.id} · ${trace.timeLabel || '--:--:--'} · ${statusText} · ${trace.voiceEngine} · ${trace.model}]`,
       `${totalSummary} | U=${trace.userChars} car | R=${trace.replyChars} car`,
       `  T0  (fin parole)          : ${m.t0PerfMs !== null ? '0.0 ms' : 'null (indisponible)'} [${trace.t0Source}]`,
-      `  T1  (STT final)           : ${fmtRelativeFromT0(trace, m.t1PerfMs, 'null (indisponible)')} [${trace.t1Source}] | T1-T0 = ${fmtMsOrNull(d.t1MinusT0Ms, 'null')}`,
+      `  T1  (STT final)           : ${fmtRelativeFromT0(trace, m.t1PerfMs, 'null (indisponible)')} [${trace.t1IsFinal ? 'isFinal' : trace.t1Source === 'last_result_interim' ? 'interim_provisoire' : trace.t1Source}] | T1-T0 = ${fmtMsOrNull(d.t1MinusT0Ms, 'null')}`,
+      `      └─ diag STT: t0RecId=${trace.t0RecId ?? 'null'} | t1RecId=${trace.t1RecId ?? 'null'} | restarts=${trace.sttRestartCountSinceT0 ?? 0} | speechStart=${trace.hadSpeechStartBeforeT1 ? 'oui' : 'non'} | t0T1Valid=${trace.t0T1Valid ? 'oui' : 'non'}${trace.t0T1InvalidReason ? ' (' + trace.t0T1InvalidReason + ')' : ''}`,
       `  T2a (envoi tour vocal)    : ${fmtRelativeFromT0(trace, m.t2aPerfMs)} | T2a-T1 = ${fmtMsOrNull(d.t2aMinusT1Ms, 'null')}`,
       `  T2b (début fetch Gemini)  : ${fmtRelativeFromT0(trace, m.t2bPerfMs)} | T2b-T2a = ${fmtMsOrNull(d.t2bMinusT2aMs, 'null')}`,
       `      └─ attentes pré-Gemini: pendingExt=${fmtMsOrNull(pg.pendingExtractionWaitMs, 'null')} (${pg.hadPendingExtraction ? 'active' : 'aucune'}) | météo=${fmtMsOrNull(pg.weatherWaitMs, 'null')} (${pg.weatherMode || 'n/a'}) | prepSync=${fmtMsOrNull(pg.prepSyncMs, 'null')}`,
@@ -6914,6 +7252,15 @@
         isAudioAnalyserActive: () => Boolean(state.voiceAnalyser && state.piperAudioActive),
         getVoiceEnergyLevel: () => getVoiceAudioEnergyLevel(),
         getSpeechRecognitionCtor: () => getInstrumentedSpeechRecognitionCtor(),
+        registerVoiceTelemetryProvider: (providerFn) => {
+          state.voiceTelemetryProvider = typeof providerFn === 'function' ? providerFn : null;
+        },
+        onVoiceRecognitionResultOutcome: (outcome) => {
+          state.voicePendingResultOutcome = outcome || null;
+        },
+        onVoiceRecognitionReset: () => {
+          resetVoiceDelayCapture();
+        },
       });
     }
   }

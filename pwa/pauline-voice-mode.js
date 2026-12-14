@@ -43,6 +43,16 @@
     return clean.split(/\s+/).filter(Boolean);
   }
 
+  function hashVoiceTextSig(text) {
+    const str = String(text || '');
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
   function computeSilenceDelayMs(transcript) {
     const clean = String(transcript || '').replace(/\s+/g, ' ').trim();
     if (!clean) return 1800;
@@ -319,6 +329,7 @@
       if (!rec) return;
       try {
         rec.onspeechstart = null;
+        rec.onspeechend = null;
         rec.onsoundstart = null;
         rec.onresult = null;
         rec.onerror = null;
@@ -520,6 +531,9 @@
       resetTranscriptBuffer(cleanSeed);
       updateOverlayUI();
 
+      if (bridge && typeof bridge.onVoiceRecognitionReset === 'function') {
+        bridge.onVoiceRecognitionReset('barge_in');
+      }
       if (!voiceState.isMicMuted) {
         // Re-open clean SpeechRecognition buffer if previous instance had earlier echo segments
         stopRecognitionInstance(true);
@@ -627,8 +641,23 @@
           voiceState.ignoredInterimEcho = null;
         }
 
+        const notifyResultOutcome = (outcome) => {
+          if (bridge && typeof bridge.onVoiceRecognitionResultOutcome === 'function') {
+            bridge.onVoiceRecognitionResultOutcome(outcome);
+          }
+        };
+
         const mergedSessionText = [finals, interim].filter(Boolean).join(' ').trim();
-        if (!mergedSessionText) return;
+        if (!mergedSessionText) {
+          if (echoQuarantine && !inAcousticGuard) {
+            notifyResultOutcome({
+              accepted: false,
+              rejectedAsEcho: true,
+              reason: 'echo_quarantine',
+            });
+          }
+          return;
+        }
 
         const advanceFinalEchoWatermark = (results) => {
           let nextIdx = voiceState.echoWatermarkIdx;
@@ -650,6 +679,11 @@
                 untilMs: nowMs + 6000,
               };
             }
+            notifyResultOutcome({
+              accepted: false,
+              rejectedAsEcho: true,
+              reason: 'echo_guard_400ms',
+            });
             return;
           }
           if (isLikelyAcousticEcho(mergedSessionText, voiceState.activeSpokenText)) {
@@ -664,18 +698,42 @@
                 untilMs: nowMs + 6000,
               };
             }
+            notifyResultOutcome({
+              accepted: false,
+              rejectedAsEcho: true,
+              reason: 'acoustic_echo',
+            });
             return;
           }
           // Distinct user voice detected over Pauline's speaker: trigger instant interruption!
           if (voiceState.phase === 'speaking') {
             handleBargeInSpeech(mergedSessionText);
+            notifyResultOutcome({
+              accepted: false,
+              rejectedAsEcho: false,
+              reason: 'barge_in_transition',
+            });
             return;
           }
         }
 
         if (voiceState.phase !== 'listening') {
+          notifyResultOutcome({
+            accepted: false,
+            rejectedAsEcho: false,
+            reason: 'non_listening_phase',
+          });
           return;
         }
+
+        notifyResultOutcome({
+          accepted: true,
+          rejectedAsEcho: false,
+          hasFinal: Boolean(finals),
+          textLen: mergedSessionText.length,
+          textSig: hashVoiceTextSig(mergedSessionText),
+          finalSig: finals ? hashVoiceTextSig(finals) : null,
+        });
 
         voiceState.consecutiveStartErrors = 0;
         voiceState.consecutiveNoSpeechCount = 0;
@@ -1102,6 +1160,9 @@
           voiceState.restartTimerId = null;
         }
         resetTranscriptBuffer('');
+        if (bridge && typeof bridge.onVoiceRecognitionReset === 'function') {
+          bridge.onVoiceRecognitionReset('mic_muted');
+        }
         stopRecognitionInstance(true);
       } else {
         voiceState.consecutiveStartErrors = 0;
@@ -1223,6 +1284,9 @@
 
       clearTimers();
       abortPendingTurnRequest();
+      if (bridge && typeof bridge.onVoiceRecognitionReset === 'function') {
+        bridge.onVoiceRecognitionReset('call_closed');
+      }
       stopRecognitionInstance(true);
       resetTranscriptBuffer('');
 
@@ -1348,6 +1412,13 @@
 
     function init(bridgeApi) {
       bridge = bridgeApi;
+      if (bridge && typeof bridge.registerVoiceTelemetryProvider === 'function') {
+        bridge.registerVoiceTelemetryProvider(() => ({
+          phase: voiceState.phase,
+          echoGuardUntilMs: voiceState.echoGuardUntilMs,
+          nowMs: Date.now(),
+        }));
+      }
       cacheDom();
       bindEvents();
     }
