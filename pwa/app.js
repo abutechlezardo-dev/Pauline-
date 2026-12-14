@@ -300,6 +300,17 @@
       hadSpeechStartBeforeT1: false,
       acceptedResultInCurrentUtterance: false,
       echoRejectedInCurrentBurst: false,
+      lastHasFinalSegment: false,
+      lastHasInterimSegment: false,
+      lastAllAcceptedFinal: false,
+      lastResolvedFinalStatus: null,
+      scheduledSilenceDelayMs: null,
+      scheduledResolvedIsFinal: null,
+      scheduledSilenceCategory: null,
+      scheduledSilenceRecId: null,
+      scheduledSilencePerfMs: null,
+      scheduledSilenceReason: null,
+      voiceBuildId: null,
     },
   };
 
@@ -2882,6 +2893,7 @@
     renderPiperDiagUI();
   }
 
+  const APP_BUILD_ID = 'p6c-app-20261214';
   const VOICE_DELAY_TRACE_MAX = 5;
   const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
@@ -2897,12 +2909,26 @@
   function summarizeRecognitionResults(event) {
     const results = event && event.results;
     if (!results || typeof results.length !== 'number') {
-      return { nonEmpty: false, textLen: 0, textSig: null, hasFinal: false, finalSig: null };
+      return {
+        nonEmpty: false,
+        textLen: 0,
+        textSig: null,
+        hasFinalSegment: false,
+        hasInterimSegment: false,
+        allAcceptedFinal: false,
+        resolvedFinalStatus: null,
+        hasFinal: false,
+        finalSig: null,
+        finalSegmentsSig: null,
+      };
     }
     let textHash = 2166136261;
     let finalHash = 2166136261;
     let textLen = 0;
-    let hasFinal = false;
+    let hasFinalSegment = false;
+    let hasInterimSegment = false;
+    let sawUncertainSlot = false;
+    let lastAcceptedSlotIsFinal = null;
     for (let i = 0; i < results.length; i += 1) {
       const res = typeof results.item === 'function' ? results.item(i) : results[i];
       if (!res) continue;
@@ -2911,20 +2937,52 @@
       if (!normalized) continue;
       textLen += normalized.length;
       textHash = hashTextSignatureStep(textHash, i + ':' + normalized + '|');
-      if (res.isFinal) {
-        hasFinal = true;
+      if (typeof res.isFinal !== 'boolean') {
+        sawUncertainSlot = true;
+        hasInterimSegment = true;
+        lastAcceptedSlotIsFinal = null;
+      } else if (res.isFinal) {
+        hasFinalSegment = true;
+        lastAcceptedSlotIsFinal = true;
         finalHash = hashTextSignatureStep(finalHash, i + ':F:' + normalized + '|');
+      } else {
+        hasInterimSegment = true;
+        lastAcceptedSlotIsFinal = false;
       }
     }
     if (textLen === 0) {
-      return { nonEmpty: false, textLen: 0, textSig: null, hasFinal: false, finalSig: null };
+      return {
+        nonEmpty: false,
+        textLen: 0,
+        textSig: null,
+        hasFinalSegment: false,
+        hasInterimSegment: false,
+        allAcceptedFinal: false,
+        resolvedFinalStatus: null,
+        hasFinal: false,
+        finalSig: null,
+        finalSegmentsSig: null,
+      };
     }
+    const resolvedFinalStatus = sawUncertainSlot
+      ? null
+      : lastAcceptedSlotIsFinal === true && hasFinalSegment && !hasInterimSegment
+        ? true
+        : lastAcceptedSlotIsFinal === false || hasInterimSegment
+          ? false
+          : null;
+    const allAcceptedFinal = resolvedFinalStatus === true;
     return {
       nonEmpty: true,
       textLen,
       textSig: textHash,
-      hasFinal,
-      finalSig: hasFinal ? finalHash : null,
+      hasFinalSegment,
+      hasInterimSegment,
+      allAcceptedFinal,
+      resolvedFinalStatus,
+      hasFinal: allAcceptedFinal,
+      finalSig: allAcceptedFinal ? textHash : null,
+      finalSegmentsSig: hasFinalSegment ? finalHash : null,
     };
   }
 
@@ -2951,6 +3009,17 @@
       hadSpeechStartBeforeT1: false,
       acceptedResultInCurrentUtterance: false,
       echoRejectedInCurrentBurst: false,
+      lastHasFinalSegment: false,
+      lastHasInterimSegment: false,
+      lastAllAcceptedFinal: false,
+      lastResolvedFinalStatus: null,
+      scheduledSilenceDelayMs: null,
+      scheduledResolvedIsFinal: null,
+      scheduledSilenceCategory: null,
+      scheduledSilenceRecId: null,
+      scheduledSilencePerfMs: null,
+      scheduledSilenceReason: null,
+      voiceBuildId: null,
     };
   }
 
@@ -2978,6 +3047,24 @@
         typeof prev.lastFinalResultRecId === 'number' ? prev.lastFinalResultRecId : null,
       sttRestartCountSinceT0: Number(prev.sttRestartCountSinceT0 || 0),
       hadSpeechStartBeforeT1: Boolean(prev.hadSpeechStartBeforeT1),
+      lastHasFinalSegment: Boolean(prev.lastHasFinalSegment),
+      lastHasInterimSegment: Boolean(prev.lastHasInterimSegment),
+      lastAllAcceptedFinal: Boolean(prev.lastAllAcceptedFinal),
+      lastResolvedFinalStatus:
+        typeof prev.lastResolvedFinalStatus === 'boolean' ? prev.lastResolvedFinalStatus : null,
+      scheduledSilenceDelayMs:
+        typeof prev.scheduledSilenceDelayMs === 'number' ? prev.scheduledSilenceDelayMs : null,
+      scheduledResolvedIsFinal:
+        typeof prev.scheduledResolvedIsFinal === 'boolean' ? prev.scheduledResolvedIsFinal : null,
+      scheduledSilenceCategory:
+        typeof prev.scheduledSilenceCategory === 'string' ? prev.scheduledSilenceCategory : null,
+      scheduledSilenceRecId:
+        typeof prev.scheduledSilenceRecId === 'number' ? prev.scheduledSilenceRecId : null,
+      scheduledSilencePerfMs:
+        typeof prev.scheduledSilencePerfMs === 'number' ? prev.scheduledSilencePerfMs : null,
+      scheduledSilenceReason:
+        typeof prev.scheduledSilenceReason === 'string' ? prev.scheduledSilenceReason : null,
+      voiceBuildId: typeof prev.voiceBuildId === 'string' ? prev.voiceBuildId : null,
     };
     resetVoiceDelayCapture();
     return snap;
@@ -3065,6 +3152,16 @@
         cap.sttRestartCountSinceT0 = 0;
         cap.acceptedResultInCurrentUtterance = false;
         cap.echoRejectedInCurrentBurst = false;
+        cap.lastHasFinalSegment = false;
+        cap.lastHasInterimSegment = false;
+        cap.lastAllAcceptedFinal = false;
+        cap.lastResolvedFinalStatus = null;
+        cap.scheduledSilenceDelayMs = null;
+        cap.scheduledResolvedIsFinal = null;
+        cap.scheduledSilenceCategory = null;
+        cap.scheduledSilenceRecId = null;
+        cap.scheduledSilencePerfMs = null;
+        cap.scheduledSilenceReason = null;
         if (cap.lastAnyResultRecId !== null && cap.lastAnyResultRecId !== recognitionInstanceId) {
           cap.lastAnyResultPerfMs = null;
           cap.lastAnyResultRecId = null;
@@ -3134,6 +3231,34 @@
           cap.lastTextSig = null;
           cap.lastTextLen = 0;
           cap.lastFinalSig = null;
+          cap.lastHasFinalSegment = false;
+          cap.lastHasInterimSegment = false;
+          cap.lastAllAcceptedFinal = false;
+          cap.lastResolvedFinalStatus = null;
+        }
+
+        const hasInterimSeg = Boolean(summary.hasInterimSegment);
+        const allFinal =
+          typeof summary.allAcceptedFinal === 'boolean'
+            ? summary.allAcceptedFinal
+            : Boolean(summary.hasFinal && !hasInterimSeg);
+        const hasFinalSeg =
+          typeof summary.hasFinalSegment === 'boolean'
+            ? summary.hasFinalSegment
+            : Boolean(summary.hasFinal);
+        const resolvedFinal =
+          typeof summary.resolvedFinalStatus === 'boolean'
+            ? summary.resolvedFinalStatus
+            : summary.resolvedFinalStatus === null
+              ? null
+              : allFinal;
+
+        cap.lastHasFinalSegment = hasFinalSeg;
+        cap.lastHasInterimSegment = hasInterimSeg;
+        cap.lastAllAcceptedFinal = allFinal;
+        cap.lastResolvedFinalStatus = resolvedFinal;
+        if (typeof summary.voiceBuildId === 'string' && summary.voiceBuildId) {
+          cap.voiceBuildId = summary.voiceBuildId;
         }
 
         cap.hadSpeechStartBeforeT1 = Boolean(
@@ -3147,10 +3272,14 @@
           cap.lastChangedResultPerfMs = resultPerfMs;
           cap.lastChangedResultRecId = recognitionInstanceId;
         }
-        if (summary.hasFinal && summary.finalSig !== cap.lastFinalSig) {
-          cap.lastFinalSig = summary.finalSig;
+        if (allFinal) {
+          cap.lastFinalSig = summary.finalSig || summary.textSig;
           cap.lastFinalResultPerfMs = resultPerfMs;
           cap.lastFinalResultRecId = recognitionInstanceId;
+        } else {
+          cap.lastFinalSig = null;
+          cap.lastFinalResultPerfMs = null;
+          cap.lastFinalResultRecId = null;
         }
       };
 
@@ -3435,11 +3564,20 @@
     }
 
     const activeSpec = getActivePiperVoiceSpec();
+    const telSnap = getVoiceTelemetrySnapshot();
+    const voiceBuildId =
+      typeof snap.voiceBuildId === 'string' && snap.voiceBuildId
+        ? snap.voiceBuildId
+        : telSnap && typeof telSnap.voiceBuildId === 'string'
+          ? telSnap.voiceBuildId
+          : null;
     state.voiceDelayTurnSeq += 1;
     const trace = {
       id: state.voiceDelayTurnSeq,
       turnId,
       speechRunId: null,
+      appBuildId: APP_BUILD_ID,
+      voiceBuildId,
       timeLabel: formatVoiceDelayTimeLabel(new Date()),
       status: 'in_progress', // 'in_progress' | 'completed' | 'interrupted' | 'incomplete'
       interruptedStage: null,
@@ -3454,6 +3592,21 @@
       t0Source,
       t1Source,
       t1IsFinal,
+      t1HasFinalSegment: Boolean(snap.lastHasFinalSegment),
+      t1HasInterimSegment: Boolean(snap.lastHasInterimSegment),
+      t1AllAcceptedFinal: Boolean(snap.lastAllAcceptedFinal),
+      t1ResolvedFinalStatus:
+        typeof snap.lastResolvedFinalStatus === 'boolean' ? snap.lastResolvedFinalStatus : null,
+      scheduledSilenceDelayMs:
+        typeof snap.scheduledSilenceDelayMs === 'number' ? snap.scheduledSilenceDelayMs : null,
+      scheduledResolvedIsFinal:
+        typeof snap.scheduledResolvedIsFinal === 'boolean' ? snap.scheduledResolvedIsFinal : null,
+      scheduledSilenceCategory:
+        typeof snap.scheduledSilenceCategory === 'string' ? snap.scheduledSilenceCategory : null,
+      scheduledSilenceRecId:
+        typeof snap.scheduledSilenceRecId === 'number' ? snap.scheduledSilenceRecId : null,
+      scheduledSilenceReason:
+        typeof snap.scheduledSilenceReason === 'string' ? snap.scheduledSilenceReason : null,
       t0RecId,
       t1RecId,
       sttRestartCountSinceT0,
@@ -3673,13 +3826,41 @@
       ? `null (${p.unavailableReason || 'voix navigateur'})`
       : 'null (non atteint)';
 
+    const t1Tag = trace.t1IsFinal
+      ? 'isFinal'
+      : trace.t1HasFinalSegment
+        ? trace.t1ResolvedFinalStatus === null
+          ? 'partiel_final+statut_incertain'
+          : 'partiel_final+interim'
+        : trace.t1ResolvedFinalStatus === null && trace.t1Source === 'last_result_interim'
+          ? 'statut_incertain'
+          : trace.t1Source === 'last_result_interim'
+            ? 'interim_provisoire'
+            : trace.t1Source;
+    const t1ResolvedLabel =
+      trace.t1ResolvedFinalStatus === true
+        ? 'true'
+        : trace.t1ResolvedFinalStatus === false
+          ? 'false'
+          : 'null';
+    const timerDelayLabel =
+      typeof trace.scheduledSilenceDelayMs === 'number'
+        ? `${trace.scheduledSilenceDelayMs} ms`
+        : 'null';
+    const timerResolvedLabel =
+      trace.scheduledResolvedIsFinal === true
+        ? 'true'
+        : trace.scheduledResolvedIsFinal === false
+          ? 'false'
+          : 'null';
+
     return [
       `[Tour #${trace.id} · ${trace.timeLabel || '--:--:--'} · ${statusText} · ${trace.voiceEngine} · ${trace.model}]`,
-      `${totalSummary} | U=${trace.userChars} car | R=${trace.replyChars} car`,
+      `${totalSummary} | U=${trace.userChars} car | R=${trace.replyChars} car | build=${trace.appBuildId || 'unknown'}/${trace.voiceBuildId || 'unknown'}`,
       `  T0  (fin parole)          : ${m.t0PerfMs !== null ? '0.0 ms' : 'null (indisponible)'} [${trace.t0Source}]`,
-      `  T1  (STT final)           : ${fmtRelativeFromT0(trace, m.t1PerfMs, 'null (indisponible)')} [${trace.t1IsFinal ? 'isFinal' : trace.t1Source === 'last_result_interim' ? 'interim_provisoire' : trace.t1Source}] | T1-T0 = ${fmtMsOrNull(d.t1MinusT0Ms, 'null')}`,
-      `      └─ diag STT: t0RecId=${trace.t0RecId ?? 'null'} | t1RecId=${trace.t1RecId ?? 'null'} | restarts=${trace.sttRestartCountSinceT0 ?? 0} | speechStart=${trace.hadSpeechStartBeforeT1 ? 'oui' : 'non'} | t0T1Valid=${trace.t0T1Valid ? 'oui' : 'non'}${trace.t0T1InvalidReason ? ' (' + trace.t0T1InvalidReason + ')' : ''}`,
-      `  T2a (envoi tour vocal)    : ${fmtRelativeFromT0(trace, m.t2aPerfMs)} | T2a-T1 = ${fmtMsOrNull(d.t2aMinusT1Ms, 'null')}`,
+      `  T1  (STT final)           : ${fmtRelativeFromT0(trace, m.t1PerfMs, 'null (indisponible)')} [${t1Tag}] | T1-T0 = ${fmtMsOrNull(d.t1MinusT0Ms, 'null')}`,
+      `      └─ diag STT: t0RecId=${trace.t0RecId ?? 'null'} | t1RecId=${trace.t1RecId ?? 'null'} | restarts=${trace.sttRestartCountSinceT0 ?? 0} | speechStart=${trace.hadSpeechStartBeforeT1 ? 'oui' : 'non'} | segFinal=${trace.t1HasFinalSegment ? 'oui' : 'non'} | interim=${trace.t1HasInterimSegment ? 'oui' : 'non'} | allFinal=${trace.t1AllAcceptedFinal ? 'oui' : 'non'} | resolvedFinal=${t1ResolvedLabel} | t0T1Valid=${trace.t0T1Valid ? 'oui' : 'non'}${trace.t0T1InvalidReason ? ' (' + trace.t0T1InvalidReason + ')' : ''}`,
+      `  T2a (envoi tour vocal)    : ${fmtRelativeFromT0(trace, m.t2aPerfMs)} | T2a-T1 = ${fmtMsOrNull(d.t2aMinusT1Ms, 'null')} | timer=${timerDelayLabel} (${trace.scheduledSilenceCategory || 'n/a'}, resolvedFinal=${timerResolvedLabel})`,
       `  T2b (début fetch Gemini)  : ${fmtRelativeFromT0(trace, m.t2bPerfMs)} | T2b-T2a = ${fmtMsOrNull(d.t2bMinusT2aMs, 'null')}`,
       `      └─ attentes pré-Gemini: pendingExt=${fmtMsOrNull(pg.pendingExtractionWaitMs, 'null')} (${pg.hadPendingExtraction ? 'active' : 'aucune'}) | météo=${fmtMsOrNull(pg.weatherWaitMs, 'null')} (${pg.weatherMode || 'n/a'}) | prepSync=${fmtMsOrNull(pg.prepSyncMs, 'null')}`,
       `      └─ détail prépa: buildPayload=${fmtMsOrNull(pg.buildPayloadMs, 'null')} | lifeSync=${fmtMsOrNull(pg.lifeSyncMs, 'null')} | memSelect=${fmtMsOrNull(pg.memorySelectionMs, 'null')} | dateFmt=${fmtMsOrNull(pg.dateFormattingMs, 'null')}`,
@@ -3705,8 +3886,14 @@
       return 'Aucune mesure vocale enregistrée pour le moment.';
     }
     const activeSpec = getActivePiperVoiceSpec();
+    const telSnap = getVoiceTelemetrySnapshot();
+    const voiceBuildId =
+      (telSnap && typeof telSnap.voiceBuildId === 'string' && telSnap.voiceBuildId) ||
+      traces[traces.length - 1].voiceBuildId ||
+      'unknown';
     const header =
       `Analyse du délai de réponse vocale (T0–T8) — RAM uniquement\n` +
+      `Build chargé en mémoire : app=${APP_BUILD_ID} | voice=${voiceBuildId}\n` +
       `Appareil/UA : ${navigator.userAgent}\n` +
       `Modèle Piper configuré : ${activeSpec.id} (${activeSpec.sampleRateLabel})\n` +
       `Tours conservés : ${traces.length}/${VOICE_DELAY_TRACE_MAX} (aucun texte ni donnée personnelle)\n` +
@@ -7257,6 +7444,34 @@
         },
         onVoiceRecognitionResultOutcome: (outcome) => {
           state.voicePendingResultOutcome = outcome || null;
+        },
+        onVoiceSilenceTimerScheduled: (info) => {
+          const cap = state.voiceDelayCapture;
+          if (!cap || !info) return;
+          cap.scheduledSilenceDelayMs =
+            typeof info.delayMs === 'number' ? info.delayMs : null;
+          cap.scheduledResolvedIsFinal =
+            typeof info.resolvedFinalStatus === 'boolean' ? info.resolvedFinalStatus : null;
+          cap.scheduledSilenceCategory =
+            typeof info.category === 'string' ? info.category : null;
+          cap.scheduledSilenceRecId =
+            typeof info.recId === 'number' ? info.recId : cap.activeRecId;
+          cap.scheduledSilenceReason =
+            typeof info.reason === 'string' ? info.reason : null;
+          cap.scheduledSilencePerfMs = getHighResNowMs();
+          if (typeof info.voiceBuildId === 'string' && info.voiceBuildId) {
+            cap.voiceBuildId = info.voiceBuildId;
+          }
+        },
+        onVoiceSilenceTimerCancelled: () => {
+          const cap = state.voiceDelayCapture;
+          if (!cap) return;
+          cap.scheduledSilenceDelayMs = null;
+          cap.scheduledResolvedIsFinal = null;
+          cap.scheduledSilenceCategory = null;
+          cap.scheduledSilenceRecId = null;
+          cap.scheduledSilencePerfMs = null;
+          cap.scheduledSilenceReason = null;
         },
         onVoiceRecognitionReset: () => {
           resetVoiceDelayCapture();

@@ -1,6 +1,8 @@
 (() => {
   'use strict';
 
+  const VOICE_MODE_BUILD_ID = 'p6c-vm-20261214';
+
   const EMOTION_PRELOAD_LIST = [
     'neutre',
     'joie',
@@ -56,9 +58,16 @@
     return h >>> 0;
   }
 
-  function computeSilenceDelayMs(transcript, options = {}) {
+  function classifySilenceDelay(transcript, options = {}) {
     const clean = String(transcript || '').replace(/\s+/g, ' ').trim();
-    if (!clean) return 1800;
+    const isFinal =
+      options && typeof options === 'object' && typeof options.isFinal === 'boolean'
+        ? options.isFinal
+        : null;
+
+    if (!clean) {
+      return { delayMs: 1800, isFinal: null, category: 'statut incertain' };
+    }
 
     const normalizedTail = clean
       .toLowerCase()
@@ -74,43 +83,45 @@
       PURE_HESITATION_RE.test(normalizedTail) ||
       (!hasTerminalPunct && HESITATION_INLINE_RE.test(normalizedTail))
     ) {
-      return 2250;
+      return { delayMs: 2250, isFinal, category: 'hésitation' };
     }
 
     const words = splitNormalizedWords(clean);
     if (words.length === 0) {
-      return 1800;
+      return { delayMs: 1800, isFinal, category: 'statut incertain' };
     }
 
     if (words.length <= 2 && !hasTerminalPunct) {
-      return 2050;
+      const shortCategory =
+        isFinal === true ? 'final standard' : isFinal === false ? 'provisoire' : 'statut incertain';
+      return { delayMs: 2050, isFinal, category: shortCategory };
     }
 
-    const isFinal =
-      options && typeof options === 'object' && typeof options.isFinal === 'boolean'
-        ? options.isFinal
-        : null;
-
     if (isFinal === null) {
-      if (hasTerminalPunct) {
-        return 1250;
-      }
-      return 1650;
+      return {
+        delayMs: hasTerminalPunct ? 1250 : 1650,
+        isFinal: null,
+        category: 'statut incertain',
+      };
     }
 
     if (isFinal === false) {
-      return 1650;
+      return { delayMs: 1650, isFinal: false, category: 'provisoire' };
     }
 
     if (hasTerminalPunct) {
-      return 950;
+      return { delayMs: 950, isFinal: true, category: 'final ponctué' };
     }
 
     if (words.length >= 8) {
-      return 1150;
+      return { delayMs: 1150, isFinal: true, category: 'final long' };
     }
 
-    return 1300;
+    return { delayMs: 1300, isFinal: true, category: 'final standard' };
+  }
+
+  function computeSilenceDelayMs(transcript, options = {}) {
+    return classifySilenceDelay(transcript, options).delayMs;
   }
 
   function isLikelyAcousticEcho(candidateText, activeSpokenText) {
@@ -197,6 +208,8 @@
       lastAcceptedResultIsFinal: null,
       lastAcceptedResultRec: null,
       lastScheduledSilenceDelayMs: null,
+      lastScheduledResolvedIsFinal: null,
+      lastScheduledSilenceCategory: null,
       silenceTimerId: null,
       restartTimerId: null,
       echoTailTimerId: null,
@@ -332,6 +345,8 @@
         voiceState.silenceTimerId = null;
       }
       voiceState.lastScheduledSilenceDelayMs = null;
+      voiceState.lastScheduledResolvedIsFinal = null;
+      voiceState.lastScheduledSilenceCategory = null;
       if (voiceState.restartTimerId !== null) {
         clearTimeout(voiceState.restartTimerId);
         voiceState.restartTimerId = null;
@@ -485,11 +500,14 @@
     }
 
     function scheduleSilenceEvaluation(explicitText = null, evalOptions = null) {
-      if (voiceState.silenceTimerId !== null) {
+      const hadTimer = voiceState.silenceTimerId !== null;
+      if (hadTimer) {
         clearTimeout(voiceState.silenceTimerId);
         voiceState.silenceTimerId = null;
       }
       voiceState.lastScheduledSilenceDelayMs = null;
+      voiceState.lastScheduledResolvedIsFinal = null;
+      voiceState.lastScheduledSilenceCategory = null;
 
       const text = explicitText !== null ? explicitText : getCombinedTranscript();
       if (
@@ -499,6 +517,9 @@
         voiceState.phase !== 'listening' ||
         voiceState.isSendingTurn
       ) {
+        if (hadTimer && bridge && typeof bridge.onVoiceSilenceTimerCancelled === 'function') {
+          bridge.onVoiceSilenceTimerCancelled('invalid_state');
+        }
         return;
       }
 
@@ -516,8 +537,25 @@
 
       const expectedSessionId = voiceState.sessionId;
       const expectedTurnId = voiceState.turnId;
-      const delayMs = computeSilenceDelayMs(text, { isFinal });
+      const decision = classifySilenceDelay(text, { isFinal });
+      const delayMs = decision.delayMs;
       voiceState.lastScheduledSilenceDelayMs = delayMs;
+      voiceState.lastScheduledResolvedIsFinal = decision.isFinal;
+      voiceState.lastScheduledSilenceCategory = decision.category;
+
+      if (bridge && typeof bridge.onVoiceSilenceTimerScheduled === 'function') {
+        bridge.onVoiceSilenceTimerScheduled({
+          delayMs,
+          resolvedFinalStatus: decision.isFinal,
+          category: decision.category,
+          voiceBuildId: VOICE_MODE_BUILD_ID,
+          reason: explicitText !== null ? 'barge_in_seed' : 'onresult',
+          recId:
+            voiceState.recognition && typeof voiceState.recognition.recognitionInstanceId === 'number'
+              ? voiceState.recognition.recognitionInstanceId
+              : null,
+        });
+      }
 
       voiceState.silenceTimerId = setTimeout(() => {
         voiceState.silenceTimerId = null;
@@ -654,6 +692,11 @@
           clearTimeout(voiceState.silenceTimerId);
           voiceState.silenceTimerId = null;
           voiceState.lastScheduledSilenceDelayMs = null;
+          voiceState.lastScheduledResolvedIsFinal = null;
+          voiceState.lastScheduledSilenceCategory = null;
+          if (bridge && typeof bridge.onVoiceSilenceTimerCancelled === 'function') {
+            bridge.onVoiceSilenceTimerCancelled('speech_start');
+          }
         }
       };
 
@@ -803,23 +846,32 @@
           return;
         }
 
-        notifyResultOutcome({
-          accepted: true,
-          rejectedAsEcho: false,
-          hasFinal: Boolean(finals),
-          textLen: mergedSessionText.length,
-          textSig: hashVoiceTextSig(mergedSessionText),
-          finalSig: finals ? hashVoiceTextSig(finals) : null,
-        });
-
+        const hasFinalSegment = Boolean(finals);
+        const hasInterimSegment = Boolean(interim);
         const resolvedFinalStatus =
           sawUncertainSlot
             ? null
-            : lastAcceptedSlotIsFinal === true && Boolean(finals) && !interim
+            : lastAcceptedSlotIsFinal === true && hasFinalSegment && !hasInterimSegment
               ? true
-              : lastAcceptedSlotIsFinal === false || Boolean(interim)
+              : lastAcceptedSlotIsFinal === false || hasInterimSegment
                 ? false
                 : null;
+        const allAcceptedFinal = resolvedFinalStatus === true;
+
+        notifyResultOutcome({
+          accepted: true,
+          rejectedAsEcho: false,
+          hasFinalSegment,
+          hasInterimSegment,
+          allAcceptedFinal,
+          resolvedFinalStatus,
+          hasFinal: allAcceptedFinal,
+          textLen: mergedSessionText.length,
+          textSig: hashVoiceTextSig(mergedSessionText),
+          finalSig: allAcceptedFinal ? hashVoiceTextSig(mergedSessionText) : null,
+          finalSegmentsSig: hasFinalSegment ? hashVoiceTextSig(finals) : null,
+          voiceBuildId: VOICE_MODE_BUILD_ID,
+        });
 
         voiceState.consecutiveStartErrors = 0;
         voiceState.consecutiveNoSpeechCount = 0;
@@ -1244,6 +1296,8 @@
           voiceState.silenceTimerId = null;
         }
         voiceState.lastScheduledSilenceDelayMs = null;
+        voiceState.lastScheduledResolvedIsFinal = null;
+        voiceState.lastScheduledSilenceCategory = null;
         if (voiceState.restartTimerId !== null) {
           clearTimeout(voiceState.restartTimerId);
           voiceState.restartTimerId = null;
@@ -1506,6 +1560,7 @@
           phase: voiceState.phase,
           echoGuardUntilMs: voiceState.echoGuardUntilMs,
           nowMs: Date.now(),
+          voiceBuildId: VOICE_MODE_BUILD_ID,
         }));
       }
       cacheDom();
@@ -1521,6 +1576,7 @@
       retryListening,
       applyPortrait,
       getState: () => ({
+        buildId: VOICE_MODE_BUILD_ID,
         isOpen: voiceState.isOpen,
         phase: voiceState.phase,
         sessionId: voiceState.sessionId,
@@ -1534,9 +1590,12 @@
         bufferedTranscript: getCombinedTranscript(),
         lastAcceptedResultIsFinal: voiceState.lastAcceptedResultIsFinal,
         lastScheduledSilenceDelayMs: voiceState.lastScheduledSilenceDelayMs,
+        lastScheduledResolvedIsFinal: voiceState.lastScheduledResolvedIsFinal,
+        lastScheduledSilenceCategory: voiceState.lastScheduledSilenceCategory,
       }),
       __testHooks: {
         splitNormalizedWords,
+        classifySilenceDelay,
         computeSilenceDelayMs,
         isLikelyAcousticEcho,
         resolveEmotionVisual,
