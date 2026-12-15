@@ -1,0 +1,1423 @@
+(() => {
+  'use strict';
+
+  const ALLOWED_EMOTIONS = Object.freeze([
+    'neutre',
+    'tristesse',
+    'rire',
+    'surprise',
+    'tendresse',
+    'joie',
+    'contrariete',
+    'colere',
+    'inquietude',
+    'amour',
+  ]);
+
+  const ALLOWED_EMOTION_SET = new Set(ALLOWED_EMOTIONS);
+
+  const EMOTION_ALIAS_MAP = Object.freeze({
+    neutre: 'neutre',
+    calme: 'neutre',
+    naturelle: 'neutre',
+    tristesse: 'tristesse',
+    triste: 'tristesse',
+    emue: 'tristesse',
+    melancolique: 'tristesse',
+    peinee: 'tristesse',
+    rire: 'rire',
+    amusee: 'rire',
+    taquine: 'rire',
+    moqueuse: 'rire',
+    hilarite: 'rire',
+    drole: 'rire',
+    surprise: 'surprise',
+    etonnee: 'surprise',
+    ebahie: 'surprise',
+    stupetaite: 'surprise',
+    stupefaite: 'surprise',
+    tendresse: 'tendresse',
+    tendre: 'tendresse',
+    rassurante: 'tendresse',
+    affectueuse: 'tendresse',
+    douce: 'tendresse',
+    bienveillante: 'tendresse',
+    recomfortante: 'tendresse',
+    reconfortante: 'tendresse',
+    joie: 'joie',
+    heureuse: 'joie',
+    joyeuse: 'joie',
+    contente: 'joie',
+    enthousiaste: 'joie',
+    ravie: 'joie',
+    contrariete: 'contrariete',
+    contraree: 'contrariete',
+    contrariee: 'contrariete',
+    boudeuse: 'contrariete',
+    vexee: 'contrariete',
+    decue: 'contrariete',
+    colere: 'colere',
+    enervee: 'colere',
+    fachee: 'colere',
+    agacee: 'colere',
+    furieuse: 'colere',
+    irritee: 'colere',
+    inquietude: 'inquietude',
+    inquiete: 'inquietude',
+    soucieuse: 'inquietude',
+    preoccupee: 'inquietude',
+    stressee: 'inquietude',
+    amour: 'amour',
+    amoureuse: 'amour',
+    passionnee: 'amour',
+    complice: 'amour',
+  });
+
+  // Seuils alignés avec la Phase 4 (fusion courte <= 26 car.) et le démarrage anticipé prudent
+  const PHASE4_SHORT_OPENER_MAX_CHARS = 26;
+  const EARLY_FIRST_PHRASE_MIN_CHARS = 30;
+  const EARLY_FIRST_PHRASE_MIN_WORDS = 4;
+
+  const NON_BREAKING_ABBREVIATIONS = new Set([
+    'm',
+    'mr',
+    'mme',
+    'mlle',
+    'dr',
+    'pr',
+    'st',
+    'ste',
+    'mgr',
+    'me',
+    'etc',
+    'ex',
+    'cf',
+    'env',
+    'av',
+    'ap',
+    'max',
+    'min',
+    'approx',
+    'hab',
+    'tel',
+    'art',
+    'vol',
+    'ch',
+    'chap',
+    'p',
+    'pp',
+    'fig',
+    'no',
+    'janv',
+    'fevr',
+    'avr',
+    'juil',
+    'sept',
+    'oct',
+    'nov',
+    'dec',
+  ]);
+
+  const DOMAIN_SUFFIXES = new Set([
+    'fr',
+    'com',
+    'net',
+    'org',
+    'io',
+    'eu',
+    'be',
+    'ch',
+    'ca',
+    'uk',
+    'de',
+    'es',
+    'it',
+    'app',
+    'dev',
+  ]);
+
+  function normalizeEmotionKey(rawEmotion) {
+    return String(rawEmotion || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z]/g, '')
+      .trim();
+  }
+
+  function normalizeEmotion(rawEmotion) {
+    const raw = rawEmotion === null || rawEmotion === undefined ? '' : String(rawEmotion);
+    const cleaned = normalizeEmotionKey(raw);
+    if (cleaned && ALLOWED_EMOTION_SET.has(cleaned)) {
+      return { valid: true, emotion: cleaned, raw };
+    }
+    if (cleaned && Object.prototype.hasOwnProperty.call(EMOTION_ALIAS_MAP, cleaned)) {
+      return { valid: true, emotion: EMOTION_ALIAS_MAP[cleaned], raw };
+    }
+    return { valid: false, emotion: null, raw };
+  }
+
+  function createStreamError(code, message, extra = {}) {
+    const err = new Error(message);
+    err.name = 'GeminiStreamError';
+    err.code = code;
+    Object.keys(extra).forEach((k) => {
+      err[k] = extra[k];
+    });
+    return err;
+  }
+
+  function toUint8ArrayIfBinary(chunk) {
+    if (chunk instanceof Uint8Array) return chunk;
+    if (chunk instanceof ArrayBuffer) return new Uint8Array(chunk);
+    if (ArrayBuffer.isView(chunk)) {
+      return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    }
+    return null;
+  }
+
+  // ---- Couche 1 : Lecteur SSE (LF / CRLF / UTF-8 en mode streaming) ----
+  function createSseEventParser(callbacks = {}) {
+    const onEvent = typeof callbacks.onEvent === 'function' ? callbacks.onEvent : () => {};
+    const onDone = typeof callbacks.onDone === 'function' ? callbacks.onDone : () => {};
+    const onError = typeof callbacks.onError === 'function' ? callbacks.onError : () => {};
+
+    const decoder = new TextDecoder('utf-8');
+    let textBuffer = '';
+    let trailingCr = false;
+    let currentEventType = '';
+    let currentEventId = null;
+    let currentDataLines = [];
+    let closed = false;
+    let doneSignaled = false;
+    let eventCount = 0;
+
+    function dispatchBufferedEvent() {
+      if (currentDataLines.length === 0 && !currentEventType && currentEventId === null) {
+        return;
+      }
+      const dataStr = currentDataLines.join('\n');
+      const evtType = currentEventType || 'message';
+      const evtId = currentEventId;
+      currentEventType = '';
+      currentEventId = null;
+      currentDataLines = [];
+
+      const trimmedData = dataStr.trim();
+      if (!trimmedData) {
+        return;
+      }
+      if (trimmedData === '[DONE]') {
+        doneSignaled = true;
+        onDone();
+        return;
+      }
+      eventCount += 1;
+      onEvent({
+        event: evtType,
+        id: evtId,
+        data: dataStr,
+      });
+    }
+
+    function processLine(line) {
+      if (line === '') {
+        dispatchBufferedEvent();
+        return;
+      }
+      if (line.charCodeAt(0) === 58 /* ':' */) {
+        // Commentaire SSE ignoré
+        return;
+      }
+      const colonIdx = line.indexOf(':');
+      let field = line;
+      let value = '';
+      if (colonIdx !== -1) {
+        field = line.slice(0, colonIdx);
+        value = line.slice(colonIdx + 1);
+        if (value.charCodeAt(0) === 32 /* ' ' */) {
+          value = value.slice(1);
+        }
+      }
+      if (field === 'data') {
+        currentDataLines.push(value);
+      } else if (field === 'event') {
+        currentEventType = value;
+      } else if (field === 'id' && value.indexOf('\u0000') === -1) {
+        currentEventId = value;
+      }
+    }
+
+    function appendDecodedText(decodedChunk) {
+      if (!decodedChunk) return;
+      let chunk = decodedChunk;
+      if (trailingCr) {
+        trailingCr = false;
+        if (chunk.charCodeAt(0) === 10 /* '\n' */) {
+          chunk = chunk.slice(1);
+        }
+        // Fin de ligne précédente déjà prête après le '\r'
+        textBuffer += '\n';
+      }
+
+      if (chunk.length > 0 && chunk.charCodeAt(chunk.length - 1) === 13 /* '\r' */) {
+        trailingCr = true;
+        chunk = chunk.slice(0, -1);
+      }
+
+      const normalized = chunk.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      textBuffer += normalized;
+
+      let nlIdx = textBuffer.indexOf('\n');
+      while (nlIdx !== -1) {
+        const line = textBuffer.slice(0, nlIdx);
+        textBuffer = textBuffer.slice(nlIdx + 1);
+        processLine(line);
+        if (closed) break;
+        nlIdx = textBuffer.indexOf('\n');
+      }
+    }
+
+    function push(chunk) {
+      if (closed || chunk === null || chunk === undefined) return;
+      try {
+        const binary = toUint8ArrayIfBinary(chunk);
+        const text = binary !== null ? decoder.decode(binary, { stream: true }) : String(chunk);
+        appendDecodedText(text);
+      } catch (err) {
+        closed = true;
+        onError(
+          createStreamError('SSE_DECODE_ERROR', 'Erreur de décodage SSE/UTF-8.', {
+            cause: err,
+          })
+        );
+      }
+    }
+
+    function finish() {
+      if (closed) {
+        return { eventCount, doneSignaled };
+      }
+      closed = true;
+      try {
+        const flushed = decoder.decode();
+        if (flushed) {
+          appendDecodedText(flushed);
+        }
+        if (trailingCr) {
+          trailingCr = false;
+          textBuffer += '\n';
+        }
+        if (textBuffer.length > 0) {
+          const remaining = textBuffer.split('\n');
+          textBuffer = '';
+          for (let i = 0; i < remaining.length; i += 1) {
+            if (i === remaining.length - 1 && remaining[i] === '') {
+              // Déjà traité par fin de ligne
+              continue;
+            }
+            processLine(remaining[i]);
+          }
+        }
+        dispatchBufferedEvent();
+      } catch (err) {
+        onError(
+          createStreamError('SSE_FLUSH_ERROR', 'Erreur lors de la fermeture du flux SSE.', {
+            cause: err,
+          })
+        );
+      }
+      return { eventCount, doneSignaled };
+    }
+
+    return {
+      push,
+      finish,
+      isClosed: () => closed,
+      getEventCount: () => eventCount,
+    };
+  }
+
+  // ---- Couche 2 : Filtrage GenerateContentResponse Gemini ----
+  function extractGeminiSsePayload(rawJsonOrObj) {
+    let payload = rawJsonOrObj;
+    if (typeof rawJsonOrObj === 'string') {
+      try {
+        payload = JSON.parse(rawJsonOrObj);
+      } catch (err) {
+        return {
+          ok: false,
+          error: createStreamError('SSE_JSON_PARSE_ERROR', 'Événement SSE JSON invalide.', {
+            cause: err,
+          }),
+          text: '',
+          thoughtPartsIgnored: 0,
+          finishReason: null,
+          usageMetadata: null,
+        };
+      }
+    }
+
+    if (!payload || typeof payload !== 'object') {
+      return {
+        ok: false,
+        error: createStreamError('SSE_INVALID_PAYLOAD', 'Payload SSE Gemini vide ou non objet.'),
+        text: '',
+        thoughtPartsIgnored: 0,
+        finishReason: null,
+        usageMetadata: null,
+      };
+    }
+
+    if (payload.error && typeof payload.error === 'object') {
+      const code = payload.error.code || payload.error.status || 'SSE_INLINE_ERROR';
+      const msg = payload.error.message || 'Erreur inline reçue dans le flux Gemini.';
+      return {
+        ok: false,
+        error: createStreamError('GEMINI_INLINE_ERROR', String(msg), {
+          httpStatus: typeof payload.error.code === 'number' ? payload.error.code : null,
+          apiStatus: payload.error.status ? String(payload.error.status) : null,
+          apiCode: code,
+        }),
+        text: '',
+        thoughtPartsIgnored: 0,
+        finishReason: null,
+        usageMetadata: payload.usageMetadata || null,
+      };
+    }
+
+    const blockReason =
+      payload.promptFeedback && payload.promptFeedback.blockReason
+        ? String(payload.promptFeedback.blockReason)
+        : null;
+    if (blockReason) {
+      return {
+        ok: false,
+        error: createStreamError(
+          'GEMINI_BLOCKED',
+          'Réponse bloquée par le filtre Gemini (' + blockReason + ').',
+          { finishReason: blockReason }
+        ),
+        text: '',
+        thoughtPartsIgnored: 0,
+        finishReason: blockReason,
+        usageMetadata: payload.usageMetadata || null,
+      };
+    }
+
+    const candidates = Array.isArray(payload.candidates) ? payload.candidates : [];
+    const candidate = candidates[0] || null;
+    const finishReason =
+      candidate && typeof candidate.finishReason === 'string' && candidate.finishReason
+        ? candidate.finishReason
+        : null;
+
+    let text = '';
+    let thoughtPartsIgnored = 0;
+    const parts =
+      candidate && candidate.content && Array.isArray(candidate.content.parts)
+        ? candidate.content.parts
+        : [];
+
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (!part || typeof part !== 'object') continue;
+      if (part.thought === true) {
+        thoughtPartsIgnored += 1;
+        continue;
+      }
+      if (typeof part.text === 'string' && part.text.length > 0) {
+        text += part.text;
+      }
+    }
+
+    let usageMetadata = null;
+    if (payload.usageMetadata && typeof payload.usageMetadata === 'object') {
+      const u = payload.usageMetadata;
+      usageMetadata = {
+        promptTokenCount: Number.isFinite(u.promptTokenCount) ? u.promptTokenCount : null,
+        candidatesTokenCount: Number.isFinite(u.candidatesTokenCount)
+          ? u.candidatesTokenCount
+          : null,
+        totalTokenCount: Number.isFinite(u.totalTokenCount) ? u.totalTokenCount : null,
+        thoughtsTokenCount: Number.isFinite(u.thoughtsTokenCount) ? u.thoughtsTokenCount : null,
+      };
+    }
+
+    if (finishReason && finishReason !== 'STOP') {
+      return {
+        ok: false,
+        error: createStreamError(
+          'GEMINI_FINISH_REASON',
+          'Génération Gemini interrompue (' + finishReason + ').',
+          { finishReason }
+        ),
+        text,
+        thoughtPartsIgnored,
+        finishReason,
+        usageMetadata,
+      };
+    }
+
+    return {
+      ok: true,
+      error: null,
+      text,
+      thoughtPartsIgnored,
+      finishReason,
+      usageMetadata,
+    };
+  }
+
+  // ---- Couche 3 : Automate d'états JSON incrémental ----
+  function isJsonWhitespace(ch) {
+    return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+  }
+
+  function isHexDigit(ch) {
+    const code = ch.charCodeAt(0);
+    return (
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 70) ||
+      (code >= 97 && code <= 102)
+    );
+  }
+
+  function createIncrementalJsonReplyParser() {
+    let rawBuffer = '';
+    let state = 'ROOT_WAIT_OPEN';
+    let invalidReason = null;
+    let finished = false;
+    let jsonValid = false;
+    let parsedObject = null;
+
+    // Contexte clé / valeur au niveau racine
+    let currentKey = '';
+    let emotionRaw = null;
+    let emotionComplete = false;
+    let emotionValid = false;
+    let emotionValue = null;
+    let replyDecodedBuffer = '';
+    let replySeen = false;
+    let replyComplete = false;
+
+    // Contexte lecture de chaîne JSON (partagé entre clé, valeur cible, valeur ignorée)
+    let strTarget = 'KEY'; // 'KEY' | 'EMOTION' | 'REPLY' | 'SKIP_VALUE' | 'SKIP_COMPOUND'
+    let strReturnState = 'OBJ_AFTER_KEY';
+    let strBuffer = '';
+    let strEscape = false;
+    let strUnicodeHex = null;
+    let pendingHighSurrogate = null;
+
+    // Contexte saut d'objet/tableau/primitive sur clé inconnue
+    let skipStack = [];
+
+    function fail(reason) {
+      if (state === 'INVALID') return;
+      state = 'INVALID';
+      invalidReason = reason;
+      jsonValid = false;
+    }
+
+    function emitDecodedCharToTarget(ch) {
+      if (strTarget === 'KEY') {
+        strBuffer += ch;
+      } else if (strTarget === 'EMOTION') {
+        if (emotionRaw === null) emotionRaw = '';
+        emotionRaw += ch;
+      } else if (strTarget === 'REPLY') {
+        replyDecodedBuffer += ch;
+      }
+      // SKIP_VALUE / SKIP_COMPOUND : aucune accumulation requise
+    }
+
+    function flushPendingSurrogate() {
+      if (pendingHighSurrogate !== null) {
+        emitDecodedCharToTarget(String.fromCharCode(pendingHighSurrogate));
+        pendingHighSurrogate = null;
+      }
+    }
+
+    function appendCodeUnitToTarget(codeUnit) {
+      if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+        flushPendingSurrogate();
+        pendingHighSurrogate = codeUnit;
+        return;
+      }
+      if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+        if (pendingHighSurrogate !== null) {
+          const cp = ((pendingHighSurrogate - 0xd800) << 10) + (codeUnit - 0xdc00) + 0x10000;
+          pendingHighSurrogate = null;
+          emitDecodedCharToTarget(String.fromCodePoint(cp));
+          return;
+        }
+        emitDecodedCharToTarget(String.fromCharCode(codeUnit));
+        return;
+      }
+      flushPendingSurrogate();
+      emitDecodedCharToTarget(String.fromCharCode(codeUnit));
+    }
+
+    function beginString(target, returnState) {
+      strTarget = target;
+      strReturnState = returnState;
+      strBuffer = '';
+      strEscape = false;
+      strUnicodeHex = null;
+      pendingHighSurrogate = null;
+      if (target === 'EMOTION' && emotionRaw === null) {
+        emotionRaw = '';
+      }
+      if (target === 'REPLY') {
+        replySeen = true;
+      }
+      state = 'IN_STRING';
+    }
+
+    function finishString() {
+      flushPendingSurrogate();
+      if (strTarget === 'KEY') {
+        currentKey = strBuffer;
+        strBuffer = '';
+      } else if (strTarget === 'EMOTION') {
+        emotionComplete = true;
+        const norm = normalizeEmotion(emotionRaw);
+        emotionValid = norm.valid;
+        emotionValue = norm.valid ? norm.emotion : null;
+      } else if (strTarget === 'REPLY') {
+        replyComplete = true;
+      }
+      state = strReturnState;
+    }
+
+    function stepStringChar(ch) {
+      if (strUnicodeHex !== null) {
+        if (!isHexDigit(ch)) {
+          fail('Séquence Unicode \\uXXXX invalide.');
+          return;
+        }
+        strUnicodeHex += ch;
+        if (strUnicodeHex.length === 4) {
+          const cu = parseInt(strUnicodeHex, 16);
+          strUnicodeHex = null;
+          appendCodeUnitToTarget(cu);
+        }
+        return;
+      }
+
+      if (strEscape) {
+        strEscape = false;
+        switch (ch) {
+          case '"':
+            flushPendingSurrogate();
+            emitDecodedCharToTarget('"');
+            return;
+          case '\\':
+            flushPendingSurrogate();
+            emitDecodedCharToTarget('\\');
+            return;
+          case '/':
+            flushPendingSurrogate();
+            emitDecodedCharToTarget('/');
+            return;
+          case 'b':
+            flushPendingSurrogate();
+            emitDecodedCharToTarget('\b');
+            return;
+          case 'f':
+            flushPendingSurrogate();
+            emitDecodedCharToTarget('\f');
+            return;
+          case 'n':
+            flushPendingSurrogate();
+            emitDecodedCharToTarget('\n');
+            return;
+          case 'r':
+            flushPendingSurrogate();
+            emitDecodedCharToTarget('\r');
+            return;
+          case 't':
+            flushPendingSurrogate();
+            emitDecodedCharToTarget('\t');
+            return;
+          case 'u':
+            strUnicodeHex = '';
+            return;
+          default:
+            fail('Séquence d’échappement JSON invalide: \\' + ch);
+            return;
+        }
+      }
+
+      if (ch === '\\') {
+        strEscape = true;
+        return;
+      }
+      if (ch === '"') {
+        finishString();
+        return;
+      }
+      if (ch.charCodeAt(0) < 0x20) {
+        fail('Caractère de contrôle non échappé dans une chaîne JSON.');
+        return;
+      }
+
+      const cu = ch.charCodeAt(0);
+      if (cu >= 0xd800 && cu <= 0xdfff) {
+        appendCodeUnitToTarget(cu);
+      } else {
+        flushPendingSurrogate();
+        emitDecodedCharToTarget(ch);
+      }
+    }
+
+    function stepSkipCompound(ch) {
+      if (isJsonWhitespace(ch)) return;
+      if (ch === '"') {
+        beginString('SKIP_COMPOUND', 'SKIP_COMPOUND');
+        return;
+      }
+      if (ch === '{' || ch === '[') {
+        skipStack.push(ch === '{' ? '}' : ']');
+        return;
+      }
+      if (ch === '}' || ch === ']') {
+        const expected = skipStack.pop();
+        if (ch !== expected) {
+          fail('Délimiteur de fermeture JSON inattendu: ' + ch);
+          return;
+        }
+        if (skipStack.length === 0) {
+          state = 'OBJ_AFTER_VALUE';
+        }
+      }
+    }
+
+    function stepChar(ch) {
+      if (state === 'INVALID') return;
+
+      if (state === 'IN_STRING') {
+        stepStringChar(ch);
+        return;
+      }
+
+      if (state === 'SKIP_COMPOUND') {
+        stepSkipCompound(ch);
+        return;
+      }
+
+      if (state === 'SKIP_PRIMITIVE') {
+        if (isJsonWhitespace(ch) || ch === ',' || ch === '}') {
+          state = 'OBJ_AFTER_VALUE';
+          // Réévaluer le délimiteur dans OBJ_AFTER_VALUE
+          stepChar(ch);
+          return;
+        }
+        return;
+      }
+
+      if (isJsonWhitespace(ch)) {
+        return;
+      }
+
+      switch (state) {
+        case 'ROOT_WAIT_OPEN':
+          if (ch === '{') {
+            state = 'OBJ_EXPECT_KEY_OR_END';
+          } else {
+            fail('Le flux JSON doit commencer par "{".');
+          }
+          return;
+
+        case 'OBJ_EXPECT_KEY_OR_END':
+          if (ch === '}') {
+            state = 'ROOT_DONE';
+          } else if (ch === '"') {
+            beginString('KEY', 'OBJ_AFTER_KEY');
+          } else {
+            fail('Clé JSON attendue.');
+          }
+          return;
+
+        case 'OBJ_EXPECT_KEY':
+          if (ch === '"') {
+            beginString('KEY', 'OBJ_AFTER_KEY');
+          } else {
+            fail('Clé JSON attendue après virgule.');
+          }
+          return;
+
+        case 'OBJ_AFTER_KEY':
+          if (ch === ':') {
+            state = 'OBJ_EXPECT_VALUE';
+          } else {
+            fail('":" attendu après la clé JSON.');
+          }
+          return;
+
+        case 'OBJ_EXPECT_VALUE':
+          if (ch === '"') {
+            if (currentKey === 'emotion') {
+              beginString('EMOTION', 'OBJ_AFTER_VALUE');
+            } else if (currentKey === 'reply') {
+              beginString('REPLY', 'OBJ_AFTER_VALUE');
+            } else {
+              beginString('SKIP_VALUE', 'OBJ_AFTER_VALUE');
+            }
+          } else if (ch === '{' || ch === '[') {
+            skipStack = [ch === '{' ? '}' : ']'];
+            state = 'SKIP_COMPOUND';
+          } else if (
+            ch === 't' ||
+            ch === 'f' ||
+            ch === 'n' ||
+            ch === '-' ||
+            (ch >= '0' && ch <= '9')
+          ) {
+            state = 'SKIP_PRIMITIVE';
+          } else {
+            fail('Valeur JSON invalide pour la clé "' + currentKey + '".');
+          }
+          return;
+
+        case 'OBJ_AFTER_VALUE':
+          if (ch === ',') {
+            state = 'OBJ_EXPECT_KEY';
+          } else if (ch === '}') {
+            state = 'ROOT_DONE';
+          } else {
+            fail('"," ou "}" attendu après une valeur JSON.');
+          }
+          return;
+
+        case 'ROOT_DONE':
+          fail('Contenu inattendu après la fermeture du JSON racine.');
+          return;
+
+        default:
+          fail('État interne JSON inconnu.');
+      }
+    }
+
+    function push(fragment) {
+      if (fragment === null || fragment === undefined || finished) {
+        return getState();
+      }
+      const str = String(fragment);
+      if (!str) return getState();
+      rawBuffer += str;
+      for (let i = 0; i < str.length; i += 1) {
+        if (state === 'INVALID') break;
+        stepChar(str[i]);
+      }
+      return getState();
+    }
+
+    function finish() {
+      if (finished) return getState();
+      finished = true;
+
+      if (state === 'INVALID') {
+        jsonValid = false;
+        return getState();
+      }
+
+      if (state !== 'ROOT_DONE') {
+        fail('JSON tronqué ou incomplet en fin de flux.');
+        return getState();
+      }
+
+      try {
+        const parsed = JSON.parse(rawBuffer);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          fail('Le JSON final doit être un objet.');
+          return getState();
+        }
+        parsedObject = parsed;
+
+        if (typeof parsed.emotion === 'string') {
+          emotionRaw = parsed.emotion;
+          emotionComplete = true;
+          const norm = normalizeEmotion(parsed.emotion);
+          emotionValid = norm.valid;
+          emotionValue = norm.valid ? norm.emotion : null;
+        } else {
+          emotionComplete = Object.prototype.hasOwnProperty.call(parsed, 'emotion');
+          emotionValid = false;
+          emotionValue = null;
+        }
+
+        if (typeof parsed.reply === 'string') {
+          replyDecodedBuffer = parsed.reply;
+          replySeen = true;
+          replyComplete = true;
+          jsonValid = true;
+        } else {
+          fail('Le champ obligatoire "reply" est absent ou non textuel.');
+        }
+      } catch (err) {
+        fail('Validation JSON.parse() échouée: ' + (err && err.message ? err.message : 'invalide'));
+      }
+
+      return getState();
+    }
+
+    function getState() {
+      const jsonComplete = state === 'ROOT_DONE';
+      const jsonInvalid = state === 'INVALID';
+      return {
+        rawLength: rawBuffer.length,
+        state,
+        emotionRaw,
+        emotionValue,
+        emotionComplete,
+        emotionValid,
+        replyDecodedBuffer,
+        replySeen,
+        replyComplete,
+        jsonComplete,
+        jsonValid,
+        jsonInvalid,
+        error: invalidReason,
+        parsedObject,
+      };
+    }
+
+    return {
+      push,
+      finish,
+      getState,
+    };
+  }
+
+  // ---- Couche 4 : Détection sûre de la première phrase pour Piper ----
+  function countWords(text) {
+    const clean = String(text || '').trim();
+    if (!clean) return 0;
+    const matches = clean.match(/[\p{L}\p{N}]+/gu);
+    return matches ? matches.length : 0;
+  }
+
+  function isNonBreakingDotAt(text, dotIndex) {
+    // 1. Nombre décimal ou point suivi immédiatement d'un chiffre (ex: 14.5 ou 14. encore suivi de 5)
+    const prevChar = dotIndex > 0 ? text[dotIndex - 1] : '';
+    const nextChar = dotIndex + 1 < text.length ? text[dotIndex + 1] : '';
+    if (/\d/.test(prevChar) && /\d/.test(nextChar)) {
+      return true;
+    }
+
+    // 2. Points de suspension "..." non terminés ou en cours
+    if (nextChar === '.' || prevChar === '.') {
+      // Vérifie s'il s'agit du dernier point de "..."
+      if (nextChar === '.') {
+        return true;
+      }
+    }
+
+    // 3. Nom de domaine / URL (ex: pauline.fr, www.example.com)
+    if (/[a-zA-Z]/.test(prevChar) && /[a-zA-Z]/.test(nextChar)) {
+      return true;
+    }
+
+    // Extraire le mot immédiatement avant le point
+    const before = text.slice(0, dotIndex);
+    const wordMatch = before.match(/([\p{L}\p{N}-]+)$/u);
+    if (wordMatch) {
+      const token = wordMatch[1];
+      const normToken = token
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '');
+
+      // Abréviation connue (M., Mme., Dr., etc., fig., ...)
+      if (NON_BREAKING_ABBREVIATIONS.has(normToken)) {
+        return true;
+      }
+
+      // Domaine suivi d'un espace (ex: "... sur pauline.fr demain")
+      const domainMatch = before.match(/[a-z0-9-]+\.([a-z]{2,5})$/i);
+      if (domainMatch && DOMAIN_SUFFIXES.has(domainMatch[1].toLowerCase())) {
+        return true;
+      }
+
+      // Initiale simple en majuscule (ex: "J. Dupont" ou "A. B.")
+      if (token.length === 1 && /^\p{Lu}$/u.test(token)) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  function findSentenceEndIndices(text, isFinalText) {
+    const indices = [];
+    const len = text.length;
+    let i = 0;
+
+    while (i < len) {
+      const ch = text[i];
+      if (ch === '.' || ch === '!' || ch === '?' || ch === '…') {
+        // Consommer ponctuations groupées (ex: "...", "?!", "!!")
+        let endPunct = i;
+        while (
+          endPunct + 1 < len &&
+          (text[endPunct + 1] === '.' ||
+            text[endPunct + 1] === '!' ||
+            text[endPunct + 1] === '?' ||
+            text[endPunct + 1] === '…')
+        ) {
+          endPunct += 1;
+        }
+
+        const isEllipsis =
+          ch === '…' || (endPunct - i >= 2 && text.slice(i, endPunct + 1) === '...');
+        const isSingleDot = ch === '.' && endPunct === i;
+
+        if (isSingleDot && isNonBreakingDotAt(text, i)) {
+          i = endPunct + 1;
+          continue;
+        }
+
+        // Accepter fermants typographiques optionnels après ponctuation (guillemets, parenthèses)
+        let afterPunct = endPunct + 1;
+        while (
+          afterPunct < len &&
+          (text[afterPunct] === '»' ||
+            text[afterPunct] === '"' ||
+            text[afterPunct] === '”' ||
+            text[afterPunct] === ')' ||
+            text[afterPunct] === ']')
+        ) {
+          afterPunct += 1;
+        }
+
+        const atExactEnd = afterPunct === len;
+        const followedBySpace = !atExactEnd && /\s/.test(text[afterPunct]);
+
+        if (followedBySpace || (isFinalText && atExactEnd)) {
+          if (isEllipsis && followedBySpace && !isFinalText) {
+            // Pour "..." en cours de flux, ne couper que si suivi d'une majuscule (nouvelle phrase),
+            // pour éviter de couper une hésitation ("Je pensais... euh...")
+            let nextNonSpace = afterPunct;
+            while (nextNonSpace < len && /\s/.test(text[nextNonSpace])) {
+              nextNonSpace += 1;
+            }
+            if (nextNonSpace < len && /^[\p{Lu}«"(]/u.test(text[nextNonSpace])) {
+              indices.push(afterPunct);
+            }
+          } else {
+            indices.push(afterPunct);
+          }
+        }
+
+        i = afterPunct;
+        continue;
+      }
+      i += 1;
+    }
+
+    return indices;
+  }
+
+  function findFirstCompleteSentence(rawReplyText, options = {}) {
+    const isReplyComplete = Boolean(options.isReplyComplete);
+    const emotionComplete = options.emotionComplete !== undefined ? Boolean(options.emotionComplete) : true;
+    const emotionValid = options.emotionValid !== undefined ? Boolean(options.emotionValid) : true;
+
+    const text = String(rawReplyText || '').trimStart();
+    if (!text) {
+      return {
+        ready: false,
+        firstPhrase: null,
+        mode: null,
+        reason: 'empty_reply',
+      };
+    }
+
+    if (!emotionComplete || !emotionValid) {
+      return {
+        ready: false,
+        firstPhrase: null,
+        mode: null,
+        reason: !emotionComplete ? 'waiting_emotion' : 'invalid_emotion',
+      };
+    }
+
+    const endIndices = findSentenceEndIndices(text, isReplyComplete);
+
+    for (let k = 0; k < endIndices.length; k += 1) {
+      const cutIdx = endIndices[k];
+      const candidate = text.slice(0, cutIdx).trim();
+      if (!candidate || !/[\p{L}\p{N}]/u.test(candidate)) {
+        continue;
+      }
+
+      // Respect strict de la fusion courte Phase 4 (<= 26 caractères)
+      if (candidate.length <= PHASE4_SHORT_OPENER_MAX_CHARS) {
+        if (isReplyComplete && cutIdx === text.length) {
+          return {
+            ready: true,
+            firstPhrase: candidate,
+            mode: 'complete_reply',
+            reason: 'complete_short_reply',
+          };
+        }
+        // Attendre au moins la phrase suivante pour préserver la fusion courte Phase 4
+        continue;
+      }
+
+      if (
+        candidate.length >= EARLY_FIRST_PHRASE_MIN_CHARS &&
+        countWords(candidate) >= EARLY_FIRST_PHRASE_MIN_WORDS
+      ) {
+        return {
+          ready: true,
+          firstPhrase: candidate,
+          mode: k === 0 ? 'early_sentence' : 'early_merged_sentences',
+          reason: 'sentence_boundary_ready',
+        };
+      }
+    }
+
+    if (isReplyComplete) {
+      const completeTrimmed = text.trim();
+      if (completeTrimmed && /[\p{L}\p{N}]/u.test(completeTrimmed)) {
+        return {
+          ready: true,
+          firstPhrase: completeTrimmed,
+          mode: 'complete_reply',
+          reason: 'complete_reply_fallback',
+        };
+      }
+    }
+
+    return {
+      ready: false,
+      firstPhrase: null,
+      mode: null,
+      reason: 'waiting_sentence_boundary',
+    };
+  }
+
+  // ---- Couche 5 : Orchestrateur autonome de session SSE Gemini ----
+  function createGeminiStreamSession(options = {}) {
+    const onFirstPhraseReady =
+      typeof options.onFirstPhraseReady === 'function' ? options.onFirstPhraseReady : null;
+    const onEmotionReady =
+      typeof options.onEmotionReady === 'function' ? options.onEmotionReady : null;
+    const onComplete = typeof options.onComplete === 'function' ? options.onComplete : null;
+    const onError = typeof options.onError === 'function' ? options.onError : null;
+
+    const jsonParser = createIncrementalJsonReplyParser();
+    let finishReason = null;
+    let usageMetadata = null;
+    let sseEventCount = 0;
+    let usefulChunkCount = 0;
+    let thoughtPartsIgnored = 0;
+    let doneMarkerSeen = false;
+    let cancelled = false;
+    let closed = false;
+    let succeeded = false;
+    let streamError = null;
+    let firstPhraseReady = false;
+    let firstPhrase = null;
+    let firstPhraseMode = null;
+    let emotionCallbackFired = false;
+
+    function setError(err) {
+      if (streamError) return;
+      streamError = err;
+      succeeded = false;
+      if (onError) {
+        onError(err, getState());
+      }
+    }
+
+    function evaluateProgress() {
+      if (cancelled || streamError) return;
+
+      const jState = jsonParser.getState();
+      if (jState.jsonInvalid) {
+        setError(createStreamError('INVALID_JSON', jState.error || 'JSON invalide.'));
+        return;
+      }
+
+      if (!emotionCallbackFired && jState.emotionComplete) {
+        emotionCallbackFired = true;
+        if (onEmotionReady) {
+          onEmotionReady(
+            {
+              emotionValue: jState.emotionValue,
+              emotionValid: jState.emotionValid,
+              emotionRaw: jState.emotionRaw,
+            },
+            getState()
+          );
+        }
+      }
+
+      if (!firstPhraseReady && jState.replyDecodedBuffer) {
+        const extraction = findFirstCompleteSentence(jState.replyDecodedBuffer, {
+          isReplyComplete: jState.replyComplete && jState.jsonValid,
+          emotionComplete: jState.emotionComplete,
+          emotionValid: jState.emotionValid,
+        });
+        if (extraction.ready && extraction.firstPhrase) {
+          firstPhraseReady = true;
+          firstPhrase = extraction.firstPhrase;
+          firstPhraseMode = extraction.mode;
+          if (onFirstPhraseReady) {
+            onFirstPhraseReady(firstPhrase, getState());
+          }
+        }
+      }
+    }
+
+    const sseParser = createSseEventParser({
+      onEvent: (evt) => {
+        if (cancelled || streamError || closed) return;
+        sseEventCount += 1;
+
+        const extracted = extractGeminiSsePayload(evt.data);
+        thoughtPartsIgnored += extracted.thoughtPartsIgnored;
+        if (extracted.usageMetadata) {
+          usageMetadata = extracted.usageMetadata;
+        }
+        if (extracted.finishReason) {
+          finishReason = extracted.finishReason;
+        }
+
+        if (!extracted.ok) {
+          setError(extracted.error);
+          return;
+        }
+
+        if (extracted.text) {
+          usefulChunkCount += 1;
+          jsonParser.push(extracted.text);
+          evaluateProgress();
+        }
+      },
+      onDone: () => {
+        doneMarkerSeen = true;
+      },
+      onError: (err) => {
+        setError(err);
+      },
+    });
+
+    function pushChunk(chunk) {
+      if (cancelled || closed || streamError) {
+        return getState();
+      }
+      sseParser.push(chunk);
+      return getState();
+    }
+
+    function cancel(reason = 'Annulé par le client.') {
+      if (closed && cancelled) return getState();
+      cancelled = true;
+      closed = true;
+      firstPhraseReady = false;
+      firstPhrase = null;
+      firstPhraseMode = null;
+      if (!streamError) {
+        streamError = createStreamError('STREAM_CANCELLED', String(reason), {
+          cancelled: true,
+        });
+      }
+      succeeded = false;
+      if (onError) {
+        onError(streamError, getState());
+      }
+      return getState();
+    }
+
+    function finish(finishOptions = {}) {
+      if (closed) return getState();
+      closed = true;
+
+      if (cancelled) {
+        return getState();
+      }
+
+      if (finishOptions && finishOptions.premature) {
+        setError(
+          createStreamError('STREAM_PREMATURE_CLOSE', 'Fermeture prématurée du flux SSE.')
+        );
+        return getState();
+      }
+
+      sseParser.finish();
+      if (streamError) {
+        return getState();
+      }
+
+      const jState = jsonParser.finish();
+      if (jState.jsonInvalid || !jState.jsonValid) {
+        setError(
+          createStreamError(
+            jState.state === 'INVALID' && jState.error && /tronqué|incomplet/i.test(jState.error)
+              ? 'TRUNCATED_JSON'
+              : 'INVALID_JSON',
+            jState.error || 'JSON final invalide ou incomplet.'
+          )
+        );
+        return getState();
+      }
+
+      if (finishReason !== 'STOP') {
+        const code = finishReason ? 'GEMINI_FINISH_REASON' : 'MISSING_FINISH_REASON';
+        const msg = finishReason
+          ? 'Génération non terminée normalement (' + finishReason + ').'
+          : 'Flux SSE terminé sans finishReason STOP.';
+        setError(createStreamError(code, msg, { finishReason }));
+        return getState();
+      }
+
+      succeeded = true;
+      evaluateProgress();
+
+      const finalState = getState();
+      if (onComplete) {
+        onComplete(finalState);
+      }
+      return finalState;
+    }
+
+    async function consumeStream(readableOrReader) {
+      if (!readableOrReader) {
+        return finish({ premature: true });
+      }
+      const reader =
+        typeof readableOrReader.getReader === 'function'
+          ? readableOrReader.getReader()
+          : readableOrReader;
+
+      if (!reader || typeof reader.read !== 'function') {
+        throw createStreamError('INVALID_STREAM', 'Flux lisible invalide.');
+      }
+
+      try {
+        while (!cancelled && !closed && !streamError) {
+          const step = await reader.read();
+          if (step && step.done) {
+            break;
+          }
+          if (step && step.value !== undefined) {
+            pushChunk(step.value);
+          }
+        }
+        if (!closed) {
+          finish();
+        }
+      } catch (err) {
+        if (!cancelled && !streamError) {
+          setError(
+            createStreamError('STREAM_READ_ERROR', 'Erreur de lecture du flux SSE.', {
+              cause: err,
+            })
+          );
+          closed = true;
+        }
+      } finally {
+        if (typeof reader.releaseLock === 'function') {
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignorer
+          }
+        }
+      }
+      return getState();
+    }
+
+    function getState() {
+      const jState = jsonParser.getState();
+      return {
+        firstPhraseReady,
+        firstPhrase,
+        firstPhraseMode,
+        emotionRaw: jState.emotionRaw,
+        emotionValue: jState.emotionValue,
+        emotionComplete: jState.emotionComplete,
+        emotionValid: jState.emotionValid,
+        replyText: jState.replyDecodedBuffer,
+        replyComplete: jState.replyComplete,
+        jsonComplete: jState.jsonComplete,
+        jsonValid: jState.jsonValid,
+        jsonInvalid: jState.jsonInvalid,
+        finishReason,
+        usageMetadata,
+        doneMarkerSeen,
+        sseEventCount,
+        usefulChunkCount,
+        thoughtPartsIgnored,
+        cancelled,
+        closed,
+        succeeded,
+        error: streamError ? streamError.message : null,
+        errorCode: streamError ? streamError.code : null,
+      };
+    }
+
+    function getDiagnostics() {
+      const jState = jsonParser.getState();
+      return {
+        sseEventCount,
+        usefulChunkCount,
+        thoughtPartsIgnored,
+        doneMarkerSeen,
+        emotionComplete: jState.emotionComplete,
+        emotionValid: jState.emotionValid,
+        emotionValue: jState.emotionValue,
+        replyChars: jState.replyDecodedBuffer.length,
+        replyComplete: jState.replyComplete,
+        firstPhraseReady,
+        firstPhraseChars: firstPhrase ? firstPhrase.length : 0,
+        firstPhraseMode,
+        jsonComplete: jState.jsonComplete,
+        jsonValid: jState.jsonValid,
+        finishReason,
+        usageMetadata,
+        cancelled,
+        closed,
+        succeeded,
+        errorCode: streamError ? streamError.code : null,
+      };
+    }
+
+    return {
+      pushChunk,
+      finish,
+      cancel,
+      consumeStream,
+      getState,
+      getDiagnostics,
+    };
+  }
+
+  const exportedApi = {
+    ALLOWED_EMOTIONS,
+    EMOTION_ALIAS_MAP,
+    PHASE4_SHORT_OPENER_MAX_CHARS,
+    EARLY_FIRST_PHRASE_MIN_CHARS,
+    EARLY_FIRST_PHRASE_MIN_WORDS,
+    normalizeEmotion,
+    createSseEventParser,
+    extractGeminiSsePayload,
+    createIncrementalJsonReplyParser,
+    findFirstCompleteSentence,
+    createGeminiStreamSession,
+  };
+
+  if (typeof window !== 'undefined') {
+    window.PaulineGeminiStream = exportedApi;
+  } else if (typeof globalThis !== 'undefined') {
+    globalThis.PaulineGeminiStream = exportedApi;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+})();

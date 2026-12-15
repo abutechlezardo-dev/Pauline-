@@ -2893,7 +2893,7 @@
     renderPiperDiagUI();
   }
 
-  const APP_BUILD_ID = 'p6c-app-20261214';
+  const APP_BUILD_ID = 'p7b-app-20261215';
   const VOICE_DELAY_TRACE_MAX = 5;
   const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
@@ -3643,6 +3643,17 @@
         postT4PreparationMs: null,
         extractionPromptBuildMs: null,
       },
+      sse: {
+        geminiStreamMode: null,
+        sseEventCount: 0,
+        sseFirstEventMs: null,
+        sseFirstTextMs: null,
+        sseCompleteMs: null,
+        sseParseMs: null,
+        sseErrorCode: null,
+        sseFinishReason: null,
+        sseCancelled: false,
+      },
       piper: {
         voiceId: activeSpec.id,
         sampleRate: state.piper.sampleRate || activeSpec.sampleRate,
@@ -3854,6 +3865,15 @@
           ? 'false'
           : 'null';
 
+    const sseDiag = trace.sse || {};
+    const t3Line =
+      typeof m.t3PerfMs === 'number'
+        ? `  T3  (1er token Gemini)    : ${fmtRelativeFromT0(trace, m.t3PerfMs)} | T3-T2b = ${fmtMsOrNull(roundPerfDeltaMs(m.t2bPerfMs, m.t3PerfMs), 'null')}`
+        : `  T3  (1er token Gemini)    : null (${trace.t3UnavailableReason})`;
+    const sseDetailLine = sseDiag.geminiStreamMode
+      ? `      └─ SSE: mode=${sseDiag.geminiStreamMode} | events=${sseDiag.sseEventCount ?? 0} | 1erEvt=${fmtMsOrNull(sseDiag.sseFirstEventMs, 'null')} | 1erTxt=${fmtMsOrNull(sseDiag.sseFirstTextMs, 'null')} | finSSE=${fmtMsOrNull(sseDiag.sseCompleteMs, 'null')} | parse=${fmtMsOrNull(sseDiag.sseParseMs, 'null')} | finish=${sseDiag.sseFinishReason || 'null'} | err=${sseDiag.sseErrorCode || 'aucune'} | cancel=${sseDiag.sseCancelled ? 'oui' : 'non'}`
+      : null;
+
     return [
       `[Tour #${trace.id} · ${trace.timeLabel || '--:--:--'} · ${statusText} · ${trace.voiceEngine} · ${trace.model}]`,
       `${totalSummary} | U=${trace.userChars} car | R=${trace.replyChars} car | build=${trace.appBuildId || 'unknown'}/${trace.voiceBuildId || 'unknown'}`,
@@ -3864,7 +3884,8 @@
       `  T2b (début fetch Gemini)  : ${fmtRelativeFromT0(trace, m.t2bPerfMs)} | T2b-T2a = ${fmtMsOrNull(d.t2bMinusT2aMs, 'null')}`,
       `      └─ attentes pré-Gemini: pendingExt=${fmtMsOrNull(pg.pendingExtractionWaitMs, 'null')} (${pg.hadPendingExtraction ? 'active' : 'aucune'}) | météo=${fmtMsOrNull(pg.weatherWaitMs, 'null')} (${pg.weatherMode || 'n/a'}) | prepSync=${fmtMsOrNull(pg.prepSyncMs, 'null')}`,
       `      └─ détail prépa: buildPayload=${fmtMsOrNull(pg.buildPayloadMs, 'null')} | lifeSync=${fmtMsOrNull(pg.lifeSyncMs, 'null')} | memSelect=${fmtMsOrNull(pg.memorySelectionMs, 'null')} | dateFmt=${fmtMsOrNull(pg.dateFormattingMs, 'null')}`,
-      `  T3  (1er token Gemini)    : null (${trace.t3UnavailableReason})`,
+      t3Line,
+      sseDetailLine,
       `  T4  (réponse complète)    : ${fmtRelativeFromT0(trace, m.t4PerfMs)} | T4-T2b = ${fmtMsOrNull(d.t4MinusT2bMs, 'null')}`,
       `      └─ post-T4: postT4Prep=${fmtMsOrNull(postG.postT4PreparationMs, 'null')} | extPromptBuild=${fmtMsOrNull(postG.extractionPromptBuildMs, 'null')}`,
       `  T5a (début phonémisation) : ${fmtRelativeFromT0(trace, m.t5aPerfMs, piperNullMsg)} | T5a-T4 = ${fmtMsOrNull(d.t5aMinusT4Ms, 'null')}`,
@@ -3877,7 +3898,9 @@
       `  T7  (planif. Web Audio)   : ${fmtRelativeFromT0(trace, m.t7PerfMs, piperNullMsg)} | T7-T6b = ${fmtMsOrNull(d.t7MinusT6bMs, 'null')}`,
       `  T8  (1er son audible est.): ${fmtRelativeFromT0(trace, m.t8PerfMs, a.t8UnavailableReason ? 'null (' + a.t8UnavailableReason + ')' : piperNullMsg)}${t8Hint} | T8-T7 = ${fmtMsOrNull(d.t8MinusT7Ms, 'null')}`,
       `      └─ AudioCtx=${a.ctxState} | startDelay=${fmtMsOrNull(a.webAudioStartDelayMs, 'null')} | baseLat=${fmtMsOrNull(a.baseLatencyMs, 'null')} | outLat=${fmtMsOrNull(a.outputLatencyMs, 'null')}`,
-    ].join('\n');
+    ]
+      .filter((line) => line !== null)
+      .join('\n');
   }
 
   function formatVoiceDelayReport() {
@@ -6063,16 +6086,17 @@
     return buildPaulinePrompt(userMessage, timeContext);
   }
 
-  async function callGemini(promptOrPayload, jsonMode = false, options = {}) {
+  function buildGeminiRequestSpec(promptOrPayload, jsonMode = false, streamSse = false) {
     const apiKey = state.settings.apiKey.trim();
     const model =
       !state.settings.model || OBSOLETE_MODELS.has(state.settings.model)
         ? 'gemini-3.5-flash-lite'
         : state.settings.model;
+    const actionSuffix = streamSse ? ':streamGenerateContent?alt=sse' : ':generateContent';
     const endpoint =
       'https://generativelanguage.googleapis.com/v1beta/models/' +
       encodeURIComponent(model) +
-      ':generateContent';
+      actionSuffix;
 
     const generationConfig =
       jsonMode === 'chat'
@@ -6108,6 +6132,12 @@
       ];
     }
 
+    return { apiKey, model, endpoint, body };
+  }
+
+  async function callGemini(promptOrPayload, jsonMode = false, options = {}) {
+    const { apiKey, endpoint, body } = buildGeminiRequestSpec(promptOrPayload, jsonMode, false);
+
     const controller = new AbortController();
     const externalSignal = options && options.signal ? options.signal : null;
     if (externalSignal && externalSignal.aborted) {
@@ -6123,9 +6153,12 @@
 
     try {
       if (options && options.voiceTrace) {
-        options.voiceTrace.milestones.t2bPerfMs = getHighResNowMs();
-        options.voiceTrace.t3UnavailableReason =
-          'Non disponible en mode non-streaming (:generateContent)';
+        if (typeof options.voiceTrace.milestones.t2bPerfMs !== 'number') {
+          options.voiceTrace.milestones.t2bPerfMs = getHighResNowMs();
+        }
+        options.voiceTrace.t3UnavailableReason = options.isFallback
+          ? 'Fallback non-streaming (:generateContent)'
+          : 'Non disponible en mode non-streaming (:generateContent)';
       }
       const response = await fetch(endpoint, {
         method: 'POST',
@@ -6165,6 +6198,259 @@
       }
 
       return text;
+    } finally {
+      clearTimeout(timeoutId);
+      if (externalSignal) {
+        externalSignal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
+
+  async function callGeminiStreaming(promptOrPayload, jsonMode = false, options = {}) {
+    const streamApi = window.PaulineGeminiStream;
+    if (!streamApi || typeof streamApi.createGeminiStreamSession !== 'function') {
+      return callGemini(promptOrPayload, jsonMode, options);
+    }
+
+    const { apiKey, endpoint, body } = buildGeminiRequestSpec(promptOrPayload, jsonMode, true);
+    const voiceTrace = options && options.voiceTrace ? options.voiceTrace : null;
+    const externalSignal = options && options.signal ? options.signal : null;
+    if (externalSignal && externalSignal.aborted) {
+      if (voiceTrace && voiceTrace.sse) {
+        voiceTrace.sse.geminiStreamMode = 'sse';
+        voiceTrace.sse.sseCancelled = true;
+        voiceTrace.sse.sseErrorCode = 'STREAM_CANCELLED';
+      }
+      throw createTurnAbortError();
+    }
+
+    const controller = new AbortController();
+    let externalAborted = false;
+    let timedOut = false;
+    let activeReader = null;
+    const session = streamApi.createGeminiStreamSession();
+
+    const cancelActiveStream = (reason, cancelledByCaller) => {
+      try {
+        if (cancelledByCaller) {
+          session.cancel(reason);
+        }
+      } catch {
+        // Ignorer
+      }
+      if (activeReader && typeof activeReader.cancel === 'function') {
+        try {
+          activeReader.cancel().catch(() => undefined);
+        } catch {
+          // Ignorer
+        }
+      }
+      try {
+        controller.abort();
+      } catch {
+        // Ignorer
+      }
+    };
+
+    const onExternalAbort = () => {
+      externalAborted = true;
+      cancelActiveStream('Requête SSE annulée par le tour vocal.', true);
+    };
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      cancelActiveStream('Délai Gemini SSE dépassé.', false);
+    }, 30000);
+
+    const t2bPerfMs = getHighResNowMs();
+    let sseFirstEventPerfMs = null;
+    let sseFirstTextPerfMs = null;
+    let sseCompletePerfMs = null;
+    let sseParseAccumMs = 0;
+    let hadReceivedAnySseByte = false;
+
+    if (voiceTrace) {
+      voiceTrace.milestones.t2bPerfMs = t2bPerfMs;
+      voiceTrace.t3UnavailableReason = null;
+      if (voiceTrace.sse) {
+        voiceTrace.sse.geminiStreamMode = 'sse';
+      }
+    }
+
+    const syncSseTrace = (stateSnap, errorCodeOverride = null) => {
+      if (!voiceTrace || !voiceTrace.sse) return;
+      const s = stateSnap || session.getState();
+      voiceTrace.sse.sseEventCount = Number(s.sseEventCount || 0);
+      voiceTrace.sse.sseFirstEventMs = roundPerfDeltaMs(t2bPerfMs, sseFirstEventPerfMs);
+      voiceTrace.sse.sseFirstTextMs = roundPerfDeltaMs(t2bPerfMs, sseFirstTextPerfMs);
+      voiceTrace.sse.sseCompleteMs = roundPerfDeltaMs(t2bPerfMs, sseCompletePerfMs);
+      voiceTrace.sse.sseParseMs = Number(sseParseAccumMs.toFixed(2));
+      voiceTrace.sse.sseFinishReason = s.finishReason || null;
+      voiceTrace.sse.sseCancelled = Boolean(externalAborted || s.cancelled);
+      voiceTrace.sse.sseErrorCode = errorCodeOverride || s.errorCode || null;
+      const t3Candidate = sseFirstTextPerfMs !== null ? sseFirstTextPerfMs : sseFirstEventPerfMs;
+      if (typeof t3Candidate === 'number') {
+        voiceTrace.milestones.t3PerfMs = t3Candidate;
+      }
+    };
+
+    const runFallbackIfEligible = (fallbackErrorCode) => {
+      if (voiceTrace && voiceTrace.sse) {
+        voiceTrace.sse.geminiStreamMode = 'fallback';
+        voiceTrace.sse.sseErrorCode = fallbackErrorCode;
+      }
+      return callGemini(promptOrPayload, jsonMode, { ...options, isFallback: true });
+    };
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+
+      if (externalAborted || (externalSignal && externalSignal.aborted)) {
+        syncSseTrace(null, 'STREAM_CANCELLED');
+        throw createTurnAbortError();
+      }
+      if (timedOut) {
+        syncSseTrace(null, 'SSE_TIMEOUT');
+        throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+      }
+
+      if (!response.ok) {
+        const errCode = 'HTTP_' + response.status;
+        if (!hadReceivedAnySseByte && (response.status === 404 || response.status === 405 || response.status === 501)) {
+          clearTimeout(timeoutId);
+          return await runFallbackIfEligible(errCode);
+        }
+        const data = await response.json().catch(() => ({}));
+        const msg =
+          (data.error && data.error.message) ||
+          'Erreur API Gemini (' + response.status + ').';
+        syncSseTrace(null, errCode);
+        throw new Error(msg);
+      }
+
+      if (!response.body || typeof response.body.getReader !== 'function') {
+        clearTimeout(timeoutId);
+        return await runFallbackIfEligible('STREAM_UNSUPPORTED');
+      }
+
+      const reader = response.body.getReader();
+      activeReader = reader;
+
+      try {
+        while (true) {
+          if (externalAborted || (externalSignal && externalSignal.aborted)) {
+            syncSseTrace(null, 'STREAM_CANCELLED');
+            throw createTurnAbortError();
+          }
+          if (timedOut) {
+            syncSseTrace(null, 'SSE_TIMEOUT');
+            throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+          }
+
+          const step = await reader.read();
+          if (step && step.done) {
+            break;
+          }
+          if (!step || step.value === undefined || step.value === null) {
+            continue;
+          }
+          if (typeof step.value.length === 'number' ? step.value.length > 0 : String(step.value).length > 0) {
+            hadReceivedAnySseByte = true;
+          }
+
+          const chunkPerfMs = getHighResNowMs();
+          const parseStartMs = getHighResNowMs();
+          const snap = session.pushChunk(step.value);
+          sseParseAccumMs += Math.max(0, getHighResNowMs() - parseStartMs);
+
+          if (sseFirstEventPerfMs === null && snap.sseEventCount > 0) {
+            sseFirstEventPerfMs = chunkPerfMs;
+          }
+          if (sseFirstTextPerfMs === null && snap.usefulChunkCount > 0) {
+            sseFirstTextPerfMs = chunkPerfMs;
+          }
+          if (snap.errorCode) {
+            syncSseTrace(snap, snap.errorCode);
+            break;
+          }
+        }
+      } finally {
+        activeReader = null;
+        if (typeof reader.releaseLock === 'function') {
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignorer
+          }
+        }
+      }
+
+      if (externalAborted || (externalSignal && externalSignal.aborted)) {
+        syncSseTrace(null, 'STREAM_CANCELLED');
+        throw createTurnAbortError();
+      }
+      if (timedOut) {
+        syncSseTrace(null, 'SSE_TIMEOUT');
+        throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+      }
+
+      const finishStartMs = getHighResNowMs();
+      const finalState = session.finish();
+      sseParseAccumMs += Math.max(0, getHighResNowMs() - finishStartMs);
+      sseCompletePerfMs = getHighResNowMs();
+      syncSseTrace(finalState);
+
+      if (!finalState.succeeded || !finalState.jsonValid || finalState.finishReason !== 'STOP') {
+        if (finalState.errorCode === 'GEMINI_FINISH_REASON' || finalState.errorCode === 'GEMINI_BLOCKED') {
+          const reasonLabel = finalState.finishReason || finalState.errorCode;
+          throw new Error(
+            "Pauline n'a pas pu répondre sur cette formulation précise (" + reasonLabel + '). Reformule plus doucement.'
+          );
+        }
+        throw new Error(finalState.error || 'Réponse Gemini SSE invalide ou incomplète.');
+      }
+
+      const cleanReply = String(finalState.replyText || '').trim();
+      if (!cleanReply) {
+        throw new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
+      }
+
+      const normalizedEmotion =
+        window.PaulineContext && typeof window.PaulineContext.normalizePaulineEmotion === 'function'
+          ? window.PaulineContext.normalizePaulineEmotion(
+              finalState.emotionRaw || finalState.emotionValue,
+              'neutre'
+            )
+          : finalState.emotionValue || 'neutre';
+
+      return {
+        reply: cleanReply,
+        emotion: normalizedEmotion,
+        __fromSseStream: true,
+      };
+    } catch (err) {
+      if (timedOut && !externalAborted) {
+        syncSseTrace(null, 'SSE_TIMEOUT');
+        throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+      }
+      if (externalAborted || (err && err.name === 'AbortError')) {
+        syncSseTrace(null, 'STREAM_CANCELLED');
+        if (err && err.name === 'AbortError') throw err;
+        throw createTurnAbortError();
+      }
+      const snap = session.getState();
+      syncSseTrace(snap, (voiceTrace && voiceTrace.sse && voiceTrace.sse.sseErrorCode) || snap.errorCode || 'SSE_FETCH_ERROR');
+      throw err;
     } finally {
       clearTimeout(timeoutId);
       if (externalSignal) {
@@ -6485,18 +6771,33 @@
         );
       }
 
-      const rawReply = await callGemini(chatPayload, window.PaulineContext ? 'chat' : false, {
-        signal,
-        voiceTrace,
-      });
+      const useVoiceSseStream =
+        Boolean(options && options.voiceMode) &&
+        Boolean(
+          window.PaulineGeminiStream &&
+            typeof window.PaulineGeminiStream.createGeminiStreamSession === 'function'
+        );
+
+      const rawReply = useVoiceSseStream
+        ? await callGeminiStreaming(chatPayload, window.PaulineContext ? 'chat' : false, {
+            signal,
+            voiceTrace,
+          })
+        : await callGemini(chatPayload, window.PaulineContext ? 'chat' : false, {
+            signal,
+            voiceTrace,
+          });
 
       if (isTurnStale()) {
         throw createTurnAbortError();
       }
 
-      const parsedReply = window.PaulineContext
-        ? window.PaulineContext.parsePaulineChatResponse(rawReply)
-        : { reply: String(rawReply || '').trim(), emotion: 'neutre' };
+      const parsedReply =
+        rawReply && typeof rawReply === 'object' && rawReply.__fromSseStream
+          ? { reply: rawReply.reply, emotion: rawReply.emotion }
+          : window.PaulineContext
+            ? window.PaulineContext.parsePaulineChatResponse(rawReply)
+            : { reply: String(rawReply || '').trim(), emotion: 'neutre' };
 
       if (!parsedReply.reply) {
         throw new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
