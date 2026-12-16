@@ -724,12 +724,12 @@ function assertNoSensitiveLeak(h, forbiddenFragments = []) {
 
 test('01. Erreurs inline 429, 503, 400, 401, 403 et champs absents : propagation exacte dans voiceTrace.sse sans texte brut', async () => {
   const inlineCases = [
-    { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota limit exceeded internal msg 429' },
-    { code: 503, status: 'UNAVAILABLE', message: 'Backend overloaded internal msg 503' },
-    { code: 400, status: 'INVALID_ARGUMENT', message: 'Bad field internal msg 400' },
-    { code: 401, status: 'UNAUTHENTICATED', message: 'Bad credentials internal msg 401' },
-    { code: 403, status: 'PERMISSION_DENIED', message: 'Forbidden resource internal msg 403' },
-    { code: null, status: null, message: 'Opaque inline error internal msg' },
+    { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota limit exceeded internal msg 429', expectRetry: false },
+    { code: 503, status: 'UNAVAILABLE', message: 'Backend overloaded internal msg 503', expectRetry: true },
+    { code: 400, status: 'INVALID_ARGUMENT', message: 'Bad field internal msg 400', expectRetry: false },
+    { code: 401, status: 'UNAUTHENTICATED', message: 'Bad credentials internal msg 401', expectRetry: false },
+    { code: 403, status: 'PERMISSION_DENIED', message: 'Forbidden resource internal msg 403', expectRetry: false },
+    { code: null, status: null, message: 'Opaque inline error internal msg', expectRetry: false },
   ];
 
   for (const item of inlineCases) {
@@ -738,31 +738,51 @@ test('01. Erreurs inline 429, 503, 400, 401, 403 et champs absents : propagation
     if (item.status !== null) errorObj.status = item.status;
 
     const h = createHarness({
-      onChatFetch: () =>
-        makeControlledSseResponse([
-          async () => {
-            await new Promise((resolve) => setTimeout(resolve, 1));
-            return sseData({ error: errorObj });
-          },
-        ]),
+      onChatFetch: ({ url }) => {
+        if (url.includes(':streamGenerateContent?alt=sse')) {
+          return makeControlledSseResponse([
+            async () => {
+              await new Promise((resolve) => setTimeout(resolve, 1));
+              return sseData({ error: errorObj });
+            },
+          ]);
+        }
+        return {
+          ok: false,
+          status: item.code || 503,
+          json: async () => ({ error: errorObj }),
+        };
+      },
     });
 
-    await assert.rejects(
-      () => h.callProcessTurn('Bonjour Pauline.', { voiceMode: true }),
-      (err) => err && err.message === item.message
+    const turnP = h.callProcessTurn('Bonjour Pauline.', { voiceMode: true });
+    const rejectP = assert.rejects(
+      () => turnP,
+      (err) => {
+        if (!err) return false;
+        return item.expectRetry
+          ? /temporairement indisponible \(503\)/i.test(err.message)
+          : err.message === item.message;
+      }
     );
+    if (item.expectRetry) {
+      await h.advanceTime(1500);
+    }
+    await rejectP;
 
     const tr = h.getTraces()[0];
     assert.equal(tr.status, 'incomplete');
     assert.equal(tr.milestones.t4PerfMs, null);
     assert.equal(tr.replyChars, 0);
     assert.equal(h.piperCallEvents.length, 0);
-    assert.equal(h.fetchRequests.length, 1);
+    assert.equal(h.fetchRequests.length, item.expectRetry ? 2 : 1);
 
     assert.equal(tr.sse.sseErrorCode, 'GEMINI_INLINE_ERROR');
     assert.equal(tr.sse.httpStatus, item.code);
     assert.equal(tr.sse.apiStatus, item.status);
     assert.equal(tr.sse.apiCode, item.code);
+    assert.equal(tr.sse.retryCount, item.expectRetry ? 1 : 0);
+    assert.equal(tr.sse.retryExhausted, item.expectRetry);
     assert.equal(tr.sse.streamEndStatus, 'error');
     assert.equal(tr.sse.sseCompleteMs, null);
     assert.equal(typeof tr.sse.sseEndMs, 'number');
@@ -903,18 +923,26 @@ test('03. SAFETY sans safetyRatings ni usageMetadata (candidat & promptFeedback)
 });
 
 test('04. Rupture réseau avant HTTP (SSE_FETCH_ERROR) vs en cours de lecture (SSE_STREAM_READ_ERROR)', async () => {
-  // Cas A : fetch() échoue avant toute réponse HTTP
+  // Cas A : fetch() échoue avant toute réponse HTTP -> 1 relance SSE bornée
   const hPreHttp = createHarness({
     onChatFetch: () => {
       throw new TypeError('Failed to fetch network down');
     },
   });
-  await assert.rejects(
-    () => hPreHttp.callProcessTurn('Allô ?', { voiceMode: true }),
-    /Failed to fetch/
+  const preHttpP = hPreHttp.callProcessTurn('Allô ?', { voiceMode: true });
+  const preHttpReject = assert.rejects(
+    () => preHttpP,
+    /réseau temporaire/i
   );
+  await hPreHttp.advanceTime(1500);
+  await preHttpReject;
+  assert.equal(hPreHttp.fetchRequests.length, 2);
+  assert.equal(hPreHttp.fetchRequests.every((r) => r.isSse), true);
   const trPre = hPreHttp.getTraces()[0];
   assert.equal(trPre.sse.sseErrorCode, 'SSE_FETCH_ERROR');
+  assert.equal(trPre.sse.retryCount, 1);
+  assert.equal(trPre.sse.retryTransport, 'sse');
+  assert.equal(trPre.sse.retryExhausted, true);
   assert.equal(trPre.sse.streamEndStatus, 'error');
   assert.equal(trPre.sse.sseCompleteMs, null);
   assert.equal(trPre.sse.httpStatus, null);
@@ -923,39 +951,63 @@ test('04. Rupture réseau avant HTTP (SSE_FETCH_ERROR) vs en cours de lecture (S
   assert.equal(hPreHttp.piperCallEvents.length, 0);
   assertNoSensitiveLeak(hPreHttp, ['Failed to fetch network down']);
 
-  // Cas B : HTTP 200 reçu, rupture pendant reader.read() avant le premier événement
+  // Cas B : HTTP 200 reçu, rupture pendant reader.read() avant le premier événement -> 1 relance REST bornée
   const hReadZero = createHarness({
-    onChatFetch: () =>
-      makeControlledSseResponse([
-        () => Promise.reject(new Error('Connection reset before first event')),
-      ]),
+    onChatFetch: ({ url }) => {
+      if (url.includes(':streamGenerateContent?alt=sse')) {
+        return makeControlledSseResponse([
+          () => Promise.reject(new Error('Connection reset before first event')),
+        ]);
+      }
+      throw new TypeError('REST fallback network down');
+    },
   });
-  await assert.rejects(
-    () => hReadZero.callProcessTurn('Allô ?', { voiceMode: true }),
-    /Connection reset/
+  const readZeroP = hReadZero.callProcessTurn('Allô ?', { voiceMode: true });
+  const readZeroReject = assert.rejects(
+    () => readZeroP,
+    /réseau temporaire/i
   );
+  await hReadZero.advanceTime(1500);
+  await readZeroReject;
+  assert.equal(hReadZero.fetchRequests.length, 2);
+  assert.equal(hReadZero.fetchRequests[1].url.endsWith(':generateContent'), true);
   const trReadZero = hReadZero.getTraces()[0];
   assert.equal(trReadZero.sse.sseErrorCode, 'SSE_STREAM_READ_ERROR');
+  assert.equal(trReadZero.sse.retryCount, 1);
+  assert.equal(trReadZero.sse.retryTransport, 'rest');
+  assert.equal(trReadZero.sse.retryExhausted, true);
   assert.equal(trReadZero.sse.streamEndStatus, 'error');
   assert.equal(trReadZero.sse.sseCompleteMs, null);
   assert.equal(trReadZero.sse.sseEventCount, 0);
   assert.equal(trReadZero.milestones.t4PerfMs, null);
   assert.equal(hReadZero.piperCallEvents.length, 0);
 
-  // Cas C : HTTP 200 reçu, rupture pendant reader.read() après fragments textuels
+  // Cas C : HTTP 200 reçu, rupture pendant reader.read() après fragments textuels -> 1 relance REST bornée sans fuite
   const hReadMid = createHarness({
-    onChatFetch: () =>
-      makeControlledSseResponse([
-        sseTextChunk('{"emotion":"joie","reply":"Première partie secrète '),
-        () => Promise.reject(new Error('Stream aborted mid-body')),
-      ]),
+    onChatFetch: ({ url }) => {
+      if (url.includes(':streamGenerateContent?alt=sse')) {
+        return makeControlledSseResponse([
+          sseTextChunk('{"emotion":"joie","reply":"Première partie secrète '),
+          () => Promise.reject(new Error('Stream aborted mid-body')),
+        ]);
+      }
+      throw new TypeError('REST aborted too');
+    },
   });
-  await assert.rejects(
-    () => hReadMid.callProcessTurn('Raconte.', { voiceMode: true }),
-    /Stream aborted mid-body/
+  const readMidP = hReadMid.callProcessTurn('Raconte.', { voiceMode: true });
+  const readMidReject = assert.rejects(
+    () => readMidP,
+    /réseau temporaire/i
   );
+  await hReadMid.advanceTime(1500);
+  await readMidReject;
+  assert.equal(hReadMid.fetchRequests.length, 2);
+  assert.equal(hReadMid.fetchRequests[1].url.endsWith(':generateContent'), true);
   const trReadMid = hReadMid.getTraces()[0];
   assert.equal(trReadMid.sse.sseErrorCode, 'SSE_STREAM_READ_ERROR');
+  assert.equal(trReadMid.sse.retryCount, 1);
+  assert.equal(trReadMid.sse.retryTransport, 'rest');
+  assert.equal(trReadMid.sse.retryExhausted, true);
   assert.equal(trReadMid.sse.streamEndStatus, 'error');
   assert.equal(trReadMid.sse.sseCompleteMs, null);
   assert.equal(trReadMid.sse.sseEventCount, 1);

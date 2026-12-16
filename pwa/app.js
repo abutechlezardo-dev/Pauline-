@@ -2893,7 +2893,7 @@
     renderPiperDiagUI();
   }
 
-  const APP_BUILD_ID = 'p7c1-app-20261215';
+  const APP_BUILD_ID = 'p7c2e-app-20261216';
   const VOICE_DELAY_TRACE_MAX = 5;
   const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
@@ -3660,6 +3660,18 @@
         sseFinishReason: null,
         sseCancelled: false,
         streamEndStatus: null,
+        retryCount: 0,
+        retryReasonCode: null,
+        retryTransport: null,
+        retryWaitMs: null,
+        retryDelayHintMs: null,
+        retryFinalStatus: null,
+        retryFinalHttpStatus: null,
+        retryExhausted: false,
+        errorReason: null,
+        quotaMetric: null,
+        quotaId: null,
+        isDailyQuota: false,
         safetyBlocked: false,
         safetyCategories: [],
         safetyBlockedCategories: [],
@@ -3892,12 +3904,16 @@
     const sseMetaLine =
       sseDiag.geminiStreamMode &&
       (sseDiag.sseErrorCode ||
+        sseDiag.retryCount > 0 ||
+        sseDiag.retryDelayHintMs !== null ||
+        sseDiag.retryExhausted ||
+        sseDiag.errorReason ||
         sseDiag.safetyBlocked ||
         (Array.isArray(sseDiag.safetyCategories) && sseDiag.safetyCategories.length > 0) ||
         sseDiag.thoughtPartsIgnored > 0 ||
         sseDiag.thoughtsTokenCount !== null ||
         sseDiag.partialReplyChars > 0)
-        ? `      └─ SSE diag: http=${sseDiag.httpStatus ?? 'null'} | apiStatus=${sseDiag.apiStatus || 'null'} | apiCode=${sseDiag.apiCode ?? 'null'}${sseDiag.fallbackTriggerCode ? ` | fallbackFrom=${sseDiag.fallbackTriggerCode}` : ''} | safetyBlocked=${sseDiag.safetyBlocked ? 'oui' : 'non'} | safetyCats=${Array.isArray(sseDiag.safetyCategories) && sseDiag.safetyCategories.length > 0 ? sseDiag.safetyCategories.join(',') : 'aucune'} | thoughtIgn=${sseDiag.thoughtPartsIgnored ?? 0} | tokP=${sseDiag.promptTokenCount ?? 'null'} | tokC=${sseDiag.candidatesTokenCount ?? 'null'} | tokT=${sseDiag.thoughtsTokenCount ?? 'null'} | partialChars=${sseDiag.partialReplyChars ?? 0}`
+        ? `      └─ SSE diag: http=${sseDiag.httpStatus ?? 'null'} | apiStatus=${sseDiag.apiStatus || 'null'} | apiCode=${sseDiag.apiCode ?? 'null'}${sseDiag.fallbackTriggerCode ? ` | fallbackFrom=${sseDiag.fallbackTriggerCode}` : ''}${sseDiag.retryCount > 0 || sseDiag.retryDelayHintMs !== null || sseDiag.retryExhausted ? ` | retry=${sseDiag.retryCount ?? 0} (${sseDiag.retryReasonCode || 'none'}->${sseDiag.retryTransport || 'none'}, wait=${fmtMsOrNull(sseDiag.retryWaitMs, 'null')}, hint=${fmtMsOrNull(sseDiag.retryDelayHintMs, 'null')}, res=${sseDiag.retryFinalStatus || 'null'}/${sseDiag.retryFinalHttpStatus ?? 'null'}, exhausted=${sseDiag.retryExhausted ? 'oui' : 'non'})` : ''}${sseDiag.errorReason ? ` | reason=${sseDiag.errorReason}` : ''} | safetyBlocked=${sseDiag.safetyBlocked ? 'oui' : 'non'} | safetyCats=${Array.isArray(sseDiag.safetyCategories) && sseDiag.safetyCategories.length > 0 ? sseDiag.safetyCategories.join(',') : 'aucune'} | thoughtIgn=${sseDiag.thoughtPartsIgnored ?? 0} | tokP=${sseDiag.promptTokenCount ?? 'null'} | tokC=${sseDiag.candidatesTokenCount ?? 'null'} | tokT=${sseDiag.thoughtsTokenCount ?? 'null'} | partialChars=${sseDiag.partialReplyChars ?? 0}`
         : null;
 
     return [
@@ -6176,6 +6192,171 @@
     return { apiKey, model, endpoint, body };
   }
 
+  const GEMINI_MAX_ATTEMPTS = 2;
+  const GEMINI_RETRY_BASE_DELAY_MS = 900;
+  const GEMINI_RETRY_MAX_JITTER_MS = 300;
+  const GEMINI_RETRY_429_MAX_DELAY_MS = 4000;
+  const GEMINI_RETRY_ELAPSED_CUTOFF_MS = 15000;
+  const GEMINI_GLOBAL_TIMEOUT_MS = 30000;
+
+  function sanitizeGeminiTokenLocal(rawValue, maxLen = 64) {
+    if (typeof rawValue !== 'string') return null;
+    const trimmed = rawValue.trim();
+    if (!trimmed || trimmed.length > maxLen) return null;
+    if (!/^[A-Za-z0-9_.:/-]+$/.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  function extractGeminiHttpErrorMeta(data, response) {
+    const retryAfterHeader =
+      response && response.headers && typeof response.headers.get === 'function'
+        ? response.headers.get('Retry-After')
+        : null;
+    const httpStatus = response && typeof response.status === 'number' ? response.status : null;
+    const streamApi = window.PaulineGeminiStream;
+    if (streamApi && typeof streamApi.extractGeminiErrorMetadata === 'function') {
+      return streamApi.extractGeminiErrorMetadata(data, {
+        httpStatus,
+        retryAfterHeader,
+        fallbackApiCodeToHttpStatus: true,
+      });
+    }
+    const errObj = data && data.error && typeof data.error === 'object' ? data.error : null;
+    const apiStatus =
+      errObj && typeof errObj.status === 'string' && errObj.status.trim()
+        ? errObj.status.trim()
+        : null;
+    const hasRawCode =
+      errObj && errObj.code !== undefined && errObj.code !== null && errObj.code !== '';
+    return {
+      httpStatus,
+      apiStatus,
+      apiCode: hasRawCode ? errObj.code : apiStatus || httpStatus,
+      retryDelayMs: null,
+      errorReason: null,
+      quotaMetric: null,
+      quotaId: null,
+      isDailyQuota: false,
+    };
+  }
+
+  function buildGeminiExhaustedUserError(attempt2Failure, attempt1Failure) {
+    const err = attempt2Failure && attempt2Failure.err;
+    const code = attempt2Failure && attempt2Failure.code;
+    if (
+      code === 'GEMINI_BLOCKED' ||
+      code === 'GEMINI_FINISH_REASON' ||
+      code === 'MISSING_FINISH_REASON' ||
+      code === 'INVALID_JSON' ||
+      code === 'EMPTY_REPLY'
+    ) {
+      return err || new Error('Réponse Gemini invalide.');
+    }
+    if (
+      code === 'SSE_FETCH_ERROR' ||
+      code === 'SSE_STREAM_READ_ERROR' ||
+      code === 'TRUNCATED_JSON' ||
+      code === 'STREAM_PREMATURE_CLOSE' ||
+      code === 'NETWORK_ERROR'
+    ) {
+      return new Error(
+        'Problème réseau temporaire avec Gemini après deux tentatives. Réessaie dans un instant.'
+      );
+    }
+    const m2 = (attempt2Failure && attempt2Failure.meta) || {};
+    const m1 = (attempt1Failure && attempt1Failure.meta) || {};
+    const status2 = m2.httpStatus ?? null;
+    const apiStatus2 = m2.apiStatus || null;
+    if (status2 === 503 || apiStatus2 === 'UNAVAILABLE') {
+      return new Error(
+        'Le service Gemini est temporairement indisponible (503) après deux tentatives. Réessaie dans un instant.'
+      );
+    }
+    if (status2 === 500 || apiStatus2 === 'INTERNAL') {
+      return new Error(
+        'Le service Gemini rencontre un problème temporaire (500) après deux tentatives. Réessaie dans un instant.'
+      );
+    }
+    if (status2 === 429 || apiStatus2 === 'RESOURCE_EXHAUSTED') {
+      return new Error(
+        'Limite temporaire de requêtes Gemini atteinte (429) après deux tentatives. Réessaie dans un instant.'
+      );
+    }
+    if (status2 !== null && status2 >= 400 && status2 < 500) {
+      return err || new Error('Erreur API Gemini (' + status2 + ').');
+    }
+    const status1 = m1.httpStatus ?? null;
+    const apiStatus1 = m1.apiStatus || null;
+    if (status1 === 503 || apiStatus1 === 'UNAVAILABLE') {
+      return new Error(
+        'Le service Gemini est temporairement indisponible (503) après deux tentatives. Réessaie dans un instant.'
+      );
+    }
+    if (status1 === 500 || apiStatus1 === 'INTERNAL') {
+      return new Error(
+        'Le service Gemini rencontre un problème temporaire (500) après deux tentatives. Réessaie dans un instant.'
+      );
+    }
+    if (status1 === 429 || apiStatus1 === 'RESOURCE_EXHAUSTED') {
+      return new Error(
+        'Limite temporaire de requêtes Gemini atteinte (429) après deux tentatives. Réessaie dans un instant.'
+      );
+    }
+    return err || new Error('Problème temporaire de communication avec Gemini après deux tentatives.');
+  }
+
+  function collectRestSafetyAndUsage(data, candidate, blockReason, finishReason) {
+    const ratingsMap = new Map();
+    const ingestList = (list) => {
+      if (!Array.isArray(list)) return;
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        if (!item || typeof item !== 'object') continue;
+        const category = sanitizeGeminiTokenLocal(item.category, 64);
+        if (!category) continue;
+        const probability = sanitizeGeminiTokenLocal(item.probability, 32);
+        const blocked = typeof item.blocked === 'boolean' ? item.blocked : null;
+        ratingsMap.set(category, { category, probability, blocked });
+      }
+    };
+    if (data && data.promptFeedback && typeof data.promptFeedback === 'object') {
+      ingestList(data.promptFeedback.safetyRatings);
+    }
+    if (candidate && typeof candidate === 'object') {
+      ingestList(candidate.safetyRatings);
+    }
+    const safetyRatings = Array.from(ratingsMap.values());
+    const safetyCategories = safetyRatings.map((r) => r.category);
+    const safetyBlockedCategories = safetyRatings
+      .filter((r) => r.blocked === true)
+      .map((r) => r.category);
+    const safetyBlocked = Boolean(
+      blockReason || finishReason === 'SAFETY' || safetyBlockedCategories.length > 0
+    );
+    const rawUsage = data && data.usageMetadata && typeof data.usageMetadata === 'object' ? data.usageMetadata : null;
+    const usageMetadata = rawUsage
+      ? {
+          promptTokenCount: Number.isFinite(rawUsage.promptTokenCount) ? rawUsage.promptTokenCount : null,
+          candidatesTokenCount: Number.isFinite(rawUsage.candidatesTokenCount)
+            ? rawUsage.candidatesTokenCount
+            : null,
+          totalTokenCount: Number.isFinite(rawUsage.totalTokenCount) ? rawUsage.totalTokenCount : null,
+          thoughtsTokenCount: Number.isFinite(rawUsage.thoughtsTokenCount)
+            ? rawUsage.thoughtsTokenCount
+            : null,
+        }
+      : null;
+    return {
+      safetyMeta: {
+        safetyRatings,
+        safetyCategories,
+        safetyBlockedCategories,
+        safetyBlocked,
+      },
+      usageMetadata,
+    };
+  }
+
   async function callGemini(promptOrPayload, jsonMode = false, options = {}) {
     const { apiKey, endpoint, body } = buildGeminiRequestSpec(promptOrPayload, jsonMode, false);
 
@@ -6190,11 +6371,15 @@
     if (externalSignal) {
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
+    const effectiveTimeoutMs =
+      options && typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+        ? Math.min(GEMINI_GLOBAL_TIMEOUT_MS, options.timeoutMs)
+        : GEMINI_GLOBAL_TIMEOUT_MS;
     let timedOut = false;
     const timeoutId = setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 30000);
+    }, effectiveTimeoutMs);
 
     try {
       if (options && options.voiceTrace) {
@@ -6217,45 +6402,140 @@
 
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
+        const httpMeta = extractGeminiHttpErrorMeta(data, response);
         const msg =
           (data.error && data.error.message) ||
           'Erreur API Gemini (' + response.status + ').';
         const httpErr = new Error(msg);
-        httpErr.httpStatus = typeof response.status === 'number' ? response.status : null;
-        httpErr.apiStatus =
-          data.error && typeof data.error.status === 'string' && data.error.status.trim()
-            ? data.error.status.trim()
-            : null;
-        const hasRawApiCode =
-          data.error &&
-          data.error.code !== undefined &&
-          data.error.code !== null &&
-          data.error.code !== '';
-        httpErr.apiCode = hasRawApiCode
-          ? data.error.code
-          : httpErr.apiStatus || httpErr.httpStatus;
+        httpErr.httpStatus = httpMeta.httpStatus;
+        httpErr.apiStatus = httpMeta.apiStatus;
+        httpErr.apiCode = httpMeta.apiCode;
+        httpErr.retryDelayMs = httpMeta.retryDelayMs;
+        httpErr.errorReason = httpMeta.errorReason;
+        httpErr.quotaMetric = httpMeta.quotaMetric;
+        httpErr.quotaId = httpMeta.quotaId;
+        httpErr.isDailyQuota = Boolean(httpMeta.isDailyQuota);
         throw httpErr;
       }
 
       const candidate = data.candidates && data.candidates[0];
-      const text =
-        candidate &&
-        candidate.content &&
-        Array.isArray(candidate.content.parts)
-          ? candidate.content.parts.map((p) => p.text || '').join('').trim()
-          : '';
+      const finishReason =
+        candidate && typeof candidate.finishReason === 'string' && candidate.finishReason
+          ? candidate.finishReason
+          : null;
+      const blockReason =
+        data.promptFeedback && data.promptFeedback.blockReason
+          ? String(data.promptFeedback.blockReason)
+          : null;
+      const ignoreThoughtParts = Boolean(options && (options.strictFinishReason || options.ignoreThoughtParts));
+      let thoughtPartsIgnored = 0;
+      const parts =
+        candidate && candidate.content && Array.isArray(candidate.content.parts)
+          ? candidate.content.parts
+          : [];
+      const textParts = [];
+      for (let i = 0; i < parts.length; i += 1) {
+        const p = parts[i];
+        if (!p || typeof p !== 'object') continue;
+        if (ignoreThoughtParts && p.thought === true) {
+          thoughtPartsIgnored += 1;
+          continue;
+        }
+        if (typeof p.text === 'string' && p.text.length > 0) {
+          textParts.push(p.text);
+        }
+      }
+      const text = textParts.join('').trim();
+      const { safetyMeta, usageMetadata } = collectRestSafetyAndUsage(
+        data,
+        candidate,
+        blockReason,
+        finishReason
+      );
 
-      if (!text) {
-        const blockReason =
-          (data.promptFeedback && data.promptFeedback.blockReason) ||
-          (candidate && candidate.finishReason);
-        if (blockReason && blockReason !== 'STOP') {
+      if (options && options.strictFinishReason) {
+        if (blockReason) {
           const blockErr = new Error(
             "Pauline n'a pas pu répondre sur cette formulation précise (" + blockReason + '). Reformule plus doucement.'
           );
-          blockErr.finishReason = String(blockReason);
+          blockErr.errorCode = 'GEMINI_BLOCKED';
+          blockErr.finishReason = blockReason;
+          blockErr.httpStatus = typeof response.status === 'number' ? response.status : 200;
+          blockErr.safetyMeta = safetyMeta;
+          blockErr.usageMetadata = usageMetadata;
+          blockErr.thoughtPartsIgnored = thoughtPartsIgnored;
           throw blockErr;
         }
+        if (finishReason !== 'STOP') {
+          const code = finishReason ? 'GEMINI_FINISH_REASON' : 'MISSING_FINISH_REASON';
+          const reasonLabel = finishReason || code;
+          const finishErr = new Error(
+            finishReason
+              ? "Pauline n'a pas pu répondre sur cette formulation précise (" + reasonLabel + '). Reformule plus doucement.'
+              : 'Réponse Gemini REST terminée sans finishReason STOP.'
+          );
+          finishErr.errorCode = code;
+          finishErr.finishReason = finishReason;
+          finishErr.httpStatus = typeof response.status === 'number' ? response.status : 200;
+          finishErr.safetyMeta = safetyMeta;
+          finishErr.usageMetadata = usageMetadata;
+          finishErr.thoughtPartsIgnored = thoughtPartsIgnored;
+          throw finishErr;
+        }
+        if (!text) {
+          const emptyErr = new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
+          emptyErr.errorCode = 'EMPTY_REPLY';
+          emptyErr.httpStatus = typeof response.status === 'number' ? response.status : 200;
+          emptyErr.finishReason = finishReason;
+          emptyErr.safetyMeta = safetyMeta;
+          emptyErr.usageMetadata = usageMetadata;
+          emptyErr.thoughtPartsIgnored = thoughtPartsIgnored;
+          throw emptyErr;
+        }
+        let parsedObj = null;
+        try {
+          parsedObj = JSON.parse(text);
+        } catch {
+          parsedObj = null;
+        }
+        const hasValidJsonObj = Boolean(
+          parsedObj &&
+            typeof parsedObj === 'object' &&
+            !Array.isArray(parsedObj) &&
+            (typeof parsedObj.reply === 'string' ||
+              typeof parsedObj.text === 'string' ||
+              typeof parsedObj.message === 'string' ||
+              typeof parsedObj.reponse === 'string')
+        );
+        if (!hasValidJsonObj) {
+          const jsonErr = new Error('Réponse Gemini REST JSON invalide ou incomplète.');
+          jsonErr.errorCode = 'INVALID_JSON';
+          jsonErr.httpStatus = typeof response.status === 'number' ? response.status : 200;
+          jsonErr.finishReason = finishReason;
+          jsonErr.safetyMeta = safetyMeta;
+          jsonErr.usageMetadata = usageMetadata;
+          jsonErr.thoughtPartsIgnored = thoughtPartsIgnored;
+          throw jsonErr;
+        }
+      } else if (!text) {
+        const nonStrictReason = blockReason || finishReason;
+        if (nonStrictReason && nonStrictReason !== 'STOP') {
+          const blockErr = new Error(
+            "Pauline n'a pas pu répondre sur cette formulation précise (" + nonStrictReason + '). Reformule plus doucement.'
+          );
+          blockErr.finishReason = String(nonStrictReason);
+          throw blockErr;
+        }
+      }
+
+      if (options && typeof options.onMeta === 'function') {
+        options.onMeta({
+          httpStatus: typeof response.status === 'number' ? response.status : 200,
+          finishReason,
+          usageMetadata,
+          safetyMeta,
+          thoughtPartsIgnored,
+        });
       }
 
       return text;
@@ -6280,7 +6560,6 @@
       return callGemini(promptOrPayload, jsonMode, options);
     }
 
-    const { apiKey, endpoint, body } = buildGeminiRequestSpec(promptOrPayload, jsonMode, true);
     const voiceTrace = options && options.voiceTrace ? options.voiceTrace : null;
     const externalSignal = options && options.signal ? options.signal : null;
     if (externalSignal && externalSignal.aborted) {
@@ -6293,60 +6572,56 @@
       throw createTurnAbortError();
     }
 
-    const controller = new AbortController();
     let externalAborted = false;
     let timedOut = false;
-    let activeReader = null;
-    const session = streamApi.createGeminiStreamSession();
-
-    const cancelActiveStream = (reason, cancelledByCaller) => {
-      try {
-        if (cancelledByCaller) {
-          session.cancel(reason);
-        }
-      } catch {
-        // Ignorer
-      }
-      if (activeReader && typeof activeReader.cancel === 'function') {
-        try {
-          activeReader.cancel().catch(() => undefined);
-        } catch {
-          // Ignorer
-        }
-      }
-      try {
-        controller.abort();
-      } catch {
-        // Ignorer
-      }
-    };
+    let attemptsUsed = 0;
+    let activeAttemptCanceller = null;
+    let activeRetryWaitCanceller = null;
 
     const onExternalAbort = () => {
       externalAborted = true;
-      cancelActiveStream('Requête SSE annulée par le tour vocal.', true);
+      if (activeRetryWaitCanceller) {
+        activeRetryWaitCanceller('cancelled');
+      }
+      if (activeAttemptCanceller) {
+        activeAttemptCanceller('Requête SSE annulée par le tour vocal.', true);
+      }
     };
     if (externalSignal) {
       externalSignal.addEventListener('abort', onExternalAbort, { once: true });
     }
-    const timeoutId = setTimeout(() => {
-      timedOut = true;
-      cancelActiveStream('Délai Gemini SSE dépassé.', false);
-    }, 30000);
 
     const t2bPerfMs = getHighResNowMs();
+    const globalDeadlinePerfMs = t2bPerfMs + GEMINI_GLOBAL_TIMEOUT_MS;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      if (activeRetryWaitCanceller) {
+        activeRetryWaitCanceller('timeout');
+      }
+      if (activeAttemptCanceller) {
+        activeAttemptCanceller('Délai Gemini SSE dépassé.', false);
+      }
+    }, GEMINI_GLOBAL_TIMEOUT_MS);
+
     let sseFirstEventPerfMs = null;
     let sseFirstTextPerfMs = null;
     let sseCompletePerfMs = null;
     let sseEndPerfMs = null;
     let sseParseAccumMs = 0;
-    let hadReceivedAnySseByte = false;
-    let hasHttpResponse = false;
-    let hadReadError = false;
-    let inFallbackRequest = false;
+    let resolvedStreamEndStatus = null;
     let fallbackTriggerCode = null;
     let fallbackTriggerHttpStatus = null;
-    let resolvedStreamEndStatus = null;
     let lastErrorMeta = null;
+
+    let retryCount = 0;
+    let retryReasonCode = null;
+    let retryTransport = null;
+    let retryWaitMs = null;
+    let retryDelayHintMs = null;
+    let retryFinalStatus = null;
+    let retryFinalHttpStatus = null;
+    let retryExhausted = false;
+    let attempt1PreservedMeta = null;
 
     if (voiceTrace) {
       voiceTrace.milestones.t2bPerfMs = t2bPerfMs;
@@ -6358,9 +6633,7 @@
 
     const syncSseTrace = (diagOrStateOverride = null, errorCodeOverride = undefined, extra = {}) => {
       if (!voiceTrace || !voiceTrace.sse) return;
-      const d =
-        diagOrStateOverride ||
-        (typeof session.getDiagnostics === 'function' ? session.getDiagnostics() : session.getState());
+      const d = diagOrStateOverride || {};
       const nextEndStatus =
         extra.streamEndStatus !== undefined
           ? extra.streamEndStatus
@@ -6368,7 +6641,9 @@
             ? resolvedStreamEndStatus
             : d.streamEndStatus || null;
 
-      voiceTrace.sse.sseEventCount = Number(d.sseEventCount || 0);
+      voiceTrace.sse.sseEventCount = Number(
+        extra.sseEventCount !== undefined ? extra.sseEventCount : d.sseEventCount || 0
+      );
       voiceTrace.sse.sseFirstEventMs = roundPerfDeltaMs(t2bPerfMs, sseFirstEventPerfMs);
       voiceTrace.sse.sseFirstTextMs = roundPerfDeltaMs(t2bPerfMs, sseFirstTextPerfMs);
       voiceTrace.sse.sseCompleteMs = roundPerfDeltaMs(t2bPerfMs, sseCompletePerfMs);
@@ -6383,56 +6658,96 @@
           : d.errorCode || voiceTrace.sse.sseErrorCode || null;
       voiceTrace.sse.streamEndStatus = nextEndStatus;
 
+      const metaSrc = attempt1PreservedMeta || lastErrorMeta || d;
       voiceTrace.sse.httpStatus =
         extra.httpStatus !== undefined
           ? extra.httpStatus
-          : d.httpStatus !== undefined && d.httpStatus !== null
-            ? d.httpStatus
-            : lastErrorMeta && typeof lastErrorMeta.httpStatus === 'number'
-              ? lastErrorMeta.httpStatus
-              : null;
+          : metaSrc && typeof metaSrc.httpStatus === 'number'
+            ? metaSrc.httpStatus
+            : null;
       voiceTrace.sse.apiStatus =
         extra.apiStatus !== undefined
           ? extra.apiStatus
-          : d.apiStatus !== undefined && d.apiStatus !== null
-            ? d.apiStatus
-            : lastErrorMeta && lastErrorMeta.apiStatus
-              ? lastErrorMeta.apiStatus
-              : null;
+          : metaSrc && typeof metaSrc.apiStatus === 'string' && metaSrc.apiStatus
+            ? metaSrc.apiStatus
+            : null;
       voiceTrace.sse.apiCode =
         extra.apiCode !== undefined
           ? extra.apiCode
-          : d.apiCode !== undefined && d.apiCode !== null
-            ? d.apiCode
-            : lastErrorMeta && lastErrorMeta.apiCode !== undefined && lastErrorMeta.apiCode !== null
-              ? lastErrorMeta.apiCode
-              : null;
+          : metaSrc && metaSrc.apiCode !== undefined && metaSrc.apiCode !== null
+            ? metaSrc.apiCode
+            : null;
+
+      voiceTrace.sse.errorReason =
+        extra.errorReason !== undefined
+          ? extra.errorReason
+          : metaSrc && typeof metaSrc.errorReason === 'string' && metaSrc.errorReason
+            ? metaSrc.errorReason
+            : null;
+      voiceTrace.sse.quotaMetric =
+        extra.quotaMetric !== undefined
+          ? extra.quotaMetric
+          : metaSrc && typeof metaSrc.quotaMetric === 'string' && metaSrc.quotaMetric
+            ? metaSrc.quotaMetric
+            : null;
+      voiceTrace.sse.quotaId =
+        extra.quotaId !== undefined
+          ? extra.quotaId
+          : metaSrc && typeof metaSrc.quotaId === 'string' && metaSrc.quotaId
+            ? metaSrc.quotaId
+            : null;
+      voiceTrace.sse.isDailyQuota = Boolean(
+        extra.isDailyQuota !== undefined
+          ? extra.isDailyQuota
+          : metaSrc && metaSrc.isDailyQuota
+      );
 
       voiceTrace.sse.fallbackTriggerCode = fallbackTriggerCode;
       voiceTrace.sse.fallbackTriggerHttpStatus = fallbackTriggerHttpStatus;
 
-      voiceTrace.sse.safetyBlocked = Boolean(d.safetyBlocked);
-      voiceTrace.sse.safetyCategories = Array.isArray(d.safetyCategories)
-        ? d.safetyCategories.slice()
+      voiceTrace.sse.retryCount = retryCount;
+      voiceTrace.sse.retryReasonCode = retryReasonCode;
+      voiceTrace.sse.retryTransport = retryTransport;
+      voiceTrace.sse.retryWaitMs = retryWaitMs;
+      voiceTrace.sse.retryDelayHintMs = retryDelayHintMs;
+      voiceTrace.sse.retryFinalStatus = retryFinalStatus;
+      voiceTrace.sse.retryFinalHttpStatus = retryFinalHttpStatus;
+      voiceTrace.sse.retryExhausted = Boolean(retryExhausted);
+
+      const safetySrc = extra.safetyMeta || d;
+      voiceTrace.sse.safetyBlocked = Boolean(
+        safetySrc.safetyBlocked || (attempt1PreservedMeta && attempt1PreservedMeta.safetyBlocked)
+      );
+      voiceTrace.sse.safetyCategories = Array.isArray(safetySrc.safetyCategories)
+        ? safetySrc.safetyCategories.slice()
         : [];
-      voiceTrace.sse.safetyBlockedCategories = Array.isArray(d.safetyBlockedCategories)
-        ? d.safetyBlockedCategories.slice()
+      voiceTrace.sse.safetyBlockedCategories = Array.isArray(safetySrc.safetyBlockedCategories)
+        ? safetySrc.safetyBlockedCategories.slice()
         : [];
-      voiceTrace.sse.safetyRatings = Array.isArray(d.safetyRatings)
-        ? d.safetyRatings.map((r) => ({
+      voiceTrace.sse.safetyRatings = Array.isArray(safetySrc.safetyRatings)
+        ? safetySrc.safetyRatings.map((r) => ({
             category: r.category,
             probability: r.probability ?? null,
             blocked: typeof r.blocked === 'boolean' ? r.blocked : null,
           }))
         : [];
-      voiceTrace.sse.thoughtPartsIgnored = Number(d.thoughtPartsIgnored || 0);
+      voiceTrace.sse.thoughtPartsIgnored = Number(
+        extra.thoughtPartsIgnored !== undefined
+          ? extra.thoughtPartsIgnored
+          : d.thoughtPartsIgnored || 0
+      );
+      const usageSrc = extra.usageMetadata || d;
       voiceTrace.sse.promptTokenCount =
-        typeof d.promptTokenCount === 'number' ? d.promptTokenCount : null;
+        typeof usageSrc.promptTokenCount === 'number' ? usageSrc.promptTokenCount : null;
       voiceTrace.sse.candidatesTokenCount =
-        typeof d.candidatesTokenCount === 'number' ? d.candidatesTokenCount : null;
+        typeof usageSrc.candidatesTokenCount === 'number' ? usageSrc.candidatesTokenCount : null;
       voiceTrace.sse.thoughtsTokenCount =
-        typeof d.thoughtsTokenCount === 'number' ? d.thoughtsTokenCount : null;
-      voiceTrace.sse.partialReplyChars = Number(d.partialReplyChars || 0);
+        typeof usageSrc.thoughtsTokenCount === 'number' ? usageSrc.thoughtsTokenCount : null;
+      voiceTrace.sse.partialReplyChars = Number(
+        attempt1PreservedMeta && typeof attempt1PreservedMeta.partialReplyChars === 'number'
+          ? attempt1PreservedMeta.partialReplyChars
+          : d.partialReplyChars || 0
+      );
 
       const t3Candidate = sseFirstTextPerfMs !== null ? sseFirstTextPerfMs : sseFirstEventPerfMs;
       if (typeof t3Candidate === 'number') {
@@ -6440,8 +6755,11 @@
       }
     };
 
-    const runFallbackIfEligible = async (fallbackErrorCode, triggerHttpStatus = null) => {
-      inFallbackRequest = true;
+    const runProtocolFallbackIfEligible = async (fallbackErrorCode, triggerHttpStatus = null) => {
+      if (attemptsUsed >= GEMINI_MAX_ATTEMPTS) {
+        throw new Error('Plafond maximal de requêtes Gemini atteint.');
+      }
+      attemptsUsed += 1;
       fallbackTriggerCode = fallbackErrorCode;
       fallbackTriggerHttpStatus =
         typeof triggerHttpStatus === 'number' ? triggerHttpStatus : null;
@@ -6452,9 +6770,20 @@
         voiceTrace.sse.fallbackTriggerHttpStatus = fallbackTriggerHttpStatus;
         voiceTrace.sse.httpStatus = fallbackTriggerHttpStatus;
       }
+      const attemptController = new AbortController();
+      activeAttemptCanceller = () => {
+        try {
+          attemptController.abort();
+        } catch {
+          // Ignorer
+        }
+      };
+      const remainingMs = Math.max(1, Math.round(globalDeadlinePerfMs - getHighResNowMs()));
       try {
         const fallbackResult = await callGemini(promptOrPayload, jsonMode, {
           ...options,
+          signal: attemptController.signal,
+          timeoutMs: remainingMs,
           isFallback: true,
         });
         sseEndPerfMs = getHighResNowMs();
@@ -6468,7 +6797,7 @@
       } catch (fallbackErr) {
         sseEndPerfMs = getHighResNowMs();
         sseCompletePerfMs = null;
-        if (externalAborted || (fallbackErr && fallbackErr.name === 'AbortError')) {
+        if (externalAborted || (fallbackErr && fallbackErr.name === 'AbortError' && !timedOut)) {
           resolvedStreamEndStatus = 'cancelled';
           syncSseTrace(null, 'STREAM_CANCELLED', {
             streamEndStatus: 'cancelled',
@@ -6476,7 +6805,9 @@
             apiStatus: null,
             apiCode: null,
           });
-        } else if (fallbackErr && fallbackErr.isTimeout) {
+          throw createTurnAbortError();
+        }
+        if (timedOut || (fallbackErr && fallbackErr.isTimeout)) {
           resolvedStreamEndStatus = 'timeout';
           syncSseTrace(null, 'SSE_TIMEOUT', {
             streamEndStatus: 'timeout',
@@ -6484,268 +6815,826 @@
             apiStatus: null,
             apiCode: null,
           });
-        } else {
-          resolvedStreamEndStatus = 'error';
-          lastErrorMeta = {
-            httpStatus:
-              fallbackErr && typeof fallbackErr.httpStatus === 'number'
+          throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+        }
+        resolvedStreamEndStatus = 'error';
+        lastErrorMeta = {
+          httpStatus:
+            fallbackErr && typeof fallbackErr.httpStatus === 'number'
+              ? fallbackErr.httpStatus
+              : null,
+          apiStatus:
+            fallbackErr && typeof fallbackErr.apiStatus === 'string'
+              ? fallbackErr.apiStatus
+              : null,
+          apiCode:
+            fallbackErr &&
+            fallbackErr.apiCode !== undefined &&
+            fallbackErr.apiCode !== null
+              ? fallbackErr.apiCode
+              : fallbackErr && typeof fallbackErr.httpStatus === 'number'
                 ? fallbackErr.httpStatus
                 : null,
-            apiStatus:
-              fallbackErr && typeof fallbackErr.apiStatus === 'string'
-                ? fallbackErr.apiStatus
-                : null,
-            apiCode:
-              fallbackErr &&
-              fallbackErr.apiCode !== undefined &&
-              fallbackErr.apiCode !== null
-                ? fallbackErr.apiCode
-                : fallbackErr && typeof fallbackErr.httpStatus === 'number'
-                  ? fallbackErr.httpStatus
-                  : null,
-          };
-          syncSseTrace(null, 'SSE_FALLBACK_ERROR', {
-            streamEndStatus: 'error',
-            httpStatus: lastErrorMeta.httpStatus,
-            apiStatus: lastErrorMeta.apiStatus,
-            apiCode: lastErrorMeta.apiCode,
-            finishReason:
-              fallbackErr && fallbackErr.finishReason ? fallbackErr.finishReason : null,
-          });
-        }
-        throw fallbackErr;
-      }
-    };
-
-    try {
-      const response = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-goog-api-key': apiKey,
-        },
-        body: JSON.stringify(body),
-        signal: controller.signal,
-      });
-      hasHttpResponse = true;
-
-      if (externalAborted || (externalSignal && externalSignal.aborted)) {
-        sseEndPerfMs = getHighResNowMs();
-        sseCompletePerfMs = null;
-        resolvedStreamEndStatus = 'cancelled';
-        syncSseTrace(null, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
-        throw createTurnAbortError();
-      }
-      if (timedOut) {
-        sseEndPerfMs = getHighResNowMs();
-        sseCompletePerfMs = null;
-        resolvedStreamEndStatus = 'timeout';
-        syncSseTrace(null, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
-        throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
-      }
-
-      if (!response.ok) {
-        const errCode = 'HTTP_' + response.status;
-        if (!hadReceivedAnySseByte && (response.status === 404 || response.status === 405 || response.status === 501)) {
-          clearTimeout(timeoutId);
-          return await runFallbackIfEligible(errCode, response.status);
-        }
-        const data = await response.json().catch(() => ({}));
-        const msg =
-          (data.error && data.error.message) ||
-          'Erreur API Gemini (' + response.status + ').';
-        const errApiStatus =
-          data.error && typeof data.error.status === 'string' && data.error.status.trim()
-            ? data.error.status.trim()
-            : null;
-        const hasRawApiCode =
-          data.error &&
-          data.error.code !== undefined &&
-          data.error.code !== null &&
-          data.error.code !== '';
-        const errApiCode = hasRawApiCode ? data.error.code : errApiStatus || response.status;
-        lastErrorMeta = {
-          httpStatus: typeof response.status === 'number' ? response.status : null,
-          apiStatus: errApiStatus,
-          apiCode: errApiCode,
+          retryDelayMs:
+            fallbackErr && typeof fallbackErr.retryDelayMs === 'number'
+              ? fallbackErr.retryDelayMs
+              : null,
+          errorReason: fallbackErr && fallbackErr.errorReason ? fallbackErr.errorReason : null,
+          quotaMetric: fallbackErr && fallbackErr.quotaMetric ? fallbackErr.quotaMetric : null,
+          quotaId: fallbackErr && fallbackErr.quotaId ? fallbackErr.quotaId : null,
+          isDailyQuota: Boolean(fallbackErr && fallbackErr.isDailyQuota),
         };
-        sseEndPerfMs = getHighResNowMs();
-        sseCompletePerfMs = null;
-        resolvedStreamEndStatus = 'error';
-        syncSseTrace(null, errCode, {
+        if (lastErrorMeta.retryDelayMs !== null && retryDelayHintMs === null) {
+          retryDelayHintMs = lastErrorMeta.retryDelayMs;
+        }
+        syncSseTrace(null, 'SSE_FALLBACK_ERROR', {
           streamEndStatus: 'error',
           httpStatus: lastErrorMeta.httpStatus,
           apiStatus: lastErrorMeta.apiStatus,
           apiCode: lastErrorMeta.apiCode,
+          finishReason:
+            fallbackErr && fallbackErr.finishReason ? fallbackErr.finishReason : null,
         });
-        throw new Error(msg);
-      }
-
-      if (!response.body || typeof response.body.getReader !== 'function') {
-        clearTimeout(timeoutId);
-        return await runFallbackIfEligible('STREAM_UNSUPPORTED', response.status);
-      }
-
-      const reader = response.body.getReader();
-      activeReader = reader;
-
-      try {
-        while (true) {
-          if (externalAborted || (externalSignal && externalSignal.aborted)) {
-            sseEndPerfMs = getHighResNowMs();
-            sseCompletePerfMs = null;
-            resolvedStreamEndStatus = 'cancelled';
-            syncSseTrace(null, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
-            throw createTurnAbortError();
-          }
-          if (timedOut) {
-            sseEndPerfMs = getHighResNowMs();
-            sseCompletePerfMs = null;
-            resolvedStreamEndStatus = 'timeout';
-            syncSseTrace(null, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
-            throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
-          }
-
-          let step;
-          try {
-            step = await reader.read();
-          } catch (readErr) {
-            hadReadError = true;
-            throw readErr;
-          }
-          if (step && step.done) {
-            break;
-          }
-          if (!step || step.value === undefined || step.value === null) {
-            continue;
-          }
-          if (typeof step.value.length === 'number' ? step.value.length > 0 : String(step.value).length > 0) {
-            hadReceivedAnySseByte = true;
-          }
-
-          const chunkPerfMs = getHighResNowMs();
-          const parseStartMs = getHighResNowMs();
-          const snap = session.pushChunk(step.value);
-          sseParseAccumMs += Math.max(0, getHighResNowMs() - parseStartMs);
-
-          if (sseFirstEventPerfMs === null && snap.sseEventCount > 0) {
-            sseFirstEventPerfMs = chunkPerfMs;
-          }
-          if (sseFirstTextPerfMs === null && snap.usefulChunkCount > 0) {
-            sseFirstTextPerfMs = chunkPerfMs;
-          }
-          if (snap.errorCode) {
-            syncSseTrace(
-              typeof session.getDiagnostics === 'function' ? session.getDiagnostics() : snap,
-              snap.errorCode
-            );
-            break;
-          }
-        }
+        throw fallbackErr;
       } finally {
-        activeReader = null;
-        if (typeof reader.releaseLock === 'function') {
+        activeAttemptCanceller = null;
+      }
+    };
+
+    const runSseAttempt = async (isRetryAttempt) => {
+      if (attemptsUsed >= GEMINI_MAX_ATTEMPTS) {
+        throw new Error('Plafond maximal de requêtes Gemini atteint.');
+      }
+      attemptsUsed += 1;
+
+      const { apiKey, endpoint, body } = buildGeminiRequestSpec(promptOrPayload, jsonMode, true);
+      const attemptController = new AbortController();
+      let activeReader = null;
+      const session = streamApi.createGeminiStreamSession();
+      let hasHttpResponse = false;
+      let hadReceivedAnySseByte = false;
+      let hadReadError = false;
+      let localResponseStatus = null;
+
+      activeAttemptCanceller = (reason, cancelledByCaller) => {
+        try {
+          if (cancelledByCaller) {
+            session.cancel(reason);
+          }
+        } catch {
+          // Ignorer
+        }
+        if (activeReader && typeof activeReader.cancel === 'function') {
           try {
-            reader.releaseLock();
+            activeReader.cancel().catch(() => undefined);
           } catch {
             // Ignorer
           }
         }
+        try {
+          attemptController.abort();
+        } catch {
+          // Ignorer
+        }
+      };
+
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
+          },
+          body: JSON.stringify(body),
+          signal: attemptController.signal,
+        });
+        hasHttpResponse = true;
+        localResponseStatus = typeof response.status === 'number' ? response.status : null;
+
+        if (externalAborted || (externalSignal && externalSignal.aborted)) {
+          return { outcome: 'cancelled', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+        }
+        if (timedOut) {
+          return { outcome: 'timeout', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+        }
+
+        if (!response.ok) {
+          const errCode = 'HTTP_' + response.status;
+          if (
+            !isRetryAttempt &&
+            attemptsUsed < GEMINI_MAX_ATTEMPTS &&
+            !hadReceivedAnySseByte &&
+            (response.status === 404 || response.status === 405 || response.status === 501)
+          ) {
+            return {
+              outcome: 'protocol_fallback',
+              triggerCode: errCode,
+              triggerHttpStatus: response.status,
+            };
+          }
+          const data = await response.json().catch(() => ({}));
+          const httpMeta = extractGeminiHttpErrorMeta(data, response);
+          const msg =
+            (data.error && data.error.message) ||
+            'Erreur API Gemini (' + response.status + ').';
+          const err = new Error(msg);
+          return {
+            outcome: 'error',
+            afterStreamStart: false,
+            code: errCode,
+            err,
+            meta: httpMeta,
+            httpStatus: localResponseStatus,
+            diag: session.getDiagnostics(),
+          };
+        }
+
+        if (!response.body || typeof response.body.getReader !== 'function') {
+          if (!isRetryAttempt && attemptsUsed < GEMINI_MAX_ATTEMPTS) {
+            return {
+              outcome: 'protocol_fallback',
+              triggerCode: 'STREAM_UNSUPPORTED',
+              triggerHttpStatus: response.status,
+            };
+          }
+          return {
+            outcome: 'error',
+            afterStreamStart: true,
+            code: 'STREAM_UNSUPPORTED',
+            err: new Error('Flux SSE non supporté par le navigateur.'),
+            meta: {
+              httpStatus: localResponseStatus,
+              apiStatus: null,
+              apiCode: localResponseStatus,
+              retryDelayMs: null,
+              errorReason: null,
+              quotaMetric: null,
+              quotaId: null,
+              isDailyQuota: false,
+            },
+            httpStatus: localResponseStatus,
+            diag: session.getDiagnostics(),
+          };
+        }
+
+        const reader = response.body.getReader();
+        activeReader = reader;
+
+        try {
+          while (true) {
+            if (externalAborted || (externalSignal && externalSignal.aborted)) {
+              return { outcome: 'cancelled', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+            }
+            if (timedOut) {
+              return { outcome: 'timeout', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+            }
+
+            let step;
+            try {
+              step = await reader.read();
+            } catch (readErr) {
+              hadReadError = true;
+              if (externalAborted || (externalSignal && externalSignal.aborted)) {
+                return { outcome: 'cancelled', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+              }
+              if (timedOut) {
+                return { outcome: 'timeout', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+              }
+              return {
+                outcome: 'error',
+                afterStreamStart: true,
+                code: 'SSE_STREAM_READ_ERROR',
+                err: readErr,
+                meta: {
+                  httpStatus: localResponseStatus,
+                  apiStatus: null,
+                  apiCode: null,
+                  retryDelayMs: null,
+                  errorReason: null,
+                  quotaMetric: null,
+                  quotaId: null,
+                  isDailyQuota: false,
+                },
+                httpStatus: localResponseStatus,
+                diag: session.getDiagnostics(),
+              };
+            }
+
+            if (step && step.done) {
+              break;
+            }
+            if (!step || step.value === undefined || step.value === null) {
+              continue;
+            }
+            if (
+              typeof step.value.length === 'number'
+                ? step.value.length > 0
+                : String(step.value).length > 0
+            ) {
+              hadReceivedAnySseByte = true;
+            }
+
+            const chunkPerfMs = getHighResNowMs();
+            const parseStartMs = getHighResNowMs();
+            const snap = session.pushChunk(step.value);
+            sseParseAccumMs += Math.max(0, getHighResNowMs() - parseStartMs);
+
+            if (sseFirstEventPerfMs === null && snap.sseEventCount > 0) {
+              sseFirstEventPerfMs = chunkPerfMs;
+            }
+            if (sseFirstTextPerfMs === null && snap.usefulChunkCount > 0) {
+              sseFirstTextPerfMs = chunkPerfMs;
+            }
+            if (snap.errorCode) {
+              break;
+            }
+          }
+        } finally {
+          activeReader = null;
+          if (typeof reader.releaseLock === 'function') {
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignorer
+            }
+          }
+        }
+
+        if (externalAborted || (externalSignal && externalSignal.aborted)) {
+          return { outcome: 'cancelled', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+        }
+        if (timedOut) {
+          return { outcome: 'timeout', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+        }
+
+        const finishStartMs = getHighResNowMs();
+        const finalState = session.finish();
+        const finalDiag =
+          typeof session.getDiagnostics === 'function' ? session.getDiagnostics() : finalState;
+        sseParseAccumMs += Math.max(0, getHighResNowMs() - finishStartMs);
+
+        const cleanReply = String(finalState.replyText || '').trim();
+        const isStreamSuccess = Boolean(
+          finalState.succeeded &&
+            finalState.jsonValid &&
+            finalState.finishReason === 'STOP' &&
+            cleanReply
+        );
+
+        if (!isStreamSuccess) {
+          let errObj;
+          if (!finalState.succeeded || !finalState.jsonValid || finalState.finishReason !== 'STOP') {
+            if (
+              finalState.errorCode === 'GEMINI_FINISH_REASON' ||
+              finalState.errorCode === 'GEMINI_BLOCKED'
+            ) {
+              const reasonLabel = finalState.finishReason || finalState.errorCode;
+              errObj = new Error(
+                "Pauline n'a pas pu répondre sur cette formulation précise (" +
+                  reasonLabel +
+                  '). Reformule plus doucement.'
+              );
+            } else {
+              errObj = new Error(finalState.error || 'Réponse Gemini SSE invalide ou incomplète.');
+            }
+          } else {
+            errObj = new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
+          }
+          return {
+            outcome: 'error',
+            afterStreamStart: true,
+            code: finalState.errorCode || 'INVALID_JSON',
+            err: errObj,
+            meta: {
+              httpStatus:
+                finalState.errorCode === 'GEMINI_INLINE_ERROR'
+                  ? finalDiag.httpStatus
+                  : finalDiag.httpStatus !== null
+                    ? finalDiag.httpStatus
+                    : localResponseStatus,
+              apiStatus: finalDiag.apiStatus ?? null,
+              apiCode: finalDiag.apiCode ?? null,
+              retryDelayMs: finalDiag.retryDelayMs ?? null,
+              errorReason: finalDiag.errorReason ?? null,
+              quotaMetric: finalDiag.quotaMetric ?? null,
+              quotaId: finalDiag.quotaId ?? null,
+              isDailyQuota: Boolean(finalDiag.isDailyQuota),
+            },
+            httpStatus:
+              finalState.errorCode === 'GEMINI_INLINE_ERROR'
+                ? finalDiag.httpStatus
+                : finalDiag.httpStatus !== null
+                  ? finalDiag.httpStatus
+                  : localResponseStatus,
+            diag: finalDiag,
+          };
+        }
+
+        const normalizedEmotion =
+          window.PaulineContext && typeof window.PaulineContext.normalizePaulineEmotion === 'function'
+            ? window.PaulineContext.normalizePaulineEmotion(
+                finalState.emotionRaw || finalState.emotionValue,
+                'neutre'
+              )
+            : finalState.emotionValue || 'neutre';
+
+        return {
+          outcome: 'success',
+          httpStatus: localResponseStatus || 200,
+          diag: finalDiag,
+          result: {
+            reply: cleanReply,
+            emotion: normalizedEmotion,
+            __fromSseStream: true,
+          },
+        };
+      } catch (err) {
+        const diag =
+          typeof session.getDiagnostics === 'function' ? session.getDiagnostics() : session.getState();
+        if (timedOut && !externalAborted) {
+          return { outcome: 'timeout', httpStatus: localResponseStatus, diag };
+        }
+        if (externalAborted || (err && err.name === 'AbortError')) {
+          return { outcome: 'cancelled', httpStatus: localResponseStatus, diag };
+        }
+        const transportCode =
+          hadReadError || hasHttpResponse ? 'SSE_STREAM_READ_ERROR' : 'SSE_FETCH_ERROR';
+        return {
+          outcome: 'error',
+          afterStreamStart: Boolean(hadReadError || hasHttpResponse),
+          code: diag.errorCode || transportCode,
+          err,
+          meta: {
+            httpStatus: diag.httpStatus !== null ? diag.httpStatus : localResponseStatus,
+            apiStatus: diag.apiStatus ?? null,
+            apiCode: diag.apiCode ?? null,
+            retryDelayMs: diag.retryDelayMs ?? null,
+            errorReason: diag.errorReason ?? null,
+            quotaMetric: diag.quotaMetric ?? null,
+            quotaId: diag.quotaId ?? null,
+            isDailyQuota: Boolean(diag.isDailyQuota),
+          },
+          httpStatus: diag.httpStatus !== null ? diag.httpStatus : localResponseStatus,
+          diag,
+        };
+      } finally {
+        activeAttemptCanceller = null;
+        try {
+          if (!session.getState().closed) {
+            // S'assurer qu'aucun état incomplet de session ne survive après un échec
+            session.finish({ premature: true });
+          }
+        } catch {
+          // Ignorer
+        }
+      }
+    };
+
+    const runRestRetryAttempt = async () => {
+      if (attemptsUsed >= GEMINI_MAX_ATTEMPTS) {
+        throw new Error('Plafond maximal de requêtes Gemini atteint.');
+      }
+      attemptsUsed += 1;
+
+      const attemptController = new AbortController();
+      activeAttemptCanceller = () => {
+        try {
+          attemptController.abort();
+        } catch {
+          // Ignorer
+        }
+      };
+      let restMeta = null;
+      const remainingMs = Math.max(1, Math.round(globalDeadlinePerfMs - getHighResNowMs()));
+      try {
+        const rawReply = await callGemini(promptOrPayload, jsonMode, {
+          ...options,
+          signal: attemptController.signal,
+          timeoutMs: remainingMs,
+          voiceTrace: undefined,
+          isFallback: false,
+          strictFinishReason: true,
+          ignoreThoughtParts: true,
+          onMeta: (m) => {
+            restMeta = m;
+          },
+        });
+        const parsed =
+          window.PaulineContext && typeof window.PaulineContext.parsePaulineChatResponse === 'function'
+            ? window.PaulineContext.parsePaulineChatResponse(rawReply)
+            : (() => {
+                const obj = JSON.parse(rawReply);
+                return {
+                  reply: String((obj && obj.reply) || '').trim(),
+                  emotion: (obj && obj.emotion) || 'neutre',
+                };
+              })();
+        if (!parsed || !parsed.reply || !String(parsed.reply).trim()) {
+          const emptyErr = new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
+          emptyErr.errorCode = 'EMPTY_REPLY';
+          emptyErr.httpStatus = restMeta ? restMeta.httpStatus : 200;
+          throw emptyErr;
+        }
+        return {
+          outcome: 'success',
+          httpStatus: restMeta && typeof restMeta.httpStatus === 'number' ? restMeta.httpStatus : 200,
+          restMeta,
+          result: {
+            reply: String(parsed.reply).trim(),
+            emotion: parsed.emotion || 'neutre',
+            __fromSseStream: true,
+          },
+        };
+      } catch (err) {
+        if (externalAborted || (err && err.name === 'AbortError' && !timedOut)) {
+          return { outcome: 'cancelled', httpStatus: null };
+        }
+        if (timedOut || (err && err.isTimeout)) {
+          return { outcome: 'timeout', httpStatus: null };
+        }
+        return {
+          outcome: 'error',
+          code: (err && err.errorCode) || (err && typeof err.httpStatus === 'number' ? 'HTTP_' + err.httpStatus : 'SSE_FETCH_ERROR'),
+          err,
+          meta: {
+            httpStatus: err && typeof err.httpStatus === 'number' ? err.httpStatus : null,
+            apiStatus: err && typeof err.apiStatus === 'string' ? err.apiStatus : null,
+            apiCode: err && err.apiCode !== undefined ? err.apiCode : null,
+            retryDelayMs: err && typeof err.retryDelayMs === 'number' ? err.retryDelayMs : null,
+            errorReason: err && err.errorReason ? err.errorReason : null,
+            quotaMetric: err && err.quotaMetric ? err.quotaMetric : null,
+            quotaId: err && err.quotaId ? err.quotaId : null,
+            isDailyQuota: Boolean(err && err.isDailyQuota),
+          },
+          httpStatus: err && typeof err.httpStatus === 'number' ? err.httpStatus : null,
+          restMeta: err && (err.safetyMeta || err.usageMetadata) ? {
+            finishReason: err.finishReason || null,
+            safetyMeta: err.safetyMeta || null,
+            usageMetadata: err.usageMetadata || null,
+            thoughtPartsIgnored: err.thoughtPartsIgnored || 0,
+          } : null,
+        };
+      } finally {
+        activeAttemptCanceller = null;
+      }
+    };
+
+    const evaluateRetryDecision = (failure) => {
+      if (!failure || failure.outcome !== 'error') {
+        return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+      }
+      if (attemptsUsed >= GEMINI_MAX_ATTEMPTS || externalAborted || timedOut) {
+        return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+      }
+      const nowMs = getHighResNowMs();
+      const elapsedMs = nowMs - t2bPerfMs;
+      const globalRemainingMs = globalDeadlinePerfMs - nowMs;
+      if (elapsedMs > GEMINI_RETRY_ELAPSED_CUTOFF_MS || globalRemainingMs <= 0) {
+        return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
       }
 
+      const code = failure.code || null;
+      const meta = failure.meta || {};
+      const httpStatus = typeof meta.httpStatus === 'number' ? meta.httpStatus : null;
+      const apiStatus = typeof meta.apiStatus === 'string' ? meta.apiStatus : null;
+      const apiCode = meta.apiCode;
+
+      // Erreurs définitives -> jamais retentées
+      if (
+        code === 'STREAM_CANCELLED' ||
+        code === 'SSE_TIMEOUT' ||
+        code === 'GEMINI_BLOCKED' ||
+        code === 'GEMINI_FINISH_REASON' ||
+        code === 'INVALID_JSON' ||
+        code === 'SSE_JSON_PARSE_ERROR' ||
+        code === 'SSE_INVALID_PAYLOAD' ||
+        code === 'SSE_DECODE_ERROR' ||
+        code === 'SSE_FLUSH_ERROR' ||
+        code === 'MISSING_FINISH_REASON' ||
+        code === 'STREAM_UNSUPPORTED' ||
+        httpStatus === 400 ||
+        httpStatus === 401 ||
+        httpStatus === 403 ||
+        httpStatus === 404 ||
+        httpStatus === 405 ||
+        httpStatus === 501 ||
+        apiStatus === 'INVALID_ARGUMENT' ||
+        apiStatus === 'UNAUTHENTICATED' ||
+        apiStatus === 'PERMISSION_DENIED'
+      ) {
+        return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+      }
+
+      const targetTransport = failure.afterStreamStart ? 'rest' : 'sse';
+
+      // Règle D : 429 / RESOURCE_EXHAUSTED
+      if (httpStatus === 429 || apiCode === 429 || apiStatus === 'RESOURCE_EXHAUSTED') {
+        if (meta.isDailyQuota) {
+          return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+        }
+        const hintMs =
+          typeof meta.retryDelayMs === 'number' && Number.isFinite(meta.retryDelayMs)
+            ? meta.retryDelayMs
+            : null;
+        if (
+          hintMs !== null &&
+          hintMs >= 1 &&
+          hintMs <= GEMINI_RETRY_429_MAX_DELAY_MS &&
+          hintMs < globalRemainingMs
+        ) {
+          return {
+            shouldRetry: true,
+            transport: targetTransport,
+            waitMs: hintMs,
+            reasonCode: code,
+          };
+        }
+        return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+      }
+
+      // Règles A, B, C : 503, 500, erreurs réseau/lecture SSE
+      const is503 = httpStatus === 503 || apiCode === 503 || apiStatus === 'UNAVAILABLE';
+      const is500 = httpStatus === 500 || apiCode === 500 || apiStatus === 'INTERNAL';
+      const isRetriableNet =
+        code === 'SSE_FETCH_ERROR' ||
+        code === 'SSE_STREAM_READ_ERROR' ||
+        code === 'TRUNCATED_JSON' ||
+        code === 'STREAM_PREMATURE_CLOSE';
+
+      if (is503 || is500 || isRetriableNet) {
+        const jitter = Math.floor(Math.random() * (GEMINI_RETRY_MAX_JITTER_MS + 1));
+        const waitMs = GEMINI_RETRY_BASE_DELAY_MS + jitter;
+        if (waitMs >= globalRemainingMs) {
+          return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+        }
+        return {
+          shouldRetry: true,
+          transport: isRetriableNet
+            ? code === 'SSE_FETCH_ERROR'
+              ? 'sse'
+              : 'rest'
+            : targetTransport,
+          waitMs,
+          reasonCode: code,
+        };
+      }
+
+      return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+    };
+
+    const waitForRetryDelay = (waitMs) =>
+      new Promise((resolve, reject) => {
+        if (externalAborted || (externalSignal && externalSignal.aborted)) {
+          reject(createTurnAbortError());
+          return;
+        }
+        if (timedOut) {
+          const timeoutErr = new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+          timeoutErr.isTimeout = true;
+          reject(timeoutErr);
+          return;
+        }
+        let timerId = null;
+        let settled = false;
+        const cleanup = () => {
+          if (timerId !== null) {
+            clearTimeout(timerId);
+            timerId = null;
+          }
+          activeRetryWaitCanceller = null;
+        };
+        activeRetryWaitCanceller = (reason) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (reason === 'timeout') {
+            const timeoutErr = new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+            timeoutErr.isTimeout = true;
+            reject(timeoutErr);
+          } else {
+            reject(createTurnAbortError());
+          }
+        };
+        timerId = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (externalAborted || (externalSignal && externalSignal.aborted)) {
+            reject(createTurnAbortError());
+            return;
+          }
+          if (timedOut) {
+            const timeoutErr = new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+            timeoutErr.isTimeout = true;
+            reject(timeoutErr);
+            return;
+          }
+          resolve();
+        }, waitMs);
+      });
+
+    const buildExhaustedUserError = (attempt2Failure, attempt1Failure) =>
+      buildGeminiExhaustedUserError(attempt2Failure, attempt1Failure);
+
+    try {
+      const attempt1 = await runSseAttempt(false);
+
+      if (attempt1.outcome === 'protocol_fallback') {
+        clearTimeout(timeoutId);
+        return await runProtocolFallbackIfEligible(
+          attempt1.triggerCode,
+          attempt1.triggerHttpStatus
+        );
+      }
+
+      if (attempt1.outcome === 'cancelled') {
+        sseEndPerfMs = getHighResNowMs();
+        sseCompletePerfMs = null;
+        resolvedStreamEndStatus = 'cancelled';
+        syncSseTrace(attempt1.diag, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
+        throw createTurnAbortError();
+      }
+
+      if (attempt1.outcome === 'timeout') {
+        sseEndPerfMs = getHighResNowMs();
+        sseCompletePerfMs = null;
+        resolvedStreamEndStatus = 'timeout';
+        syncSseTrace(attempt1.diag, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
+        throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+      }
+
+      if (attempt1.outcome === 'success') {
+        sseEndPerfMs = getHighResNowMs();
+        sseCompletePerfMs = sseEndPerfMs;
+        resolvedStreamEndStatus = 'success';
+        syncSseTrace(attempt1.diag, null, { streamEndStatus: 'success' });
+        return attempt1.result;
+      }
+
+      // Tentative 1 en erreur : capturer toutes les métadonnées anonymisées sans écrasement ultérieur
+      const meta1 = attempt1.meta || {};
+      const diag1 = attempt1.diag || {};
+      if (typeof meta1.retryDelayMs === 'number' && Number.isFinite(meta1.retryDelayMs)) {
+        retryDelayHintMs = meta1.retryDelayMs;
+      }
+      lastErrorMeta = meta1;
+
+      const retryDecision = evaluateRetryDecision(attempt1);
+      if (!retryDecision.shouldRetry) {
+        sseEndPerfMs = getHighResNowMs();
+        sseCompletePerfMs = null;
+        resolvedStreamEndStatus = 'error';
+        syncSseTrace(diag1, attempt1.code, {
+          streamEndStatus: 'error',
+          httpStatus: meta1.httpStatus ?? null,
+          apiStatus: meta1.apiStatus ?? null,
+          apiCode: meta1.apiCode ?? null,
+          errorReason: meta1.errorReason ?? null,
+          quotaMetric: meta1.quotaMetric ?? null,
+          quotaId: meta1.quotaId ?? null,
+          isDailyQuota: Boolean(meta1.isDailyQuota),
+        });
+        throw attempt1.err || new Error('Erreur Gemini SSE.');
+      }
+
+      // Préserver les infos utiles de l'échec initial avant la 2e tentative
+      attempt1PreservedMeta = {
+        httpStatus: meta1.httpStatus ?? null,
+        apiStatus: meta1.apiStatus ?? null,
+        apiCode: meta1.apiCode ?? null,
+        errorReason: meta1.errorReason ?? null,
+        quotaMetric: meta1.quotaMetric ?? null,
+        quotaId: meta1.quotaId ?? null,
+        isDailyQuota: Boolean(meta1.isDailyQuota),
+        partialReplyChars: Number(diag1.partialReplyChars || 0),
+        safetyBlocked: Boolean(diag1.safetyBlocked),
+      };
+
+      retryReasonCode = retryDecision.reasonCode;
+      retryTransport = retryDecision.transport;
+      retryWaitMs = retryDecision.waitMs;
+      // Enregistrer immédiatement dans la trace l'état intermédiaire en cas d'annulation pendant l'attente
+      syncSseTrace(diag1, attempt1.code, { streamEndStatus: 'error' });
+
+      try {
+        await waitForRetryDelay(retryWaitMs);
+      } catch (waitErr) {
+        sseEndPerfMs = getHighResNowMs();
+        sseCompletePerfMs = null;
+        if (timedOut && !externalAborted) {
+          resolvedStreamEndStatus = 'timeout';
+          retryFinalStatus = 'timeout';
+          retryExhausted = true;
+          syncSseTrace(diag1, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
+          throw waitErr;
+        }
+        resolvedStreamEndStatus = 'cancelled';
+        retryFinalStatus = 'cancelled';
+        retryExhausted = false;
+        syncSseTrace(diag1, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
+        throw waitErr;
+      }
+
+      // Re-vérifier juste avant d'émettre la 2e requête
       if (externalAborted || (externalSignal && externalSignal.aborted)) {
         sseEndPerfMs = getHighResNowMs();
         sseCompletePerfMs = null;
         resolvedStreamEndStatus = 'cancelled';
-        syncSseTrace(null, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
+        retryFinalStatus = 'cancelled';
+        retryExhausted = false;
+        syncSseTrace(diag1, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
         throw createTurnAbortError();
       }
-      if (timedOut) {
+      if (timedOut || getHighResNowMs() >= globalDeadlinePerfMs) {
         sseEndPerfMs = getHighResNowMs();
         sseCompletePerfMs = null;
         resolvedStreamEndStatus = 'timeout';
-        syncSseTrace(null, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
+        retryFinalStatus = 'timeout';
+        retryExhausted = true;
+        syncSseTrace(diag1, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
         throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
       }
 
-      const finishStartMs = getHighResNowMs();
-      const finalState = session.finish();
-      const finalDiag =
-        typeof session.getDiagnostics === 'function' ? session.getDiagnostics() : finalState;
-      sseParseAccumMs += Math.max(0, getHighResNowMs() - finishStartMs);
+      // Exécuter la 2e et dernière tentative
+      retryCount = 1;
+      if (voiceTrace && voiceTrace.sse) {
+        voiceTrace.sse.geminiStreamMode =
+          retryTransport === 'rest' ? 'retry_rest' : 'retry_sse';
+      }
+
+      const attempt2 =
+        retryTransport === 'rest'
+          ? await runRestRetryAttempt()
+          : await runSseAttempt(true);
+
       sseEndPerfMs = getHighResNowMs();
 
-      const cleanReply = String(finalState.replyText || '').trim();
-      const isStreamSuccess = Boolean(
-        finalState.succeeded &&
-          finalState.jsonValid &&
-          finalState.finishReason === 'STOP' &&
-          cleanReply
-      );
-
-      if (isStreamSuccess) {
-        sseCompletePerfMs = sseEndPerfMs;
-        resolvedStreamEndStatus = 'success';
-      } else {
+      if (attempt2.outcome === 'cancelled') {
         sseCompletePerfMs = null;
-        resolvedStreamEndStatus = finalDiag.streamEndStatus || 'error';
-      }
-      syncSseTrace(finalDiag, undefined, { streamEndStatus: resolvedStreamEndStatus });
-
-      if (!finalState.succeeded || !finalState.jsonValid || finalState.finishReason !== 'STOP') {
-        if (finalState.errorCode === 'GEMINI_FINISH_REASON' || finalState.errorCode === 'GEMINI_BLOCKED') {
-          const reasonLabel = finalState.finishReason || finalState.errorCode;
-          throw new Error(
-            "Pauline n'a pas pu répondre sur cette formulation précise (" + reasonLabel + '). Reformule plus doucement.'
-          );
-        }
-        throw new Error(finalState.error || 'Réponse Gemini SSE invalide ou incomplète.');
-      }
-
-      if (!cleanReply) {
-        throw new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
-      }
-
-      const normalizedEmotion =
-        window.PaulineContext && typeof window.PaulineContext.normalizePaulineEmotion === 'function'
-          ? window.PaulineContext.normalizePaulineEmotion(
-              finalState.emotionRaw || finalState.emotionValue,
-              'neutre'
-            )
-          : finalState.emotionValue || 'neutre';
-
-      return {
-        reply: cleanReply,
-        emotion: normalizedEmotion,
-        __fromSseStream: true,
-      };
-    } catch (err) {
-      if (inFallbackRequest) {
-        throw err;
-      }
-      sseEndPerfMs = sseEndPerfMs || getHighResNowMs();
-      sseCompletePerfMs = null;
-      const diag =
-        typeof session.getDiagnostics === 'function' ? session.getDiagnostics() : session.getState();
-
-      if (timedOut && !externalAborted) {
-        resolvedStreamEndStatus = 'timeout';
-        syncSseTrace(diag, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
-        throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
-      }
-      if (externalAborted || (err && err.name === 'AbortError')) {
         resolvedStreamEndStatus = 'cancelled';
-        syncSseTrace(diag, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
-        if (err && err.name === 'AbortError') throw err;
+        retryFinalStatus = 'cancelled';
+        retryFinalHttpStatus = null;
+        retryExhausted = false;
+        syncSseTrace(diag1, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
         throw createTurnAbortError();
       }
+
+      if (attempt2.outcome === 'timeout') {
+        sseCompletePerfMs = null;
+        resolvedStreamEndStatus = 'timeout';
+        retryFinalStatus = 'timeout';
+        retryFinalHttpStatus = null;
+        retryExhausted = true;
+        syncSseTrace(diag1, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
+        throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+      }
+
+      if (attempt2.outcome === 'success') {
+        sseCompletePerfMs = sseEndPerfMs;
+        resolvedStreamEndStatus = 'success';
+        retryFinalStatus = 'success';
+        retryFinalHttpStatus = attempt2.httpStatus ?? 200;
+        retryExhausted = false;
+        if (retryTransport === 'rest') {
+          const rMeta = attempt2.restMeta || {};
+          syncSseTrace(diag1, attempt1.code, {
+            streamEndStatus: 'success',
+            finishReason: rMeta.finishReason || 'STOP',
+            safetyMeta: rMeta.safetyMeta || diag1,
+            usageMetadata: rMeta.usageMetadata || {},
+            thoughtPartsIgnored: rMeta.thoughtPartsIgnored || 0,
+          });
+        } else {
+          const diag2 = attempt2.diag || diag1;
+          syncSseTrace(diag2, attempt1.code, {
+            streamEndStatus: 'success',
+            finishReason: diag2.finishReason || 'STOP',
+          });
+        }
+        return attempt2.result;
+      }
+
+      // Tentative 2 échouée : plafond atteint -> sortie propre sans 3e tentative
+      sseCompletePerfMs = null;
       resolvedStreamEndStatus = 'error';
-      const existingCode = (voiceTrace && voiceTrace.sse && voiceTrace.sse.sseErrorCode) || diag.errorCode;
-      const transportCode = hadReadError || hasHttpResponse ? 'SSE_STREAM_READ_ERROR' : 'SSE_FETCH_ERROR';
-      syncSseTrace(diag, existingCode || transportCode, { streamEndStatus: 'error' });
-      throw err;
+      retryFinalStatus = 'error';
+      retryFinalHttpStatus =
+        attempt2.httpStatus !== undefined ? attempt2.httpStatus : null;
+      retryExhausted = true;
+      const diag2OrRest = attempt2.diag || attempt2.restMeta || diag1;
+      syncSseTrace(diag1, attempt1.code, {
+        streamEndStatus: 'error',
+        finishReason: diag2OrRest.finishReason || diag1.finishReason || null,
+        safetyMeta: diag2OrRest.safetyMeta || diag2OrRest,
+        usageMetadata: diag2OrRest.usageMetadata || diag2OrRest,
+        thoughtPartsIgnored: diag2OrRest.thoughtPartsIgnored ?? diag1.thoughtPartsIgnored,
+      });
+      throw buildExhaustedUserError(attempt2, attempt1);
     } finally {
       clearTimeout(timeoutId);
+      if (activeRetryWaitCanceller) {
+        activeRetryWaitCanceller('cancelled');
+      }
       if (externalSignal) {
         externalSignal.removeEventListener('abort', onExternalAbort);
       }
@@ -7279,9 +8168,260 @@
               }
             );
 
-      const rawReply = await callGemini(greetingPayload, window.PaulineContext ? 'chat' : false, {
-        signal,
-      });
+      const globalStartPerfMs = getHighResNowMs();
+      const globalDeadlinePerfMs = globalStartPerfMs + GEMINI_GLOBAL_TIMEOUT_MS;
+
+      const waitGreetingRetryDelay = (waitMs) =>
+        new Promise((resolve, reject) => {
+          if (isStale()) {
+            reject(createTurnAbortError());
+            return;
+          }
+          if (getHighResNowMs() >= globalDeadlinePerfMs) {
+            const timeoutErr = new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+            timeoutErr.isTimeout = true;
+            reject(timeoutErr);
+            return;
+          }
+          let timerId = null;
+          let settled = false;
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            if (timerId !== null) {
+              clearTimeout(timerId);
+              timerId = null;
+            }
+            reject(createTurnAbortError());
+          };
+          if (signal) {
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+          timerId = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            timerId = null;
+            if (signal) {
+              signal.removeEventListener('abort', onAbort);
+            }
+            if (isStale()) {
+              reject(createTurnAbortError());
+              return;
+            }
+            if (getHighResNowMs() >= globalDeadlinePerfMs) {
+              const timeoutErr = new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+              timeoutErr.isTimeout = true;
+              reject(timeoutErr);
+              return;
+            }
+            resolve();
+          }, waitMs);
+        });
+
+      const classifyGreetingRestFailure = (err) => {
+        const httpStatus = err && typeof err.httpStatus === 'number' ? err.httpStatus : null;
+        const apiStatus = err && typeof err.apiStatus === 'string' ? err.apiStatus : null;
+        const apiCode = err ? err.apiCode : null;
+        const finishReason = err && typeof err.finishReason === 'string' ? err.finishReason : null;
+        const errorCode = err && typeof err.errorCode === 'string' ? err.errorCode : null;
+        const safetyBlocked = Boolean(err && err.safetyMeta && err.safetyMeta.safetyBlocked);
+        const code =
+          errorCode ||
+          (httpStatus !== null
+            ? 'HTTP_' + httpStatus
+            : finishReason
+              ? finishReason === 'SAFETY'
+                ? 'GEMINI_BLOCKED'
+                : 'GEMINI_FINISH_REASON'
+              : 'NETWORK_ERROR');
+        const meta = {
+          httpStatus,
+          apiStatus,
+          apiCode,
+          retryDelayMs: err && typeof err.retryDelayMs === 'number' ? err.retryDelayMs : null,
+          isDailyQuota: Boolean(err && err.isDailyQuota),
+        };
+        const isDefinitive =
+          errorCode === 'GEMINI_BLOCKED' ||
+          errorCode === 'GEMINI_FINISH_REASON' ||
+          errorCode === 'MISSING_FINISH_REASON' ||
+          errorCode === 'INVALID_JSON' ||
+          errorCode === 'EMPTY_REPLY' ||
+          safetyBlocked ||
+          Boolean(finishReason && finishReason !== 'STOP') ||
+          httpStatus === 400 ||
+          httpStatus === 401 ||
+          httpStatus === 403 ||
+          httpStatus === 404 ||
+          httpStatus === 405 ||
+          httpStatus === 501 ||
+          apiStatus === 'INVALID_ARGUMENT' ||
+          apiStatus === 'UNAUTHENTICATED' ||
+          apiStatus === 'PERMISSION_DENIED' ||
+          apiStatus === 'NOT_FOUND';
+        return { code, err, meta, isDefinitive };
+      };
+
+      const evaluateGreetingRetryDecision = (failure) => {
+        if (!failure || failure.isDefinitive) {
+          return { shouldRetry: false, waitMs: null };
+        }
+        const nowMs = getHighResNowMs();
+        const globalRemainingMs = globalDeadlinePerfMs - nowMs;
+        if (globalRemainingMs <= 0) {
+          return { shouldRetry: false, waitMs: null };
+        }
+        const meta = failure.meta || {};
+        const httpStatus = meta.httpStatus;
+        const apiStatus = meta.apiStatus;
+        const apiCode = meta.apiCode;
+
+        if (httpStatus === 429 || apiCode === 429 || apiStatus === 'RESOURCE_EXHAUSTED') {
+          if (meta.isDailyQuota) {
+            return { shouldRetry: false, waitMs: null };
+          }
+          const hintMs =
+            typeof meta.retryDelayMs === 'number' && Number.isFinite(meta.retryDelayMs)
+              ? meta.retryDelayMs
+              : null;
+          if (
+            hintMs !== null &&
+            hintMs >= 1 &&
+            hintMs <= GEMINI_RETRY_429_MAX_DELAY_MS &&
+            hintMs < globalRemainingMs
+          ) {
+            return { shouldRetry: true, waitMs: hintMs };
+          }
+          return { shouldRetry: false, waitMs: null };
+        }
+
+        const is503 = httpStatus === 503 || apiCode === 503 || apiStatus === 'UNAVAILABLE';
+        const is500 = httpStatus === 500 || apiCode === 500 || apiStatus === 'INTERNAL';
+        const isNetworkError =
+          failure.code === 'NETWORK_ERROR' &&
+          httpStatus === null &&
+          !apiStatus &&
+          (apiCode === undefined || apiCode === null);
+
+        if (is503 || is500 || isNetworkError) {
+          const jitter = Math.floor(Math.random() * (GEMINI_RETRY_MAX_JITTER_MS + 1));
+          const waitMs = GEMINI_RETRY_BASE_DELAY_MS + jitter;
+          if (waitMs >= globalRemainingMs) {
+            return { shouldRetry: false, waitMs: null };
+          }
+          return { shouldRetry: true, waitMs };
+        }
+        return { shouldRetry: false, waitMs: null };
+      };
+
+      let attemptsUsed = 0;
+      let attempt1Failure = null;
+      let rawReply = null;
+
+      while (attemptsUsed < GEMINI_MAX_ATTEMPTS) {
+        if (isStale()) {
+          throw createTurnAbortError();
+        }
+        const remainingMs = Math.round(globalDeadlinePerfMs - getHighResNowMs());
+        if (remainingMs <= 0) {
+          const timeoutErr = new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+          timeoutErr.isTimeout = true;
+          throw timeoutErr;
+        }
+        attemptsUsed += 1;
+        let attemptMeta = null;
+        try {
+          const candidateRaw = await callGemini(greetingPayload, window.PaulineContext ? 'chat' : false, {
+            signal,
+            timeoutMs: Math.min(GEMINI_GLOBAL_TIMEOUT_MS, remainingMs),
+            ignoreThoughtParts: true,
+            onMeta: (m) => {
+              attemptMeta = m;
+            },
+          });
+          if (isStale()) {
+            throw createTurnAbortError();
+          }
+          if (
+            attemptMeta &&
+            ((attemptMeta.safetyMeta && attemptMeta.safetyMeta.safetyBlocked) ||
+              (attemptMeta.finishReason && attemptMeta.finishReason !== 'STOP'))
+          ) {
+            const reasonLabel = attemptMeta.finishReason || 'SAFETY';
+            const finishErr = new Error(
+              "Pauline n'a pas pu répondre sur cette formulation précise (" +
+                reasonLabel +
+                '). Reformule plus doucement.'
+            );
+            finishErr.errorCode =
+              reasonLabel === 'SAFETY' || (attemptMeta.safetyMeta && attemptMeta.safetyMeta.safetyBlocked)
+                ? 'GEMINI_BLOCKED'
+                : 'GEMINI_FINISH_REASON';
+            finishErr.finishReason = attemptMeta.finishReason || reasonLabel;
+            finishErr.safetyMeta = attemptMeta.safetyMeta || null;
+            finishErr.httpStatus = attemptMeta.httpStatus || 200;
+            throw finishErr;
+          }
+          const trimmedRaw = String(candidateRaw || '').trim();
+          if (!trimmedRaw) {
+            const emptyErr = new Error("Pauline n'a pas pu décrocher pour le moment.");
+            emptyErr.errorCode = 'EMPTY_REPLY';
+            emptyErr.httpStatus = (attemptMeta && attemptMeta.httpStatus) || 200;
+            throw emptyErr;
+          }
+          if (trimmedRaw.startsWith('{') || trimmedRaw.startsWith('[')) {
+            let parsedGreetingObj = null;
+            try {
+              parsedGreetingObj = JSON.parse(trimmedRaw);
+            } catch {
+              parsedGreetingObj = null;
+            }
+            const hasValidField = Boolean(
+              parsedGreetingObj &&
+                typeof parsedGreetingObj === 'object' &&
+                !Array.isArray(parsedGreetingObj) &&
+                ((typeof parsedGreetingObj.reply === 'string' && parsedGreetingObj.reply.trim()) ||
+                  (typeof parsedGreetingObj.text === 'string' && parsedGreetingObj.text.trim()) ||
+                  (typeof parsedGreetingObj.message === 'string' && parsedGreetingObj.message.trim()) ||
+                  (typeof parsedGreetingObj.reponse === 'string' && parsedGreetingObj.reponse.trim()))
+            );
+            if (!hasValidField) {
+              const jsonErr = new Error('Réponse Gemini greeting JSON invalide ou incomplète.');
+              jsonErr.errorCode = 'INVALID_JSON';
+              jsonErr.httpStatus = (attemptMeta && attemptMeta.httpStatus) || 200;
+              throw jsonErr;
+            }
+          }
+          rawReply = candidateRaw;
+          break;
+        } catch (err) {
+          if (isStale() || (err && err.name === 'AbortError')) {
+            throw createTurnAbortError();
+          }
+          if ((err && err.isTimeout) || getHighResNowMs() >= globalDeadlinePerfMs) {
+            if (err && err.isTimeout) {
+              throw err;
+            }
+            const timeoutErr = new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
+            timeoutErr.isTimeout = true;
+            throw timeoutErr;
+          }
+          const failure = classifyGreetingRestFailure(err);
+          if (attemptsUsed < GEMINI_MAX_ATTEMPTS) {
+            const decision = evaluateGreetingRetryDecision(failure);
+            if (decision.shouldRetry) {
+              attempt1Failure = failure;
+              await waitGreetingRetryDelay(decision.waitMs);
+              if (isStale()) {
+                throw createTurnAbortError();
+              }
+              continue;
+            }
+            throw err;
+          }
+          throw buildGeminiExhaustedUserError(failure, attempt1Failure);
+        }
+      }
       if (isStale()) {
         throw createTurnAbortError();
       }

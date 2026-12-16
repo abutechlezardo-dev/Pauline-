@@ -347,6 +347,173 @@
     return trimmed;
   }
 
+  function parseGeminiDurationMs(rawDuration) {
+    if (typeof rawDuration === 'number') {
+      return Number.isFinite(rawDuration) && rawDuration >= 0 ? Math.round(rawDuration) : null;
+    }
+    if (typeof rawDuration !== 'string') return null;
+    const trimmed = rawDuration.trim();
+    if (!trimmed) return null;
+    const msMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*ms$/i);
+    if (msMatch) {
+      const val = Number(msMatch[1]);
+      return Number.isFinite(val) && val >= 0 ? Math.round(val) : null;
+    }
+    const secMatch = trimmed.match(/^(\d+(?:\.\d+)?)\s*s$/i);
+    if (secMatch) {
+      const val = Number(secMatch[1]);
+      return Number.isFinite(val) && val >= 0 ? Math.round(val * 1000) : null;
+    }
+    return null;
+  }
+
+  function parseRetryAfterHeaderMs(rawHeader, nowMs = Date.now()) {
+    if (typeof rawHeader !== 'string') return null;
+    const trimmed = rawHeader.trim();
+    if (!trimmed) return null;
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+      const sec = Number(trimmed);
+      return Number.isFinite(sec) && sec >= 0 ? Math.round(sec * 1000) : null;
+    }
+    const targetMs = Date.parse(trimmed);
+    if (!Number.isFinite(targetMs)) return null;
+    const delta = Math.round(targetMs - nowMs);
+    return delta > 0 ? delta : null;
+  }
+
+  function isDailyQuotaText(rawText) {
+    if (typeof rawText !== 'string' || !rawText) return false;
+    return /per[_\s-]?day|perday|requestsperday|tokensperday|daily[_\s-]?limit|\bdaily\b|\brpd\b|quota\s*journalier/i.test(
+      rawText
+    );
+  }
+
+  function extractGeminiErrorMetadata(rawErrorOrPayload, options = {}) {
+    const errObj =
+      rawErrorOrPayload &&
+      typeof rawErrorOrPayload === 'object' &&
+      rawErrorOrPayload.error &&
+      typeof rawErrorOrPayload.error === 'object'
+        ? rawErrorOrPayload.error
+        : rawErrorOrPayload && typeof rawErrorOrPayload === 'object'
+          ? rawErrorOrPayload
+          : null;
+
+    const optionHttpStatus =
+      typeof options.httpStatus === 'number' && Number.isFinite(options.httpStatus)
+        ? options.httpStatus
+        : null;
+    const errCodeNum =
+      errObj && typeof errObj.code === 'number' && Number.isFinite(errObj.code)
+        ? errObj.code
+        : null;
+    const httpStatus = errCodeNum !== null ? errCodeNum : optionHttpStatus;
+
+    const apiStatus =
+      errObj && typeof errObj.status === 'string' && errObj.status.trim()
+        ? sanitizeDiagToken(errObj.status.trim(), 64) || errObj.status.trim()
+        : null;
+
+    const hasRawCode =
+      errObj && errObj.code !== undefined && errObj.code !== null && errObj.code !== '';
+    const apiCode = hasRawCode
+      ? errObj.code
+      : apiStatus || (options.fallbackApiCodeToHttpStatus ? httpStatus : null);
+
+    let retryDelayMs = null;
+    let errorReason = null;
+    let quotaMetric = null;
+    let quotaId = null;
+    let isDailyQuota = false;
+
+    if (errObj && typeof errObj.message === 'string' && isDailyQuotaText(errObj.message)) {
+      isDailyQuota = true;
+    }
+
+    const details = errObj && Array.isArray(errObj.details) ? errObj.details : [];
+    for (let i = 0; i < details.length; i += 1) {
+      const detail = details[i];
+      if (!detail || typeof detail !== 'object') continue;
+      const typeStr = typeof detail['@type'] === 'string' ? detail['@type'] : '';
+
+      if (typeStr.includes('RetryInfo') || detail.retryDelay !== undefined) {
+        const parsedDelay = parseGeminiDurationMs(detail.retryDelay);
+        if (parsedDelay !== null && retryDelayMs === null) {
+          retryDelayMs = parsedDelay;
+        }
+      }
+
+      if (typeStr.includes('ErrorInfo')) {
+        if (!errorReason && typeof detail.reason === 'string') {
+          errorReason = sanitizeDiagToken(detail.reason, 64);
+          if (isDailyQuotaText(detail.reason)) isDailyQuota = true;
+        }
+        if (detail.metadata && typeof detail.metadata === 'object') {
+          const meta = detail.metadata;
+          if (!quotaMetric) {
+            quotaMetric = sanitizeDiagToken(meta.quota_metric || meta.quotaMetric, 128);
+          }
+          if (!quotaId) {
+            quotaId = sanitizeDiagToken(meta.quota_id || meta.quotaId, 128);
+          }
+          const metaKeys = Object.keys(meta);
+          for (let k = 0; k < metaKeys.length; k += 1) {
+            const val = meta[metaKeys[k]];
+            if (typeof val === 'string' && isDailyQuotaText(val)) {
+              isDailyQuota = true;
+            }
+          }
+        }
+      }
+
+      if (typeStr.includes('QuotaFailure') && Array.isArray(detail.violations)) {
+        for (let v = 0; v < detail.violations.length; v += 1) {
+          const viol = detail.violations[v];
+          if (!viol || typeof viol !== 'object') continue;
+          if (!quotaId) {
+            quotaId = sanitizeDiagToken(viol.quotaId || viol.quota_id, 128);
+          }
+          if (!quotaMetric) {
+            quotaMetric = sanitizeDiagToken(viol.quotaMetric || viol.quota_metric, 128);
+          }
+          if (
+            isDailyQuotaText(viol.subject) ||
+            isDailyQuotaText(viol.description) ||
+            isDailyQuotaText(viol.quotaId) ||
+            isDailyQuotaText(viol.quota_id) ||
+            isDailyQuotaText(viol.quotaMetric) ||
+            isDailyQuotaText(viol.quota_metric)
+          ) {
+            isDailyQuota = true;
+          }
+          if (viol.quotaDimensions && typeof viol.quotaDimensions === 'object') {
+            const dimVals = Object.values(viol.quotaDimensions);
+            for (let dIdx = 0; dIdx < dimVals.length; dIdx += 1) {
+              if (typeof dimVals[dIdx] === 'string' && isDailyQuotaText(dimVals[dIdx])) {
+                isDailyQuota = true;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (retryDelayMs === null && options.retryAfterHeader) {
+      retryDelayMs = parseRetryAfterHeaderMs(options.retryAfterHeader, options.nowMs);
+    }
+
+    return {
+      httpStatus,
+      apiStatus,
+      apiCode,
+      retryDelayMs,
+      errorReason,
+      quotaMetric,
+      quotaId,
+      isDailyQuota,
+    };
+  }
+
   function normalizeUsageMetadata(rawUsage) {
     if (!rawUsage || typeof rawUsage !== 'object') return null;
     return {
@@ -440,27 +607,20 @@
     const usageMetadata = normalizeUsageMetadata(payload.usageMetadata);
 
     if (payload.error && typeof payload.error === 'object') {
-      const httpStatus =
-        typeof payload.error.code === 'number' && Number.isFinite(payload.error.code)
-          ? payload.error.code
-          : null;
-      const apiStatus =
-        typeof payload.error.status === 'string' && payload.error.status.trim()
-          ? payload.error.status.trim()
-          : null;
-      const hasRawCode =
-        payload.error.code !== undefined &&
-        payload.error.code !== null &&
-        payload.error.code !== '';
-      const apiCode = hasRawCode ? payload.error.code : apiStatus;
+      const errMeta = extractGeminiErrorMetadata(payload.error);
       const msg = payload.error.message || 'Erreur inline reçue dans le flux Gemini.';
       const safetyMeta = collectSafetyMetadata(payload, null, null, null);
       return {
         ok: false,
         error: createStreamError('GEMINI_INLINE_ERROR', String(msg), {
-          httpStatus,
-          apiStatus,
-          apiCode,
+          httpStatus: errMeta.httpStatus,
+          apiStatus: errMeta.apiStatus,
+          apiCode: errMeta.apiCode,
+          retryDelayMs: errMeta.retryDelayMs,
+          errorReason: errMeta.errorReason,
+          quotaMetric: errMeta.quotaMetric,
+          quotaId: errMeta.quotaId,
+          isDailyQuota: errMeta.isDailyQuota,
         }),
         text: '',
         thoughtPartsIgnored: 0,
@@ -1469,7 +1629,16 @@
 
     function buildErrorDiagFields() {
       if (!streamError) {
-        return { httpStatus: null, apiStatus: null, apiCode: null };
+        return {
+          httpStatus: null,
+          apiStatus: null,
+          apiCode: null,
+          retryDelayMs: null,
+          errorReason: null,
+          quotaMetric: null,
+          quotaId: null,
+          isDailyQuota: false,
+        };
       }
       const httpStatus =
         typeof streamError.httpStatus === 'number' && Number.isFinite(streamError.httpStatus)
@@ -1484,7 +1653,33 @@
         streamError.apiCode !== null &&
         streamError.apiCode !== '';
       const apiCode = hasApiCode ? streamError.apiCode : null;
-      return { httpStatus, apiStatus, apiCode };
+      const retryDelayMs =
+        typeof streamError.retryDelayMs === 'number' && Number.isFinite(streamError.retryDelayMs)
+          ? streamError.retryDelayMs
+          : null;
+      const errorReason =
+        typeof streamError.errorReason === 'string' && streamError.errorReason
+          ? streamError.errorReason
+          : null;
+      const quotaMetric =
+        typeof streamError.quotaMetric === 'string' && streamError.quotaMetric
+          ? streamError.quotaMetric
+          : null;
+      const quotaId =
+        typeof streamError.quotaId === 'string' && streamError.quotaId
+          ? streamError.quotaId
+          : null;
+      const isDailyQuota = Boolean(streamError.isDailyQuota);
+      return {
+        httpStatus,
+        apiStatus,
+        apiCode,
+        retryDelayMs,
+        errorReason,
+        quotaMetric,
+        quotaId,
+        isDailyQuota,
+      };
     }
 
     function buildSafetyDiagFields() {
@@ -1552,6 +1747,11 @@
         httpStatus: errMeta.httpStatus,
         apiStatus: errMeta.apiStatus,
         apiCode: errMeta.apiCode,
+        retryDelayMs: errMeta.retryDelayMs,
+        errorReason: errMeta.errorReason,
+        quotaMetric: errMeta.quotaMetric,
+        quotaId: errMeta.quotaId,
+        isDailyQuota: errMeta.isDailyQuota,
         ...safetyMeta,
       };
     }
@@ -1590,6 +1790,11 @@
         httpStatus: errMeta.httpStatus,
         apiStatus: errMeta.apiStatus,
         apiCode: errMeta.apiCode,
+        retryDelayMs: errMeta.retryDelayMs,
+        errorReason: errMeta.errorReason,
+        quotaMetric: errMeta.quotaMetric,
+        quotaId: errMeta.quotaId,
+        isDailyQuota: errMeta.isDailyQuota,
         ...safetyMeta,
       };
     }
@@ -1611,6 +1816,9 @@
     EARLY_FIRST_PHRASE_MIN_CHARS,
     EARLY_FIRST_PHRASE_MIN_WORDS,
     normalizeEmotion,
+    parseGeminiDurationMs,
+    parseRetryAfterHeaderMs,
+    extractGeminiErrorMetadata,
     createSseEventParser,
     extractGeminiSsePayload,
     createIncrementalJsonReplyParser,

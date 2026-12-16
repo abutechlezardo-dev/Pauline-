@@ -873,7 +873,7 @@ function createPhase7bHarness(options = {}) {
   };
 }
 
-test('01. index.html charge pauline-gemini-stream.js avant app.js et sw.js précache en v40', () => {
+test('01. index.html charge pauline-gemini-stream.js avant app.js et sw.js précache en v42', () => {
   const indexHtml = fs.readFileSync(path.join(PWA_DIR, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
 
@@ -882,7 +882,7 @@ test('01. index.html charge pauline-gemini-stream.js avant app.js et sw.js préc
   assert.ok(streamPos > 0, 'pauline-gemini-stream.js doit être chargé dans index.html');
   assert.ok(appPos > streamPos, 'pauline-gemini-stream.js doit être chargé avant app.js');
 
-  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v40';"));
+  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v42';"));
   assert.ok(swJs.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swJs.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
   assert.ok(swJs.includes("'./pauline-gemini-stream.js'"));
@@ -1111,20 +1111,27 @@ test('09. Réponse emotion reçue avant reply gérée correctement au format {re
   assert.deepEqual(Array.from(Object.keys(res)).sort(), ['emotion', 'reply']);
 });
 
-test('10. Erreur HTTP 500 contrôlée sans double requête, et fallback propre sur HTTP 404 avant tout SSE', async () => {
+test('10. Erreur HTTP 500 retentée 1 fois en SSE (plafond 2 requêtes), et fallback propre sur HTTP 404 avant tout SSE', async () => {
   const h500 = createPhase7bHarness({
     onChatFetch: () => ({
       ok: false,
       status: 500,
-      json: async () => ({ error: { message: 'Erreur interne Gemini.' } }),
+      json: async () => ({ error: { code: 500, status: 'INTERNAL', message: 'Erreur interne Gemini.' } }),
     }),
   });
-  await assert.rejects(
-    () => h500.callProcessTurn('Coucou', { voiceMode: true }),
-    /Erreur interne Gemini\./
+  const turn500P = h500.callProcessTurn('Coucou', { voiceMode: true });
+  const reject500P = assert.rejects(
+    () => turn500P,
+    /problème temporaire \(500\)/i
   );
-  assert.equal(h500.fetchRequests.length, 1, 'HTTP 500 ne doit pas déclencher une seconde requête');
+  await h500.advanceTime(1500);
+  await reject500P;
+  assert.equal(h500.fetchRequests.length, 2, 'HTTP 500 est retenté 1 fois en SSE (plafond strict 2 requêtes)');
+  assert.equal(h500.fetchRequests.every((r) => r.isSse), true);
   assert.equal(h500.getTraces()[0].sse.sseErrorCode, 'HTTP_500');
+  assert.equal(h500.getTraces()[0].sse.retryCount, 1);
+  assert.equal(h500.getTraces()[0].sse.retryTransport, 'sse');
+  assert.equal(h500.getTraces()[0].sse.retryExhausted, true);
 
   const h404 = createPhase7bHarness({
     onChatFetch: ({ url }) => {
@@ -1156,46 +1163,88 @@ test('10. Erreur HTTP 500 contrôlée sans double requête, et fallback propre s
   assert.equal(h404.getTraces()[0].sse.sseErrorCode, 'HTTP_404');
 });
 
-test('11. Erreur inline SSE (503) après début du flux : erreur contrôlée et aucune relance', async () => {
+test('11. Erreur inline SSE (503) après début du flux : 1 relance REST bornée sans double relance et 0 Piper si épuisé', async () => {
   const h = createPhase7bHarness({
-    onChatFetch: () =>
-      makeControlledSseResponse([
-        sseTextChunk('{"emotion":"joie","reply":"Bonjour mon cœur, '),
-        sseData({ error: { code: 503, status: 'UNAVAILABLE', message: 'Service overloaded' } }),
-      ]),
+    onChatFetch: ({ url }) => {
+      if (url.includes(':streamGenerateContent?alt=sse')) {
+        return makeControlledSseResponse([
+          sseTextChunk('{"emotion":"joie","reply":"Bonjour mon cœur, '),
+          sseData({ error: { code: 503, status: 'UNAVAILABLE', message: 'Service overloaded' } }),
+        ]);
+      }
+      return {
+        ok: false,
+        status: 503,
+        json: async () => ({ error: { code: 503, status: 'UNAVAILABLE', message: 'Still overloaded' } }),
+      };
+    },
   });
 
-  await assert.rejects(
-    () => h.callProcessTurn('Salut', { voiceMode: true }),
-    /Service overloaded/
+  const turnP = h.callProcessTurn('Salut', { voiceMode: true });
+  const rejectP = assert.rejects(
+    () => turnP,
+    /temporairement indisponible \(503\)/i
   );
-  assert.equal(h.fetchRequests.length, 1, 'Aucune relance après erreur inline SSE');
+  await h.advanceTime(1500);
+  await rejectP;
+  assert.equal(h.fetchRequests.length, 2, 'Plafond strict à 2 requêtes (1 SSE + 1 REST)');
+  assert.equal(h.fetchRequests[0].isSse, true);
+  assert.equal(h.fetchRequests[1].url.endsWith(':generateContent'), true);
   assert.equal(h.piperCallEvents.length, 0, 'Aucun son Piper ne doit être lancé');
   const tr = h.getTraces()[0];
   assert.equal(tr.sse.sseErrorCode, 'GEMINI_INLINE_ERROR');
   assert.equal(tr.sse.httpStatus, 503);
   assert.equal(tr.sse.apiStatus, 'UNAVAILABLE');
   assert.equal(tr.sse.apiCode, 503);
+  assert.equal(tr.sse.retryCount, 1);
+  assert.equal(tr.sse.retryTransport, 'rest');
+  assert.equal(tr.sse.retryFinalStatus, 'error');
+  assert.equal(tr.sse.retryFinalHttpStatus, 503);
+  assert.equal(tr.sse.retryExhausted, true);
+  assert.equal(tr.sse.partialReplyChars, 'Bonjour mon cœur, '.length);
   assert.equal(tr.sse.streamEndStatus, 'error');
   assert.equal(tr.sse.sseCompleteMs, null);
 });
 
-test('12. JSON tronqué : erreur contrôlée et aucun JSON brut prononcé ni enregistré', async () => {
+test('12. JSON tronqué : 1 relance REST bornée et aucun JSON brut prononcé ni enregistré en cas d’échec', async () => {
   const h = createPhase7bHarness({
-    onChatFetch: () =>
-      makeControlledSseResponse([
-        sseTextChunk('{"emotion":"joie","reply":"Coucou mon cœur, je voulais te dire'),
-      ]),
+    onChatFetch: ({ url }) => {
+      if (url.includes(':streamGenerateContent?alt=sse')) {
+        return makeControlledSseResponse([
+          sseTextChunk('{"emotion":"joie","reply":"Coucou mon cœur, je voulais te dire'),
+        ]);
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: { parts: [{ text: '{"emotion":"joie","reply":"Toujours tronqué' }] },
+              finishReason: 'STOP',
+            },
+          ],
+        }),
+      };
+    },
   });
 
-  await assert.rejects(
-    () => h.callProcessTurn('Salut', { voiceMode: true }),
-    /tronqué|incomplet/i
+  const turnP = h.callProcessTurn('Salut', { voiceMode: true });
+  const rejectP = assert.rejects(
+    () => turnP,
+    /invalide|incomplet|tronqué/i
   );
+  await h.advanceTime(1500);
+  await rejectP;
+  assert.equal(h.fetchRequests.length, 2);
+  assert.equal(h.fetchRequests[1].url.endsWith(':generateContent'), true);
   assert.equal(h.piperCallEvents.length, 0);
   const botMsgs = h.getState().messages.filter((m) => m.sender === 'pauline');
   assert.equal(botMsgs.length, 0, 'Aucun message JSON tronqué ne doit être persisté');
   assert.equal(h.getTraces()[0].sse.sseErrorCode, 'TRUNCATED_JSON');
+  assert.equal(h.getTraces()[0].sse.retryCount, 1);
+  assert.equal(h.getTraces()[0].sse.retryTransport, 'rest');
+  assert.equal(h.getTraces()[0].sse.retryExhausted, true);
 });
 
 test('13. Annulation (AbortController / barge-in / raccrochage) pendant le flux SSE', async () => {

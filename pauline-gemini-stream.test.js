@@ -25,6 +25,9 @@ const PaulineGeminiStream = loadInBrowserVm();
 const {
   ALLOWED_EMOTIONS,
   normalizeEmotion,
+  parseGeminiDurationMs,
+  parseRetryAfterHeaderMs,
+  extractGeminiErrorMetadata,
   createSseEventParser,
   extractGeminiSsePayload,
   createIncrementalJsonReplyParser,
@@ -955,4 +958,111 @@ test('35. Annulation SSE : streamEndStatus=cancelled et partialReplyChars conser
   assert.equal(diag.partialReplyChars, 'Fragment avant coupure'.length);
   assert.equal(JSON.stringify(diag).includes('Fragment avant coupure'), false);
 });
+
+test('36. Parsing RetryInfo, ErrorInfo, QuotaFailure, Retry-After et quota journalier sans fuite de message', () => {
+  assert.equal(parseGeminiDurationMs('1.5s'), 1500);
+  assert.equal(parseGeminiDurationMs('350ms'), 350);
+  assert.equal(parseGeminiDurationMs('25s'), 25000);
+  assert.equal(parseGeminiDurationMs('invalid'), null);
+
+  assert.equal(parseRetryAfterHeaderMs('2'), 2000);
+  const fixedNow = Date.UTC(2026, 11, 16, 12, 0, 0);
+  assert.equal(parseRetryAfterHeaderMs('Wed, 16 Dec 2026 12:00:03 GMT', fixedNow), 3000);
+
+  const metaPerMinute = extractGeminiErrorMetadata(
+    {
+      error: {
+        code: 429,
+        status: 'RESOURCE_EXHAUSTED',
+        message: 'Rate limit exceeded for secret-project-id',
+        details: [
+          { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '1.8s' },
+          {
+            '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+            reason: 'RATE_LIMIT_EXCEEDED',
+            metadata: { quota_metric: 'generativelanguage.googleapis.com/generate_content_requests' },
+          },
+          {
+            '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+            violations: [
+              {
+                quotaMetric: 'generativelanguage.googleapis.com/generate_content_requests',
+                quotaId: 'GenerateRequestsPerMinutePerProjectPerModel',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    { httpStatus: 429 }
+  );
+  assert.equal(metaPerMinute.httpStatus, 429);
+  assert.equal(metaPerMinute.apiStatus, 'RESOURCE_EXHAUSTED');
+  assert.equal(metaPerMinute.retryDelayMs, 1800);
+  assert.equal(metaPerMinute.errorReason, 'RATE_LIMIT_EXCEEDED');
+  assert.equal(metaPerMinute.quotaId, 'GenerateRequestsPerMinutePerProjectPerModel');
+  assert.equal(metaPerMinute.isDailyQuota, false);
+  assert.equal(JSON.stringify(metaPerMinute).includes('secret-project-id'), false);
+
+  const metaDaily = extractGeminiErrorMetadata(
+    {
+      error: {
+        code: 429,
+        status: 'RESOURCE_EXHAUSTED',
+        message: 'Quota exceeded',
+        details: [
+          { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '1.2s' },
+          {
+            '@type': 'type.googleapis.com/google.rpc.QuotaFailure',
+            violations: [
+              {
+                quotaMetric: 'generativelanguage.googleapis.com/requests_per_day',
+                quotaId: 'GenerateRequestsPerDayPerProjectPerModel-FreeTier',
+              },
+            ],
+          },
+        ],
+      },
+    },
+    { httpStatus: 429 }
+  );
+  assert.equal(metaDaily.retryDelayMs, 1200);
+  assert.equal(metaDaily.isDailyQuota, true);
+  assert.equal(metaDaily.quotaId, 'GenerateRequestsPerDayPerProjectPerModel-FreeTier');
+
+  const metaHeader = extractGeminiErrorMetadata(
+    { error: { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Too many requests' } },
+    { httpStatus: 429, retryAfterHeader: '3' }
+  );
+  assert.equal(metaHeader.retryDelayMs, 3000);
+});
+
+test('37. Erreur inline SSE 429 avec RetryInfo et ErrorInfo propagée sans texte brut dans getDiagnostics()', () => {
+  const session = createGeminiStreamSession();
+  session.pushChunk(
+    'data: ' +
+      JSON.stringify({
+        error: {
+          code: 429,
+          status: 'RESOURCE_EXHAUSTED',
+          message: 'Private internal error message must never leak',
+          details: [
+            { '@type': 'type.googleapis.com/google.rpc.RetryInfo', retryDelay: '2.2s' },
+            { '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'RATE_LIMIT' },
+          ],
+        },
+      }) +
+      '\n\n'
+  );
+  session.finish();
+  const diag = session.getDiagnostics();
+  assert.equal(diag.errorCode, 'GEMINI_INLINE_ERROR');
+  assert.equal(diag.httpStatus, 429);
+  assert.equal(diag.apiStatus, 'RESOURCE_EXHAUSTED');
+  assert.equal(diag.retryDelayMs, 2200);
+  assert.equal(diag.errorReason, 'RATE_LIMIT');
+  assert.equal(diag.isDailyQuota, false);
+  assert.equal(JSON.stringify(diag).includes('Private internal error message'), false);
+});
+
 
