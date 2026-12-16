@@ -1012,7 +1012,41 @@ test('06. Validation finale du JSON et rejet des finishReason != STOP (MAX_TOKEN
   const trMax = hMax.getTraces()[0];
   assert.equal(trMax.sse.sseFinishReason, 'MAX_TOKENS');
   assert.equal(trMax.sse.sseErrorCode, 'GEMINI_FINISH_REASON');
+  assert.equal(trMax.sse.streamEndStatus, 'error');
+  assert.equal(trMax.sse.sseCompleteMs, null);
+  assert.equal(trMax.sse.safetyBlocked, false);
   assert.equal(hMax.fetchRequests.length, 1, 'Aucune seconde requête Gemini ne doit être lancée');
+
+  const hSafety = createPhase7bHarness({
+    onChatFetch: () =>
+      makeControlledSseResponse([
+        sseTextChunk('{"emotion":"tendresse","reply":"Début sensible'),
+        sseData({
+          candidates: [
+            {
+              content: { role: 'model', parts: [{}] },
+              finishReason: 'SAFETY',
+              safetyRatings: [
+                { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', probability: 'HIGH', blocked: true },
+              ],
+            },
+          ],
+        }),
+      ]),
+  });
+  await assert.rejects(
+    () => hSafety.callProcessTurn('Question.', { voiceMode: true }),
+    /SAFETY/
+  );
+  const trSafety = hSafety.getTraces()[0];
+  assert.equal(trSafety.sse.sseFinishReason, 'SAFETY');
+  assert.equal(trSafety.sse.sseErrorCode, 'GEMINI_FINISH_REASON');
+  assert.equal(trSafety.sse.streamEndStatus, 'error');
+  assert.equal(trSafety.sse.sseCompleteMs, null);
+  assert.equal(trSafety.sse.safetyBlocked, true);
+  assert.deepEqual(Array.from(trSafety.sse.safetyCategories), ['HARM_CATEGORY_SEXUALLY_EXPLICIT']);
+  assert.equal(trSafety.milestones.t4PerfMs, null);
+  assert.equal(hSafety.piperCallEvents.length, 0);
 });
 
 test('07. Compatibilité totale des 10 émotions Pauline et normalisation d’alias', async () => {
@@ -1137,7 +1171,13 @@ test('11. Erreur inline SSE (503) après début du flux : erreur contrôlée et 
   );
   assert.equal(h.fetchRequests.length, 1, 'Aucune relance après erreur inline SSE');
   assert.equal(h.piperCallEvents.length, 0, 'Aucun son Piper ne doit être lancé');
-  assert.equal(h.getTraces()[0].sse.sseErrorCode, 'GEMINI_INLINE_ERROR');
+  const tr = h.getTraces()[0];
+  assert.equal(tr.sse.sseErrorCode, 'GEMINI_INLINE_ERROR');
+  assert.equal(tr.sse.httpStatus, 503);
+  assert.equal(tr.sse.apiStatus, 'UNAVAILABLE');
+  assert.equal(tr.sse.apiCode, 503);
+  assert.equal(tr.sse.streamEndStatus, 'error');
+  assert.equal(tr.sse.sseCompleteMs, null);
 });
 
 test('12. JSON tronqué : erreur contrôlée et aucun JSON brut prononcé ni enregistré', async () => {

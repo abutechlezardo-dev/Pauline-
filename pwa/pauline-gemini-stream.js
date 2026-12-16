@@ -339,6 +339,66 @@
   }
 
   // ---- Couche 2 : Filtrage GenerateContentResponse Gemini ----
+  function sanitizeDiagToken(rawValue, maxLen = 64) {
+    if (typeof rawValue !== 'string') return null;
+    const trimmed = rawValue.trim();
+    if (!trimmed || trimmed.length > maxLen) return null;
+    if (!/^[A-Za-z0-9_.:/-]+$/.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  function normalizeUsageMetadata(rawUsage) {
+    if (!rawUsage || typeof rawUsage !== 'object') return null;
+    return {
+      promptTokenCount: Number.isFinite(rawUsage.promptTokenCount)
+        ? rawUsage.promptTokenCount
+        : null,
+      candidatesTokenCount: Number.isFinite(rawUsage.candidatesTokenCount)
+        ? rawUsage.candidatesTokenCount
+        : null,
+      totalTokenCount: Number.isFinite(rawUsage.totalTokenCount) ? rawUsage.totalTokenCount : null,
+      thoughtsTokenCount: Number.isFinite(rawUsage.thoughtsTokenCount)
+        ? rawUsage.thoughtsTokenCount
+        : null,
+    };
+  }
+
+  function collectSafetyMetadata(payload, candidate, blockReason, finishReason) {
+    const ratingsMap = new Map();
+    const ingestList = (list) => {
+      if (!Array.isArray(list)) return;
+      for (let i = 0; i < list.length; i += 1) {
+        const item = list[i];
+        if (!item || typeof item !== 'object') continue;
+        const category = sanitizeDiagToken(item.category, 64);
+        if (!category) continue;
+        const probability = sanitizeDiagToken(item.probability, 32);
+        const blocked = typeof item.blocked === 'boolean' ? item.blocked : null;
+        ratingsMap.set(category, { category, probability, blocked });
+      }
+    };
+    if (payload && payload.promptFeedback && typeof payload.promptFeedback === 'object') {
+      ingestList(payload.promptFeedback.safetyRatings);
+    }
+    if (candidate && typeof candidate === 'object') {
+      ingestList(candidate.safetyRatings);
+    }
+    const safetyRatings = Array.from(ratingsMap.values());
+    const safetyCategories = safetyRatings.map((r) => r.category);
+    const safetyBlockedCategories = safetyRatings
+      .filter((r) => r.blocked === true)
+      .map((r) => r.category);
+    const safetyBlocked = Boolean(
+      blockReason || finishReason === 'SAFETY' || safetyBlockedCategories.length > 0
+    );
+    return {
+      safetyRatings,
+      safetyCategories,
+      safetyBlockedCategories,
+      safetyBlocked,
+    };
+  }
+
   function extractGeminiSsePayload(rawJsonOrObj) {
     let payload = rawJsonOrObj;
     if (typeof rawJsonOrObj === 'string') {
@@ -354,6 +414,10 @@
           thoughtPartsIgnored: 0,
           finishReason: null,
           usageMetadata: null,
+          safetyRatings: [],
+          safetyCategories: [],
+          safetyBlockedCategories: [],
+          safetyBlocked: false,
         };
       }
     }
@@ -366,23 +430,43 @@
         thoughtPartsIgnored: 0,
         finishReason: null,
         usageMetadata: null,
+        safetyRatings: [],
+        safetyCategories: [],
+        safetyBlockedCategories: [],
+        safetyBlocked: false,
       };
     }
 
+    const usageMetadata = normalizeUsageMetadata(payload.usageMetadata);
+
     if (payload.error && typeof payload.error === 'object') {
-      const code = payload.error.code || payload.error.status || 'SSE_INLINE_ERROR';
+      const httpStatus =
+        typeof payload.error.code === 'number' && Number.isFinite(payload.error.code)
+          ? payload.error.code
+          : null;
+      const apiStatus =
+        typeof payload.error.status === 'string' && payload.error.status.trim()
+          ? payload.error.status.trim()
+          : null;
+      const hasRawCode =
+        payload.error.code !== undefined &&
+        payload.error.code !== null &&
+        payload.error.code !== '';
+      const apiCode = hasRawCode ? payload.error.code : apiStatus;
       const msg = payload.error.message || 'Erreur inline reçue dans le flux Gemini.';
+      const safetyMeta = collectSafetyMetadata(payload, null, null, null);
       return {
         ok: false,
         error: createStreamError('GEMINI_INLINE_ERROR', String(msg), {
-          httpStatus: typeof payload.error.code === 'number' ? payload.error.code : null,
-          apiStatus: payload.error.status ? String(payload.error.status) : null,
-          apiCode: code,
+          httpStatus,
+          apiStatus,
+          apiCode,
         }),
         text: '',
         thoughtPartsIgnored: 0,
         finishReason: null,
-        usageMetadata: payload.usageMetadata || null,
+        usageMetadata,
+        ...safetyMeta,
       };
     }
 
@@ -391,17 +475,22 @@
         ? String(payload.promptFeedback.blockReason)
         : null;
     if (blockReason) {
+      const safetyMeta = collectSafetyMetadata(payload, null, blockReason, null);
       return {
         ok: false,
         error: createStreamError(
           'GEMINI_BLOCKED',
           'Réponse bloquée par le filtre Gemini (' + blockReason + ').',
-          { finishReason: blockReason }
+          {
+            finishReason: blockReason,
+            ...safetyMeta,
+          }
         ),
         text: '',
         thoughtPartsIgnored: 0,
         finishReason: blockReason,
-        usageMetadata: payload.usageMetadata || null,
+        usageMetadata,
+        ...safetyMeta,
       };
     }
 
@@ -411,6 +500,7 @@
       candidate && typeof candidate.finishReason === 'string' && candidate.finishReason
         ? candidate.finishReason
         : null;
+    const safetyMeta = collectSafetyMetadata(payload, candidate, null, finishReason);
 
     let text = '';
     let thoughtPartsIgnored = 0;
@@ -431,31 +521,22 @@
       }
     }
 
-    let usageMetadata = null;
-    if (payload.usageMetadata && typeof payload.usageMetadata === 'object') {
-      const u = payload.usageMetadata;
-      usageMetadata = {
-        promptTokenCount: Number.isFinite(u.promptTokenCount) ? u.promptTokenCount : null,
-        candidatesTokenCount: Number.isFinite(u.candidatesTokenCount)
-          ? u.candidatesTokenCount
-          : null,
-        totalTokenCount: Number.isFinite(u.totalTokenCount) ? u.totalTokenCount : null,
-        thoughtsTokenCount: Number.isFinite(u.thoughtsTokenCount) ? u.thoughtsTokenCount : null,
-      };
-    }
-
     if (finishReason && finishReason !== 'STOP') {
       return {
         ok: false,
         error: createStreamError(
           'GEMINI_FINISH_REASON',
           'Génération Gemini interrompue (' + finishReason + ').',
-          { finishReason }
+          {
+            finishReason,
+            ...safetyMeta,
+          }
         ),
         text,
         thoughtPartsIgnored,
         finishReason,
         usageMetadata,
+        ...safetyMeta,
       };
     }
 
@@ -466,6 +547,7 @@
       thoughtPartsIgnored,
       finishReason,
       usageMetadata,
+      ...safetyMeta,
     };
   }
 
@@ -1111,6 +1193,8 @@
     const jsonParser = createIncrementalJsonReplyParser();
     let finishReason = null;
     let usageMetadata = null;
+    const safetyRatingsMap = new Map();
+    let safetyBlocked = false;
     let sseEventCount = 0;
     let usefulChunkCount = 0;
     let thoughtPartsIgnored = 0;
@@ -1123,6 +1207,56 @@
     let firstPhrase = null;
     let firstPhraseMode = null;
     let emotionCallbackFired = false;
+
+    function mergeUsageMetadata(nextUsage) {
+      if (!nextUsage || typeof nextUsage !== 'object') return;
+      if (!usageMetadata) {
+        usageMetadata = {
+          promptTokenCount: Number.isFinite(nextUsage.promptTokenCount)
+            ? nextUsage.promptTokenCount
+            : null,
+          candidatesTokenCount: Number.isFinite(nextUsage.candidatesTokenCount)
+            ? nextUsage.candidatesTokenCount
+            : null,
+          totalTokenCount: Number.isFinite(nextUsage.totalTokenCount)
+            ? nextUsage.totalTokenCount
+            : null,
+          thoughtsTokenCount: Number.isFinite(nextUsage.thoughtsTokenCount)
+            ? nextUsage.thoughtsTokenCount
+            : null,
+        };
+        return;
+      }
+      if (Number.isFinite(nextUsage.promptTokenCount)) {
+        usageMetadata.promptTokenCount = nextUsage.promptTokenCount;
+      }
+      if (Number.isFinite(nextUsage.candidatesTokenCount)) {
+        usageMetadata.candidatesTokenCount = nextUsage.candidatesTokenCount;
+      }
+      if (Number.isFinite(nextUsage.totalTokenCount)) {
+        usageMetadata.totalTokenCount = nextUsage.totalTokenCount;
+      }
+      if (Number.isFinite(nextUsage.thoughtsTokenCount)) {
+        usageMetadata.thoughtsTokenCount = nextUsage.thoughtsTokenCount;
+      }
+    }
+
+    function mergeSafetyRatings(nextRatings, nextBlocked) {
+      if (Array.isArray(nextRatings)) {
+        for (let i = 0; i < nextRatings.length; i += 1) {
+          const item = nextRatings[i];
+          if (!item || !item.category) continue;
+          safetyRatingsMap.set(item.category, {
+            category: item.category,
+            probability: item.probability ?? null,
+            blocked: typeof item.blocked === 'boolean' ? item.blocked : null,
+          });
+        }
+      }
+      if (nextBlocked) {
+        safetyBlocked = true;
+      }
+    }
 
     function setError(err) {
       if (streamError) return;
@@ -1181,8 +1315,9 @@
         const extracted = extractGeminiSsePayload(evt.data);
         thoughtPartsIgnored += extracted.thoughtPartsIgnored;
         if (extracted.usageMetadata) {
-          usageMetadata = extracted.usageMetadata;
+          mergeUsageMetadata(extracted.usageMetadata);
         }
+        mergeSafetyRatings(extracted.safetyRatings, extracted.safetyBlocked);
         if (extracted.finishReason) {
           finishReason = extracted.finishReason;
         }
@@ -1332,8 +1467,59 @@
       return getState();
     }
 
+    function buildErrorDiagFields() {
+      if (!streamError) {
+        return { httpStatus: null, apiStatus: null, apiCode: null };
+      }
+      const httpStatus =
+        typeof streamError.httpStatus === 'number' && Number.isFinite(streamError.httpStatus)
+          ? streamError.httpStatus
+          : null;
+      const apiStatus =
+        typeof streamError.apiStatus === 'string' && streamError.apiStatus.trim()
+          ? streamError.apiStatus.trim()
+          : null;
+      const hasApiCode =
+        streamError.apiCode !== undefined &&
+        streamError.apiCode !== null &&
+        streamError.apiCode !== '';
+      const apiCode = hasApiCode ? streamError.apiCode : null;
+      return { httpStatus, apiStatus, apiCode };
+    }
+
+    function buildSafetyDiagFields() {
+      const safetyRatings = Array.from(safetyRatingsMap.values()).map((r) => ({
+        category: r.category,
+        probability: r.probability ?? null,
+        blocked: typeof r.blocked === 'boolean' ? r.blocked : null,
+      }));
+      const safetyCategories = safetyRatings.map((r) => r.category);
+      const safetyBlockedCategories = safetyRatings
+        .filter((r) => r.blocked === true)
+        .map((r) => r.category);
+      const blocked = Boolean(
+        safetyBlocked || finishReason === 'SAFETY' || safetyBlockedCategories.length > 0
+      );
+      return {
+        safetyBlocked: blocked,
+        safetyCategories,
+        safetyBlockedCategories,
+        safetyRatings,
+      };
+    }
+
+    function resolveStreamEndStatus() {
+      if (cancelled) return 'cancelled';
+      if (succeeded) return 'success';
+      if (streamError || closed) return 'error';
+      return null;
+    }
+
     function getState() {
       const jState = jsonParser.getState();
+      const errMeta = buildErrorDiagFields();
+      const safetyMeta = buildSafetyDiagFields();
+      const partialReplyChars = succeeded ? 0 : jState.replyDecodedBuffer.length;
       return {
         firstPhraseReady,
         firstPhrase,
@@ -1349,6 +1535,10 @@
         jsonInvalid: jState.jsonInvalid,
         finishReason,
         usageMetadata,
+        promptTokenCount: usageMetadata ? usageMetadata.promptTokenCount : null,
+        candidatesTokenCount: usageMetadata ? usageMetadata.candidatesTokenCount : null,
+        thoughtsTokenCount: usageMetadata ? usageMetadata.thoughtsTokenCount : null,
+        partialReplyChars,
         doneMarkerSeen,
         sseEventCount,
         usefulChunkCount,
@@ -1356,13 +1546,21 @@
         cancelled,
         closed,
         succeeded,
+        streamEndStatus: resolveStreamEndStatus(),
         error: streamError ? streamError.message : null,
         errorCode: streamError ? streamError.code : null,
+        httpStatus: errMeta.httpStatus,
+        apiStatus: errMeta.apiStatus,
+        apiCode: errMeta.apiCode,
+        ...safetyMeta,
       };
     }
 
     function getDiagnostics() {
       const jState = jsonParser.getState();
+      const errMeta = buildErrorDiagFields();
+      const safetyMeta = buildSafetyDiagFields();
+      const partialReplyChars = succeeded ? 0 : jState.replyDecodedBuffer.length;
       return {
         sseEventCount,
         usefulChunkCount,
@@ -1372,6 +1570,7 @@
         emotionValid: jState.emotionValid,
         emotionValue: jState.emotionValue,
         replyChars: jState.replyDecodedBuffer.length,
+        partialReplyChars,
         replyComplete: jState.replyComplete,
         firstPhraseReady,
         firstPhraseChars: firstPhrase ? firstPhrase.length : 0,
@@ -1380,10 +1579,18 @@
         jsonValid: jState.jsonValid,
         finishReason,
         usageMetadata,
+        promptTokenCount: usageMetadata ? usageMetadata.promptTokenCount : null,
+        candidatesTokenCount: usageMetadata ? usageMetadata.candidatesTokenCount : null,
+        thoughtsTokenCount: usageMetadata ? usageMetadata.thoughtsTokenCount : null,
         cancelled,
         closed,
         succeeded,
+        streamEndStatus: resolveStreamEndStatus(),
         errorCode: streamError ? streamError.code : null,
+        httpStatus: errMeta.httpStatus,
+        apiStatus: errMeta.apiStatus,
+        apiCode: errMeta.apiCode,
+        ...safetyMeta,
       };
     }
 

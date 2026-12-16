@@ -751,4 +751,208 @@ test('30. Fermeture prématurée explicite (premature: true) et erreur SSE malfo
   const st2 = s2.finish();
   assert.equal(st2.succeeded, false);
   assert.equal(st2.errorCode, 'SSE_JSON_PARSE_ERROR');
+  assert.equal(st2.streamEndStatus, 'error');
 });
+
+test('31. Erreurs inline (429, 503, 400, 401/403 et champs absents) propagées sans message brut dans getDiagnostics()', () => {
+  const cases = [
+    { code: 429, status: 'RESOURCE_EXHAUSTED', message: 'Quota exhausted for secret project xyz' },
+    { code: 503, status: 'UNAVAILABLE', message: 'Model overloaded right now' },
+    { code: 400, status: 'INVALID_ARGUMENT', message: 'Invalid field in request' },
+    { code: 401, status: 'UNAUTHENTICATED', message: 'Invalid API key sk-secret-123' },
+    { code: 403, status: 'PERMISSION_DENIED', message: 'Permission denied on resource' },
+  ];
+
+  for (const c of cases) {
+    const session = createGeminiStreamSession();
+    session.pushChunk(
+      'data: ' +
+        JSON.stringify({
+          error: { code: c.code, status: c.status, message: c.message },
+        }) +
+        '\n\n'
+    );
+    const st = session.finish();
+    const diag = session.getDiagnostics();
+
+    assert.equal(st.succeeded, false);
+    assert.equal(diag.errorCode, 'GEMINI_INLINE_ERROR');
+    assert.equal(diag.httpStatus, c.code);
+    assert.equal(diag.apiStatus, c.status);
+    assert.equal(diag.apiCode, c.code);
+    assert.equal(diag.streamEndStatus, 'error');
+    assert.equal(diag.error, undefined);
+    assert.equal(JSON.stringify(diag).includes(c.message), false);
+    assert.equal(JSON.stringify(diag).includes('sk-secret-123'), false);
+  }
+
+  // Champs techniques absents -> valeurs nulles sans sous-code inventé
+  const sessionMissing = createGeminiStreamSession();
+  sessionMissing.pushChunk(
+    'data: ' + JSON.stringify({ error: { message: 'Opaque backend failure text' } }) + '\n\n'
+  );
+  sessionMissing.finish();
+  const diagMissing = sessionMissing.getDiagnostics();
+  assert.equal(diagMissing.errorCode, 'GEMINI_INLINE_ERROR');
+  assert.equal(diagMissing.httpStatus, null);
+  assert.equal(diagMissing.apiStatus, null);
+  assert.equal(diagMissing.apiCode, null);
+  assert.equal(diagMissing.streamEndStatus, 'error');
+  assert.equal(JSON.stringify(diagMissing).includes('Opaque backend failure text'), false);
+});
+
+test('32. SAFETY après fragments textuels avec safetyRatings et usageMetadata : métadonnées non textuelles exactes', () => {
+  const session = createGeminiStreamSession();
+  const partialJson = '{"emotion":"tendresse","reply":"Texte sensible partiel secret ';
+  session.pushChunk(
+    'data: ' +
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [
+                { thought: true, text: 'Pensée interne confidentielle 1' },
+                { text: partialJson },
+              ],
+            },
+            safetyRatings: [
+              { category: 'HARM_CATEGORY_HARASSMENT', probability: 'NEGLIGIBLE', blocked: false },
+            ],
+            index: 0,
+          },
+        ],
+        usageMetadata: { promptTokenCount: 112, thoughtsTokenCount: 84 },
+      }) +
+      '\n\n'
+  );
+  session.pushChunk(
+    'data: ' +
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [{ thought: true, text: 'Pensée interne confidentielle 2' }],
+            },
+            finishReason: 'SAFETY',
+            safetyRatings: [
+              { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', probability: 'HIGH', blocked: true },
+            ],
+            index: 0,
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: 112,
+          candidatesTokenCount: 9,
+          totalTokenCount: 205,
+          thoughtsTokenCount: 84,
+        },
+      }) +
+      '\n\n'
+  );
+
+  const st = session.finish();
+  const diag = session.getDiagnostics();
+
+  assert.equal(st.succeeded, false);
+  assert.equal(st.errorCode, 'GEMINI_FINISH_REASON');
+  assert.equal(diag.errorCode, 'GEMINI_FINISH_REASON');
+  assert.equal(diag.finishReason, 'SAFETY');
+  assert.equal(diag.streamEndStatus, 'error');
+  assert.equal(diag.safetyBlocked, true);
+  assert.deepEqual(Array.from(diag.safetyCategories), [
+    'HARM_CATEGORY_HARASSMENT',
+    'HARM_CATEGORY_SEXUALLY_EXPLICIT',
+  ]);
+  assert.deepEqual(Array.from(diag.safetyBlockedCategories), ['HARM_CATEGORY_SEXUALLY_EXPLICIT']);
+  assert.deepEqual(JSON.parse(JSON.stringify(diag.safetyRatings)), [
+    { category: 'HARM_CATEGORY_HARASSMENT', probability: 'NEGLIGIBLE', blocked: false },
+    { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', probability: 'HIGH', blocked: true },
+  ]);
+  assert.equal(diag.thoughtPartsIgnored, 2);
+  assert.equal(diag.promptTokenCount, 112);
+  assert.equal(diag.candidatesTokenCount, 9);
+  assert.equal(diag.thoughtsTokenCount, 84);
+  assert.equal(diag.partialReplyChars, 'Texte sensible partiel secret '.length);
+  assert.equal(JSON.stringify(diag).includes('Texte sensible'), false);
+  assert.equal(JSON.stringify(diag).includes('Pensée interne'), false);
+});
+
+test('33. SAFETY sans safetyRatings ni usageMetadata : valeurs nulles/vides propres et safetyBlocked=true', () => {
+  const sessionCand = createGeminiStreamSession();
+  sessionCand.pushChunk(makeSsePayload('{"emotion":"neutre","reply":"Début tronqué'));
+  sessionCand.pushChunk(
+    'data: ' +
+      JSON.stringify({
+        candidates: [{ content: { role: 'model', parts: [{}] }, finishReason: 'SAFETY', index: 0 }],
+      }) +
+      '\n\n'
+  );
+  sessionCand.finish();
+  const diagCand = sessionCand.getDiagnostics();
+
+  assert.equal(diagCand.errorCode, 'GEMINI_FINISH_REASON');
+  assert.equal(diagCand.finishReason, 'SAFETY');
+  assert.equal(diagCand.safetyBlocked, true);
+  assert.deepEqual(Array.from(diagCand.safetyCategories), []);
+  assert.deepEqual(Array.from(diagCand.safetyBlockedCategories), []);
+  assert.deepEqual(JSON.parse(JSON.stringify(diagCand.safetyRatings)), []);
+  assert.equal(diagCand.usageMetadata, null);
+  assert.equal(diagCand.promptTokenCount, null);
+  assert.equal(diagCand.candidatesTokenCount, null);
+  assert.equal(diagCand.thoughtsTokenCount, null);
+  assert.equal(diagCand.partialReplyChars, 'Début tronqué'.length);
+
+  const sessionPrompt = createGeminiStreamSession();
+  sessionPrompt.pushChunk(
+    'data: ' +
+      JSON.stringify({
+        promptFeedback: {
+          blockReason: 'SAFETY',
+          safetyRatings: [
+            { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', probability: 'HIGH', blocked: true },
+          ],
+        },
+      }) +
+      '\n\n'
+  );
+  sessionPrompt.finish();
+  const diagPrompt = sessionPrompt.getDiagnostics();
+  assert.equal(diagPrompt.errorCode, 'GEMINI_BLOCKED');
+  assert.equal(diagPrompt.finishReason, 'SAFETY');
+  assert.equal(diagPrompt.safetyBlocked, true);
+  assert.deepEqual(Array.from(diagPrompt.safetyCategories), ['HARM_CATEGORY_DANGEROUS_CONTENT']);
+  assert.deepEqual(Array.from(diagPrompt.safetyBlockedCategories), ['HARM_CATEGORY_DANGEROUS_CONTENT']);
+});
+
+test('34. Succès SSE : partialReplyChars vaut 0, streamEndStatus vaut success et usageMetadata propagé', () => {
+  const session = createGeminiStreamSession();
+  session.pushChunk(makeSsePayload('{"emotion":"joie","reply":"Coucou mon cœur, ça va ?"}'));
+  session.pushChunk(makeStopSse({ usageMetadata: { promptTokenCount: 40, candidatesTokenCount: 12, thoughtsTokenCount: 7, totalTokenCount: 59 } }));
+  const st = session.finish();
+  const diag = session.getDiagnostics();
+
+  assert.equal(st.succeeded, true);
+  assert.equal(diag.streamEndStatus, 'success');
+  assert.equal(diag.partialReplyChars, 0);
+  assert.equal(diag.replyChars, 'Coucou mon cœur, ça va ?'.length);
+  assert.equal(diag.promptTokenCount, 40);
+  assert.equal(diag.candidatesTokenCount, 12);
+  assert.equal(diag.thoughtsTokenCount, 7);
+  assert.equal(diag.safetyBlocked, false);
+});
+
+test('35. Annulation SSE : streamEndStatus=cancelled et partialReplyChars conservé sans texte brut', () => {
+  const session = createGeminiStreamSession();
+  session.pushChunk(makeSsePayload('{"emotion":"joie","reply":"Fragment avant coupure'));
+  session.cancel('user_hangup');
+  const diag = session.getDiagnostics();
+
+  assert.equal(diag.cancelled, true);
+  assert.equal(diag.errorCode, 'STREAM_CANCELLED');
+  assert.equal(diag.streamEndStatus, 'cancelled');
+  assert.equal(diag.partialReplyChars, 'Fragment avant coupure'.length);
+  assert.equal(JSON.stringify(diag).includes('Fragment avant coupure'), false);
+});
+
