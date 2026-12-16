@@ -186,9 +186,12 @@ function createTimeoutPrebufferHarness(options = {}) {
   let timerSeq = 0;
   const trackedSetTimeout = (fn, delay = 0, ...args) => {
     const token = ++timerSeq;
+    const stack = String(new Error().stack || '');
     const entry = {
       token,
       delay: Number(delay || 0),
+      createdAtPerfMs: performance.now(),
+      isPrebufferTimer: stack.includes('awaitPiperPrebufferWithTimeout'),
       cleared: false,
       fired: false,
     };
@@ -731,11 +734,23 @@ function createTimeoutPrebufferHarness(options = {}) {
   windowObj.document = documentObj;
   windowObj.localStorage = ctx.localStorage;
 
-  const instrumentedAppCode = appCode.replace(
-    /init\(\);\s*\}\)\(\);\s*$/,
-    'window.__testHooks = { state, PIPER_PREBUFFER_MAX_WAIT_MS, PIPER_PREBUFFER_MAX_CHUNKS, evaluatePiperPrebufferDecision, shouldPrebufferMorePiperChunks, resolvePiperAdaptiveRtf, stopSpeaking, formatVoiceDelayReport, formatPiperDiagReport };\n  init();\n})();'
+  const prebufferDecisionCallPattern =
+    /finalPrebufferDecision = evaluatePiperPrebufferDecision\(\s*prebuffered,\s*segments,\s*phonemeIdsPerChunk,\s*activeSpec\.id,\s*priorPrebufferReason\s*\);/;
+  assert.ok(
+    prebufferDecisionCallPattern.test(appCode),
+    'Appel evaluatePiperPrebufferDecision introuvable dans app.js pour instrumentation test'
   );
+  const instrumentedAppCode = appCode
+    .replace(
+      prebufferDecisionCallPattern,
+      'finalPrebufferDecision = __recordPrebufferDecision(evaluatePiperPrebufferDecision(\n            prebuffered,\n            segments,\n            phonemeIdsPerChunk,\n            activeSpec.id,\n            priorPrebufferReason\n          ));'
+    )
+    .replace(
+      /init\(\);\s*\}\)\(\);\s*$/,
+      'const __recordedPrebufferDecisions = [];\n  function __recordPrebufferDecision(d) { if (d) __recordedPrebufferDecisions.push(d); return d; }\n  window.__testHooks = { state, PIPER_PREBUFFER_MAX_WAIT_MS, PIPER_PREBUFFER_MAX_CHUNKS, evaluatePiperPrebufferDecision, shouldPrebufferMorePiperChunks, resolvePiperAdaptiveRtf, stopSpeaking, formatVoiceDelayReport, formatPiperDiagReport, prebufferDecisions: __recordedPrebufferDecisions };\n  init();\n})();'
+    );
   assert.ok(instrumentedAppCode.includes('window.__testHooks'));
+  assert.ok(instrumentedAppCode.includes('__recordPrebufferDecision('));
 
   vm.runInContext(contextCode, ctx, { filename: 'pwa/pauline-context.js' });
   vm.runInContext(lifeCode, ctx, { filename: 'pwa/pauline-life.js' });
@@ -754,8 +769,17 @@ function createTimeoutPrebufferHarness(options = {}) {
     browserSpokenTexts,
     getActiveTimersCount: () => activeTimeoutEntries.size,
     getActiveTimerDelays: () => Array.from(activeTimeoutEntries.values()).map((e) => e.delay),
-    getPrebufferTimersHistory: () =>
-      allTimeoutEntries.filter((e) => e.delay > 700 && e.delay <= 805),
+    getActivePrebufferTimersCount: () =>
+      Array.from(activeTimeoutEntries.values()).filter((e) => e.isPrebufferTimer).length,
+    getPrebufferTimersHistory: () => allTimeoutEntries.filter((e) => e.isPrebufferTimer),
+    getPrebufferDecisions: () => inspect('window.__testHooks.prebufferDecisions'),
+    getLastWaitDecision: () => {
+      const decisions = inspect('window.__testHooks.prebufferDecisions');
+      for (let i = decisions.length - 1; i >= 0; i -= 1) {
+        if (decisions[i] && decisions[i].reason === 'wait_seg1') return decisions[i];
+      }
+      return null;
+    },
     getChatDomRebuildCount: () => chatDomRebuildCount,
     resetChatDomRebuildCount: () => {
       chatDomRebuildCount = 0;
@@ -849,7 +873,7 @@ test('1. Tour 11 simulé (seg0=3,8s, seg1=6,1s ONNX) : démarrage immédiat (imm
   }
 });
 
-test('2. seg0 court et seg1 > 800 ms (déficit estimé compatible) : expiration propre du timer (wait_seg1_timeout) et seg0 démarre après le plafond', async () => {
+test('2. seg0 court et seg1 > plafond adaptatif (déficit estimé compatible < 800 ms) : expiration propre du timer (wait_seg1_timeout) selon min(800, ceil(deficit)) - écoulé', async () => {
   const h = createTimeoutPrebufferHarness({
     segmentPlans: [{ rawPcmMs: 900, onnxInferenceMs: 600, wallDelayMs: 3 }],
   });
@@ -859,14 +883,16 @@ test('2. seg0 court et seg1 > 800 ms (déficit estimé compatible) : expiration 
     await waitUntil(() => h.getStoredMessages().length === 1 && h.PaulineVoiceMode.getState().phase === 'listening');
 
     const sourcesBefore = h.scheduledSources.length;
+    const prebufTimersBefore = h.getPrebufferTimersHistory().length;
+    const resolvedBefore = h.workerResolvedEvents.length;
     let seg0ScheduledBeforeSeg1Resolved = false;
 
     h.setReplySpec({
       reply: 'Coucou ! Je repensais justement à notre dernière grande promenade au bord de la mer sous le soleil couchant.',
       emotion: 'joie',
     });
-    // seg0 = 880 ms (effective ~800 ms, 21 ids), seg1 estimé ~1410 ms (33 ids => deficit ~680 ms dans [300..800]),
-    // mais en temps réel wallDelayMs = 980 ms (> 800 ms) pour déclencher wait_seg1_timeout !
+    // seg0 = 880 ms (effective ~800 ms, 21 ids), seg1 estimé ~1410 ms (39 ids => deficit ~680-700 ms dans [300..800]),
+    // mais en temps réel wallDelayMs = 980 ms (> plafond adaptatif) pour déclencher wait_seg1_timeout !
     h.setSegmentPlans([
       { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: 21, wallDelayMs: 5 },
       {
@@ -884,28 +910,52 @@ test('2. seg0 court et seg1 > 800 ms (déficit estimé compatible) : expiration 
     await waitUntil(() => h.getDiagRuns().length >= 2);
 
     const lastRun = h.getDiagRuns()[h.getDiagRuns().length - 1];
+    const waitDecision = h.getLastWaitDecision();
+    assert.ok(waitDecision, 'Une décision wait_seg1 doit être enregistrée');
+    const expectedCapMs = Math.max(0, Math.min(800, Math.ceil(waitDecision.projectedDeficitMs)));
+    assert.ok(expectedCapMs > 300 && expectedCapMs < 800, `expectedCapMs=${expectedCapMs}`);
+    assert.equal(waitDecision.maxWaitMs, expectedCapMs);
+
+    const prebufTimers = h.getPrebufferTimersHistory().slice(prebufTimersBefore);
+    assert.equal(prebufTimers.length, 1);
+    const seg0ResolvedEv = h.workerResolvedEvents.slice(resolvedBefore).find((e) => e.segIdx === 0);
+    assert.ok(seg0ResolvedEv);
+    const elapsedSinceSeg0Ms = Math.max(0, prebufTimers[0].createdAtPerfMs - seg0ResolvedEv.resolvedPerfMs);
+    const expectedTimerMs = Math.max(0, expectedCapMs - elapsedSinceSeg0Ms);
+    assert.ok(
+      prebufTimers[0].delay <= expectedCapMs && Math.abs(prebufTimers[0].delay - expectedTimerMs) <= 20,
+      `timerDelay=${prebufTimers[0].delay}, expectedTimerMs=${expectedTimerMs}, expectedCapMs=${expectedCapMs}`
+    );
+    assert.equal(prebufTimers[0].fired, true);
+
     assert.equal(lastRun.segments.length, 2);
     assert.equal(lastRun.segments.map((s) => s.idx).join(','), '0,1');
     assert.equal(lastRun.prebufferedChunks, 1);
     assert.equal(lastRun.prebufferTimedOut, true);
     assert.equal(lastRun.prebufferDecisionReason, 'wait_seg1_timeout');
-    assert.ok(lastRun.prebufferWaitMs >= 770 && lastRun.prebufferWaitMs <= 920, `prebufferWaitMs=${lastRun.prebufferWaitMs}`);
+    assert.ok(
+      lastRun.prebufferWaitMs >= expectedCapMs - 20 && lastRun.prebufferWaitMs <= expectedCapMs + 160 && lastRun.prebufferWaitMs < 800,
+      `prebufferWaitMs=${lastRun.prebufferWaitMs}, expectedCapMs=${expectedCapMs}`
+    );
     assert.ok(lastRun.seg1RemainingAfterPrebufferMs >= 100);
-    assert.equal(seg0ScheduledBeforeSeg1Resolved, true, 'seg0 doit être planifié dès expiration des 800 ms avant fin seg1');
+    assert.equal(seg0ScheduledBeforeSeg1Resolved, true, 'seg0 doit être planifié dès expiration du plafond adaptatif avant fin seg1');
     assert.equal(h.scheduledSources.length - sourcesBefore, 2, 'seg1 ne doit pas être perdu ni lu deux fois');
 
     const lastTrace = h.getVoiceDelayTraces()[h.getVoiceDelayTraces().length - 1];
     assert.equal(lastTrace.status, 'completed');
     assert.equal(lastTrace.piper.prebufferTimedOut, true);
     assert.equal(lastTrace.piper.prebufferDecisionReason, 'wait_seg1_timeout');
-    assert.ok(lastTrace.durations.t7MinusT6bMs >= 770);
+    assert.ok(
+      lastTrace.durations.t7MinusT6bMs >= expectedCapMs - 20 && lastTrace.durations.t7MinusT6bMs <= expectedCapMs + 160 && lastTrace.durations.t7MinusT6bMs < 800,
+      `t7MinusT6bMs=${lastTrace.durations.t7MinusT6bMs}, expectedCapMs=${expectedCapMs}`
+    );
     h.PaulineVoiceMode.close();
   } finally {
     h.destroy();
   }
 });
 
-test('3. seg0 court et seg1 terminé avant 800 ms : wait_seg1_complete, 2 segments préchargés, 0 timer résiduel', async () => {
+test('3. seg0 court et seg1 terminé avant plafond adaptatif : wait_seg1_complete, 2 segments préchargés, 0 timer résiduel', async () => {
   const h = createTimeoutPrebufferHarness({
     segmentPlans: [{ rawPcmMs: 900, onnxInferenceMs: 600, wallDelayMs: 3 }],
   });
@@ -915,6 +965,8 @@ test('3. seg0 court et seg1 terminé avant 800 ms : wait_seg1_complete, 2 segmen
     await waitUntil(() => h.getStoredMessages().length === 1 && h.PaulineVoiceMode.getState().phase === 'listening');
 
     const sourcesBefore = h.scheduledSources.length;
+    const prebufTimersBefore = h.getPrebufferTimersHistory().length;
+    const resolvedBefore = h.workerResolvedEvents.length;
     h.setReplySpec({
       reply: 'Coucou ! Je repensais justement à notre dernière grande promenade au bord de la mer sous le soleil couchant.',
       emotion: 'joie',
@@ -928,20 +980,33 @@ test('3. seg0 court et seg1 terminé avant 800 ms : wait_seg1_complete, 2 segmen
     await waitUntil(() => h.getDiagRuns().length >= 2);
 
     const lastRun = h.getDiagRuns()[h.getDiagRuns().length - 1];
+    const waitDecision = h.getLastWaitDecision();
+    assert.ok(waitDecision);
+    const expectedCapMs = Math.max(0, Math.min(800, Math.ceil(waitDecision.projectedDeficitMs)));
+    assert.equal(waitDecision.maxWaitMs, expectedCapMs);
+
     assert.equal(lastRun.prebufferedChunks, 2);
     assert.equal(lastRun.prebufferTimedOut, false);
     assert.equal(lastRun.prebufferDecisionReason, 'wait_seg1_complete');
-    assert.ok(lastRun.prebufferWaitMs >= 45 && lastRun.prebufferWaitMs < 400);
+    assert.ok(lastRun.prebufferWaitMs >= 45 && lastRun.prebufferWaitMs < expectedCapMs);
     assert.equal(lastRun.seg1RemainingAfterPrebufferMs, 0);
     assert.equal(h.scheduledSources.length - sourcesBefore, 2);
-    const prebufTimers = h.getPrebufferTimersHistory();
+    const prebufTimers = h.getPrebufferTimersHistory().slice(prebufTimersBefore);
     assert.ok(prebufTimers.length >= 1, 'Un timer de préchargement doit avoir été créé');
+    const seg0ResolvedEv = h.workerResolvedEvents.slice(resolvedBefore).find((e) => e.segIdx === 0);
+    assert.ok(seg0ResolvedEv);
+    const elapsedSinceSeg0Ms = Math.max(0, prebufTimers[0].createdAtPerfMs - seg0ResolvedEv.resolvedPerfMs);
+    const expectedTimerMs = Math.max(0, expectedCapMs - elapsedSinceSeg0Ms);
+    assert.ok(
+      prebufTimers.every((t) => t.delay > 0 && t.delay <= expectedCapMs && Math.abs(t.delay - expectedTimerMs) <= 20),
+      `Timer adaptatif attendu ~${expectedTimerMs} ms (cap=${expectedCapMs})`
+    );
     assert.ok(
       prebufTimers.every((t) => t.cleared && !t.fired),
       'Le timer de préchargement doit être annulé sans expirer après résolution rapide'
     );
     assert.equal(
-      h.getActiveTimerDelays().filter((d) => d > 700 && d <= 805).length,
+      h.getActivePrebufferTimersCount(),
       0,
       'Aucun timer de préchargement ne doit rester actif après résolution rapide'
     );
@@ -1009,6 +1074,7 @@ test('5. Annulation pendant le timer par stopSpeaking() : timer annulé, 0 audio
 
     const sourcesBefore = h.scheduledSources.length;
     const resolvedBefore = h.workerResolvedEvents.length;
+    const prebufTimersBefore = h.getPrebufferTimersHistory().length;
     let releaseSeg1 = null;
 
     h.setReplySpec({
@@ -1030,23 +1096,32 @@ test('5. Annulation pendant le timer par stopSpeaking() : timer annulé, 0 audio
 
     const turnPromise = h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Stop pendant timer');
     await waitUntil(() => h.workerResolvedEvents.slice(resolvedBefore).some((e) => e.segIdx === 0));
-    await waitUntil(() => h.getActiveTimerDelays().some((d) => d >= 500 && d <= 900));
+    await waitUntil(() => h.getActivePrebufferTimersCount() >= 1);
     assert.equal(h.scheduledSources.length - sourcesBefore, 0);
 
-    // Annulation directe via stopSpeaking / raccrochage pendant la fenêtre des 800 ms
+    // Annulation directe via stopSpeaking / raccrochage pendant la fenêtre adaptative
     h.PaulineVoiceMode.close();
     if (releaseSeg1) releaseSeg1();
     await turnPromise;
     await flushTime(50);
 
-    const prebufTimers = h.getPrebufferTimersHistory();
+    const waitDecision = h.getLastWaitDecision();
+    assert.ok(waitDecision);
+    const expectedCapMs = Math.max(0, Math.min(800, Math.ceil(waitDecision.projectedDeficitMs)));
+    assert.equal(waitDecision.maxWaitMs, expectedCapMs);
+
+    const prebufTimers = h.getPrebufferTimersHistory().slice(prebufTimersBefore);
     assert.ok(prebufTimers.length >= 1);
     assert.ok(
+      prebufTimers.every((t) => t.delay > 0 && t.delay <= expectedCapMs),
+      'Le timer annulé doit respecter min(800, ceil(projectedDeficitMs))'
+    );
+    assert.ok(
       prebufTimers.every((t) => t.cleared && !t.fired),
-      'Le timer de 800 ms doit être immédiatement nettoyé par clearTimeout sans jamais expirer'
+      'Le timer de préchargement doit être immédiatement nettoyé par clearTimeout sans jamais expirer'
     );
     assert.equal(
-      h.getActiveTimerDelays().filter((d) => d > 700 && d <= 805).length,
+      h.getActivePrebufferTimersCount(),
       0,
       'Aucun timer de préchargement résiduel après annulation'
     );
@@ -1068,6 +1143,7 @@ test('6. Erreur ONNX du segment 1 avant expiration du timer : nettoyage du timer
     assert.equal(h.PaulineVoiceMode.open(), true);
     await waitUntil(() => h.getStoredMessages().length === 1 && h.PaulineVoiceMode.getState().phase === 'listening');
 
+    const prebufTimersBefore = h.getPrebufferTimersHistory().length;
     h.setReplySpec({
       reply: 'Coucou ! Je repensais justement à notre dernière grande promenade au bord de la mer sous le soleil couchant.',
       emotion: 'joie',
@@ -1079,21 +1155,30 @@ test('6. Erreur ONNX du segment 1 avant expiration du timer : nettoyage du timer
         onnxInferenceMs: 1300,
         phonemeCount: 39,
         wallDelayMs: 45,
-        failWithError: '[Inférence Tensor] Erreur simulée avant 800 ms',
+        failWithError: '[Inférence Tensor] Erreur simulée avant timeout adaptatif',
       },
     ]);
 
     await h.PaulineVoiceMode.__testHooks.dispatchUserTurn('Test erreur avant timeout');
     await waitUntil(() => h.browserSpokenTexts.length > 0 && h.PaulineVoiceMode.getState().phase === 'listening');
 
-    const prebufTimers = h.getPrebufferTimersHistory();
+    const waitDecision = h.getLastWaitDecision();
+    assert.ok(waitDecision);
+    const expectedCapMs = Math.max(0, Math.min(800, Math.ceil(waitDecision.projectedDeficitMs)));
+    assert.equal(waitDecision.maxWaitMs, expectedCapMs);
+
+    const prebufTimers = h.getPrebufferTimersHistory().slice(prebufTimersBefore);
     assert.ok(prebufTimers.length >= 1);
     assert.ok(
+      prebufTimers.every((t) => t.delay > 0 && t.delay <= expectedCapMs),
+      'Le timer nettoyé sur erreur doit respecter min(800, ceil(projectedDeficitMs))'
+    );
+    assert.ok(
       prebufTimers.every((t) => t.cleared && !t.fired),
-      'Le timer de 800 ms doit être annulé dès l’erreur seg1'
+      'Le timer de préchargement doit être annulé dès l’erreur seg1'
     );
     assert.equal(
-      h.getActiveTimerDelays().filter((d) => d > 700 && d <= 805).length,
+      h.getActivePrebufferTimersCount(),
       0,
       'Aucun timer résiduel après erreur seg1'
     );
@@ -1232,6 +1317,8 @@ test('9. Réponse multi-segments (5 segments après Phase 4) avec timeout sur se
     await waitUntil(() => h.getStoredMessages().length === 1 && h.PaulineVoiceMode.getState().phase === 'listening');
 
     const sourcesBefore = h.scheduledSources.length;
+    const prebufTimersBefore = h.getPrebufferTimersHistory().length;
+    const resolvedBefore = h.workerResolvedEvents.length;
     h.setReplySpec({
       reply:
         'Oui ! Je suis vraiment super contente de te retrouver enfin à la maison ce soir. Au bureau toute mon équipe a couru partout pour terminer ce grand dossier urgent. Ensuite je suis passée prendre de superbes fraises bien sucrées chez le primeur du quartier. Tu veux qu’on prépare un délicieux dessert tous les deux devant notre série ?',
@@ -1239,7 +1326,7 @@ test('9. Réponse multi-segments (5 segments après Phase 4) avec timeout sur se
     });
     // Après Phase 4 (FIRST_SEG_MERGE_MAX_CHARS = 75), "Oui !" (4 car.) ne fusionne plus avec
     // "Je suis vraiment super contente..." (74 car., total 79 > 75) -> 5 segments (0..4).
-    // seg0 ("Oui!") est court ; seg1 estimé modéré (39 ids) mais réel > 800 ms => timeout -> lecture seg0 puis seg1..seg4 dans l'ordre.
+    // seg0 ("Oui!") est court ; seg1 estimé modéré (39 ids) mais réel > plafond adaptatif => timeout -> lecture seg0 puis seg1..seg4 dans l'ordre.
     const expectedPhonemeCounts = [21, 39, 70, 80, 65];
     h.setSegmentPlans([
       { rawPcmMs: 880, onnxInferenceMs: 680, phonemeCount: expectedPhonemeCounts[0], wallDelayMs: 5 },
@@ -1285,10 +1372,30 @@ test('9. Réponse multi-segments (5 segments après Phase 4) avec timeout sur se
       ['exclamation', 'statement', 'statement', 'statement', 'question']
     );
 
+    const waitDecision = h.getLastWaitDecision();
+    assert.ok(waitDecision);
+    const expectedCapMs = Math.max(0, Math.min(800, Math.ceil(waitDecision.projectedDeficitMs)));
+    assert.ok(expectedCapMs > 300 && expectedCapMs < 800, `expectedCapMs=${expectedCapMs}`);
+    assert.equal(waitDecision.maxWaitMs, expectedCapMs);
+
+    const prebufTimers = h.getPrebufferTimersHistory().slice(prebufTimersBefore);
+    assert.equal(prebufTimers.length, 1);
+    const seg0ResolvedEv = h.workerResolvedEvents.slice(resolvedBefore).find((e) => e.segIdx === 0);
+    assert.ok(seg0ResolvedEv);
+    const elapsedSinceSeg0Ms = Math.max(0, prebufTimers[0].createdAtPerfMs - seg0ResolvedEv.resolvedPerfMs);
+    const expectedTimerMs = Math.max(0, expectedCapMs - elapsedSinceSeg0Ms);
+    assert.ok(
+      prebufTimers[0].delay <= expectedCapMs && Math.abs(prebufTimers[0].delay - expectedTimerMs) <= 20,
+      `timerDelay=${prebufTimers[0].delay}, expectedTimerMs=${expectedTimerMs}`
+    );
+
     assert.equal(lastRun.prebufferedChunks, 1);
     assert.equal(lastRun.prebufferTimedOut, true);
     assert.equal(lastRun.prebufferDecisionReason, 'wait_seg1_timeout');
-    assert.ok(lastRun.prebufferWaitMs >= 770 && lastRun.prebufferWaitMs <= 920);
+    assert.ok(
+      lastRun.prebufferWaitMs >= expectedCapMs - 20 && lastRun.prebufferWaitMs <= expectedCapMs + 160 && lastRun.prebufferWaitMs < 800,
+      `prebufferWaitMs=${lastRun.prebufferWaitMs}, expectedCapMs=${expectedCapMs}`
+    );
     assert.ok(lastRun.seg1RemainingAfterPrebufferMs >= 100);
     assert.equal(h.scheduledSources.length - sourcesBefore, 5);
 
@@ -1296,6 +1403,10 @@ test('9. Réponse multi-segments (5 segments après Phase 4) avec timeout sur se
     assert.equal(lastTrace.status, 'completed');
     assert.equal(lastTrace.piper.prebufferTimedOut, true);
     assert.equal(lastTrace.piper.prebufferDecisionReason, 'wait_seg1_timeout');
+    assert.ok(
+      lastTrace.durations.t7MinusT6bMs >= expectedCapMs - 20 && lastTrace.durations.t7MinusT6bMs <= expectedCapMs + 160,
+      `t7MinusT6bMs=${lastTrace.durations.t7MinusT6bMs}, expectedCapMs=${expectedCapMs}`
+    );
     h.PaulineVoiceMode.close();
   } finally {
     h.destroy();

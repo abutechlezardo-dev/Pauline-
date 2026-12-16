@@ -2893,7 +2893,7 @@
     renderPiperDiagUI();
   }
 
-  const APP_BUILD_ID = 'p7b-app-20261215';
+  const APP_BUILD_ID = 'p7c1-app-20261215';
   const VOICE_DELAY_TRACE_MAX = 5;
   const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
@@ -4282,6 +4282,10 @@
     }
 
     if (projectedDeficitMs > PIPER_PREBUFFER_MIN_SIGNIFICANT_GAP_MS) {
+      const targetMaxWaitMs = Math.max(
+        0,
+        Math.min(PIPER_PREBUFFER_MAX_WAIT_MS, Math.ceil(projectedDeficitMs))
+      );
       return {
         shouldWait: true,
         reason: 'wait_seg1',
@@ -4290,7 +4294,7 @@
         seg0PlaybackBudgetMs,
         estSeg1OnnxMs,
         projectedDeficitMs,
-        maxWaitMs: PIPER_PREBUFFER_MAX_WAIT_MS,
+        maxWaitMs: targetMaxWaitMs,
       };
     }
 
@@ -4302,6 +4306,7 @@
       seg0PlaybackBudgetMs,
       estSeg1OnnxMs,
       projectedDeficitMs,
+      maxWaitMs: 0,
     };
   }
 
@@ -4840,9 +4845,18 @@
 
           if (idx === 1) {
             enteredSeg1Wait = true;
-            const capMs = Number(
-              (finalPrebufferDecision && finalPrebufferDecision.maxWaitMs) ||
-                PIPER_PREBUFFER_MAX_WAIT_MS
+            const rawDeficitCapMs =
+              finalPrebufferDecision &&
+              Number.isFinite(Number(finalPrebufferDecision.projectedDeficitMs))
+                ? Math.ceil(Number(finalPrebufferDecision.projectedDeficitMs))
+                : PIPER_PREBUFFER_MAX_WAIT_MS;
+            const decisionCapMs =
+              finalPrebufferDecision && Number.isFinite(Number(finalPrebufferDecision.maxWaitMs))
+                ? Number(finalPrebufferDecision.maxWaitMs)
+                : PIPER_PREBUFFER_MAX_WAIT_MS;
+            const capMs = Math.max(
+              0,
+              Math.min(PIPER_PREBUFFER_MAX_WAIT_MS, rawDeficitCapMs, decisionCapMs)
             );
             const waitOriginPerfMs =
               seg0ResolvedPerfMs > 0 && seg0ResolvedPerfMs <= beforeAwaitPerfMs
