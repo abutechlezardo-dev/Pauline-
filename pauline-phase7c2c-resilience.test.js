@@ -1483,18 +1483,18 @@ test('14. Formatage rapport diagnostic RETRY sans texte brut ni fuite mémoire',
   assertNoSensitiveLeak(h, ['Fragment confidentiel', 'Réponse finale très claire', 'Secret 503 diagnostic text']);
 });
 
-test('15. Phase 7C-2E : Cache sw.js v42 (vendor/pocket conservés) + APP_BUILD_ID p7c2e-app-20261216 dans le diagnostic T0-T8', async () => {
+test('15. Phase 7C-2E : Cache sw.js v43 (vendor/pocket conservés) + APP_BUILD_ID p7c3a-app-20261216 dans le diagnostic T0-T8', async () => {
   const swJs = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v42';"));
+  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v43';"));
   assert.ok(swJs.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swJs.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
 
   const h = createHarness();
   await h.openCallAndReachListening();
   await h.triggerVoiceUserUtterance('Vérif build.', 2000);
-  assert.equal(h.getBuildId(), 'p7c2e-app-20261216');
+  assert.equal(h.getBuildId(), 'p7c3a-app-20261216');
   const report = h.getVoiceDelayReport();
-  assert.ok(report.includes('app=p7c2e-app-20261216'));
+  assert.ok(report.includes('app=p7c3a-app-20261216'));
 });
 
 test('16. Phase 7C-2E : Tour vocal HTTP 503 avec corps non JSON -> retry SSE -> succès', async () => {

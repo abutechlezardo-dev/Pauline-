@@ -272,6 +272,10 @@
       },
       sampleRate: 22050,
       diagRuns: [],
+      speculativeSeq: 0,
+      activeSpeculative: null,
+      activeConsumedSpecRunId: null,
+      speculativeOnnxPendingMsgIds: new Map(),
     },
     voiceDelayTraces: [],
     voiceDelayTurnSeq: 0,
@@ -1234,6 +1238,12 @@
   }
 
   function terminatePiperWorker(reasonMessage) {
+    if (typeof invalidateSpeculativePiper === 'function') {
+      invalidateSpeculativePiper('worker_terminated');
+    }
+    if (state.piper.speculativeOnnxPendingMsgIds) {
+      state.piper.speculativeOnnxPendingMsgIds.clear();
+    }
     if (state.piper.worker) {
       try {
         state.piper.worker.terminate();
@@ -1265,6 +1275,9 @@
 
     worker.onmessage = (event) => {
       const msg = event.data || {};
+      if (msg && msg.id !== undefined && state.piper.speculativeOnnxPendingMsgIds) {
+        state.piper.speculativeOnnxPendingMsgIds.delete(msg.id);
+      }
       const entry = state.piper.workerPending.get(msg.id);
       if (!entry) return;
       state.piper.workerPending.delete(msg.id);
@@ -1294,9 +1307,16 @@
     const worker = getOrCreatePiperWorker();
     const msgId = (state.piper.workerMsgId += 1);
     const runId = options.runId !== undefined ? options.runId : null;
+    const isSpeculative = Boolean(options.isSpeculative);
+    const isSpeculativeOnnx = Boolean(options.isSpeculativeOnnx);
     const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 0;
     return new Promise((resolve, reject) => {
-      if (runId !== null && runId !== state.speechRunId) {
+      if (isSpeculative) {
+        if (typeof isSpeculativeRunStillValid !== 'function' || !isSpeculativeRunStillValid(runId)) {
+          reject(createPiperCancelledError());
+          return;
+        }
+      } else if (runId !== null && runId !== state.speechRunId) {
         reject(createPiperCancelledError());
         return;
       }
@@ -1314,10 +1334,23 @@
         reject: wrappedReject,
         runId,
       });
+      if (isSpeculativeOnnx && state.piper.speculativeOnnxPendingMsgIds) {
+        state.piper.speculativeOnnxPendingMsgIds.set(msgId, runId);
+      }
+      if (typeof options.onMsgId === 'function') {
+        try {
+          options.onMsgId(msgId);
+        } catch {
+          // Ignore observer errors
+        }
+      }
       if (timeoutMs > 0) {
         timerId = setTimeout(() => {
           if (state.piper.workerPending.has(msgId)) {
             state.piper.workerPending.delete(msgId);
+            if (isSpeculativeOnnx && state.piper.speculativeOnnxPendingMsgIds) {
+              state.piper.speculativeOnnxPendingMsgIds.delete(msgId);
+            }
             wrappedReject(wrapPiperStageError('Web Worker', new Error('Délai Worker dépassé.')));
           }
         }, timeoutMs);
@@ -1327,6 +1360,9 @@
       } catch (postErr) {
         if (timerId !== null) clearTimeout(timerId);
         state.piper.workerPending.delete(msgId);
+        if (isSpeculativeOnnx && state.piper.speculativeOnnxPendingMsgIds) {
+          state.piper.speculativeOnnxPendingMsgIds.delete(msgId);
+        }
         reject(wrapPiperStageError('Web Worker', postErr));
       }
     });
@@ -2566,7 +2602,20 @@
     });
   }
 
-  function stopSpeaking() {
+  function stopSpeaking(stopOptions = {}) {
+    const preserveTurnId =
+      stopOptions && typeof stopOptions.preserveSpeculativeForTurnId === 'number'
+        ? stopOptions.preserveSpeculativeForTurnId
+        : null;
+    const activeSpec = state.piper.activeSpeculative;
+    if (activeSpec && (preserveTurnId === null || activeSpec.turnId !== preserveTurnId)) {
+      invalidateSpeculativePiper('stop_speaking');
+    }
+    if (state.piper.activeConsumedSpecRunId !== null) {
+      const consumedSpecRunId = state.piper.activeConsumedSpecRunId;
+      state.piper.activeConsumedSpecRunId = null;
+      cancelPiperWorkerRun(consumedSpecRunId);
+    }
     const cancelledRunId = state.speechRunId;
     state.speechRunId += 1;
     state.piperAudioActive = false;
@@ -2893,7 +2942,7 @@
     renderPiperDiagUI();
   }
 
-  const APP_BUILD_ID = 'p7c2e-app-20261216';
+  const APP_BUILD_ID = 'p7c3a-app-20261216';
   const VOICE_DELAY_TRACE_MAX = 5;
   const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
@@ -3704,6 +3753,17 @@
         seg0RawPcmMs: null,
         seg0SessionCold: false,
         unavailableReason: null,
+        speculativeStatus: 'none',
+        speculativeStartMs: null,
+        speculativePhonemizeMs: null,
+        speculativeOnnxMs: null,
+        speculativeReadyMs: null,
+        speculativeConsumed: false,
+        speculativeInvalidatedReason: null,
+        speculativeOnnxInFlightAtInvalidation: false,
+        speculativeSavedMs: null,
+        speculativeTurnId: null,
+        speculativeAttemptSeq: null,
       },
       audio: {
         ctxState: 'none',
@@ -3938,6 +3998,9 @@
       `  T6b (fin ONNX seg 0)      : ${fmtRelativeFromT0(trace, m.t6bPerfMs, piperNullMsg)} | T6b-T6a = ${fmtMsOrNull(d.t6bMinusT6aMs, 'null')}`,
       `      └─ qWait=${fmtMsOrNull(p.onnxQueueWaitMs, 'null')} | onnx0=${fmtMsOrNull(p.onnxInferenceMs, 'null')} | prebuf=${p.prebufferedChunks || 0} (wait=${fmtMsOrNull(p.prebufferWaitMs, '0.0 ms')}, ${p.prebufferDecisionReason || 'n/a'}${p.prebufferTimedOut ? ', timeout' : ''}) | sessionCold=${p.sessionColdBeforeBatch ? 'oui' : 'non'}`,
       `      └─ seg0AudioEff=${fmtMsOrNull(p.seg0EffectiveAudioMs, 'null')} | seg1Onnx=${fmtMsOrNull(p.seg1OnnxMs, 'null')} | seg1Restant=${fmtMsOrNull(p.seg1RemainingAfterPrebufferMs, 'null')}`,
+      p.speculativeStatus && p.speculativeStatus !== 'none'
+        ? `      └─ spéculation seg0: status=${p.speculativeStatus} | turn=${p.speculativeTurnId ?? 'null'}/${p.speculativeAttemptSeq ?? 'null'} | start=${fmtMsOrNull(p.speculativeStartMs, 'null')} | phon=${fmtMsOrNull(p.speculativePhonemizeMs, 'null')} | onnx=${fmtMsOrNull(p.speculativeOnnxMs, 'null')} | ready=${fmtMsOrNull(p.speculativeReadyMs, 'null')} | consumed=${p.speculativeConsumed ? 'oui' : 'non'} | saved=${fmtMsOrNull(p.speculativeSavedMs, 'null')} | inval=${p.speculativeInvalidatedReason || 'aucune'} | onnxEnVolInval=${p.speculativeOnnxInFlightAtInvalidation ? 'oui' : 'non'}`
+        : null,
       `  T7  (planif. Web Audio)   : ${fmtRelativeFromT0(trace, m.t7PerfMs, piperNullMsg)} | T7-T6b = ${fmtMsOrNull(d.t7MinusT6bMs, 'null')}`,
       `  T8  (1er son audible est.): ${fmtRelativeFromT0(trace, m.t8PerfMs, a.t8UnavailableReason ? 'null (' + a.t8UnavailableReason + ')' : piperNullMsg)}${t8Hint} | T8-T7 = ${fmtMsOrNull(d.t8MinusT7Ms, 'null')}`,
       `      └─ AudioCtx=${a.ctxState} | startDelay=${fmtMsOrNull(a.webAudioStartDelayMs, 'null')} | baseLat=${fmtMsOrNull(a.baseLatencyMs, 'null')} | outLat=${fmtMsOrNull(a.outputLatencyMs, 'null')}`,
@@ -4085,6 +4148,543 @@
       els.voiceDelayDiagPill.classList.remove('warn', 'ok');
     }
     els.voiceDelayDiagBox.textContent = formatVoiceDelayReport();
+  }
+
+  const SPECULATIVE_SEG0_MIN_CHARS = 29;
+  const SPECULATIVE_SEG0_MAX_CHARS = 75;
+  const SPECULATIVE_MARKDOWN_OR_URL_RE = /[*_`~#\[\]<>]|https?:\/\/|www\./i;
+  const SPECULATIVE_EMOJI_RE = /[\p{Extended_Pictographic}\uFE0F\u200D]/u;
+  const SPECULATIVE_TRAILING_ABBREV_RE =
+    /(?:^|[\s(])(?:M|Mme|Mmes|Mlle|Mlles|Dr|Pr|St|Ste|Bd|Av|ex|env|etc|tél|p\.\s*ex|c\.\s*-?\s*à\.\s*-?\s*d)\.?$/iu;
+  const SPECULATIVE_CONTEXTUAL_ONOMATOPOEIA_RE =
+    /(?<![\p{L}\p{N}])(h+u+m+h*|h+m{2,}h*|hm|m{3,}h*|m{2,}h+|m+h+m+h*)(?![\p{L}\p{N}])([ \t]*([…?!.,:;]+|\.{3}))?/giu;
+  const SPECULATIVE_AMBIGUOUS_TRAILING_RE = /(?:\d|[.,]\d|\b\d{1,2}\/\d{1,2})$/;
+
+  function hasSpeculativeOnnxInFlight() {
+    return Boolean(
+      state.piper.speculativeOnnxPendingMsgIds &&
+        state.piper.speculativeOnnxPendingMsgIds.size > 0
+    );
+  }
+
+  function isSpeculativeRunStillValid(specRunId) {
+    const active = state.piper.activeSpeculative;
+    return Boolean(
+      active &&
+        active.specRunId === specRunId &&
+        !active.invalidated &&
+        active.status !== 'invalidated' &&
+        active.turnId === state.activeTurnId
+    );
+  }
+
+  function resolveSpeculativeTraceTarget(explicitTrace, turnId) {
+    if (explicitTrace && explicitTrace.piper) return explicitTrace;
+    if (typeof turnId === 'number') {
+      const found = getActiveVoiceDelayTrace(turnId);
+      if (found && found.piper) return found;
+    }
+    return null;
+  }
+
+  function syncSpeculativeTraceFromTicket(ticket, explicitTrace = null) {
+    if (!ticket) return;
+    const trace = resolveSpeculativeTraceTarget(explicitTrace || ticket.voiceTrace, ticket.turnId);
+    if (!trace || !trace.piper) return;
+    const basePerf =
+      trace.milestones && typeof trace.milestones.t2bPerfMs === 'number'
+        ? trace.milestones.t2bPerfMs
+        : ticket.startPerfMs;
+    trace.piper.speculativeStatus = ticket.status;
+    trace.piper.speculativeStartMs =
+      typeof ticket.startPerfMs === 'number'
+        ? Number(Math.max(0, ticket.startPerfMs - basePerf).toFixed(1))
+        : null;
+    trace.piper.speculativePhonemizeMs =
+      typeof ticket.phonemizeMs === 'number' ? Number(ticket.phonemizeMs.toFixed(1)) : null;
+    trace.piper.speculativeOnnxMs =
+      typeof ticket.onnxMs === 'number' ? Number(ticket.onnxMs.toFixed(1)) : null;
+    trace.piper.speculativeReadyMs =
+      typeof ticket.readyPerfMs === 'number'
+        ? Number(Math.max(0, ticket.readyPerfMs - ticket.startPerfMs).toFixed(1))
+        : null;
+    trace.piper.speculativeConsumed = Boolean(ticket.consumed);
+    trace.piper.speculativeInvalidatedReason = ticket.invalidatedReason || null;
+    trace.piper.speculativeOnnxInFlightAtInvalidation = Boolean(
+      ticket.onnxInFlightAtInvalidation
+    );
+    trace.piper.speculativeSavedMs =
+      typeof ticket.savedMs === 'number' ? Number(ticket.savedMs.toFixed(1)) : null;
+    trace.piper.speculativeTurnId = ticket.turnId;
+    trace.piper.speculativeAttemptSeq = ticket.attemptSeq;
+  }
+
+  function markSpeculativeSkippedInTrace(reason, context = {}) {
+    const trace = resolveSpeculativeTraceTarget(context.voiceTrace, context.turnId);
+    if (!trace || !trace.piper) return;
+    if (trace.piper.speculativeStatus && trace.piper.speculativeStatus !== 'none') {
+      return;
+    }
+    trace.piper.speculativeStatus = 'skipped';
+    trace.piper.speculativeInvalidatedReason = reason || 'skipped';
+    trace.piper.speculativeConsumed = false;
+    trace.piper.speculativeOnnxInFlightAtInvalidation = false;
+    trace.piper.speculativeTurnId = typeof context.turnId === 'number' ? context.turnId : null;
+    trace.piper.speculativeAttemptSeq =
+      typeof context.attemptSeq === 'number' ? context.attemptSeq : null;
+  }
+
+  function invalidateSpeculativePiper(reason = 'invalidated', options = {}) {
+    const active = state.piper.activeSpeculative;
+    if (!active) return false;
+    if (
+      typeof options.turnId === 'number' &&
+      active.turnId !== options.turnId
+    ) {
+      return false;
+    }
+    if (
+      typeof options.specRunId === 'number' &&
+      active.specRunId !== options.specRunId
+    ) {
+      return false;
+    }
+
+    const onnxInFlight = Boolean(
+      active.onnxSubmitted &&
+        active.onnxMsgId !== null &&
+        state.piper.speculativeOnnxPendingMsgIds &&
+        state.piper.speculativeOnnxPendingMsgIds.has(active.onnxMsgId)
+    );
+
+    active.invalidated = true;
+    active.status = 'invalidated';
+    active.invalidatedReason = reason || 'invalidated';
+    active.onnxInFlightAtInvalidation = onnxInFlight;
+    active.consumed = false;
+    active.savedMs = null;
+
+    if (active.audioData) {
+      active.audioData.samples = null;
+      active.audioData = null;
+    }
+    active.phonemeIds = null;
+
+    if (state.piper.activeSpeculative === active) {
+      state.piper.activeSpeculative = null;
+    }
+
+    cancelPiperWorkerRun(active.specRunId);
+    syncSpeculativeTraceFromTicket(active, options.voiceTrace || null);
+    return true;
+  }
+
+  function evaluateSpeculativeSeg0Eligibility(firstPhrase, snap, context = {}) {
+    if (!context.voiceMode) {
+      return { eligible: false, reason: 'not_voice_mode' };
+    }
+    if (context.attemptSeq !== 1 || context.isRetryAttempt) {
+      return { eligible: false, reason: 'retry_or_non_first_attempt' };
+    }
+    if (typeof context.turnId !== 'number' || context.turnId !== state.activeTurnId) {
+      return { eligible: false, reason: 'stale_turn' };
+    }
+    if (context.aborted || context.timedOut || (context.signal && context.signal.aborted)) {
+      return { eligible: false, reason: 'stream_aborted_or_timeout' };
+    }
+    if (!wantsPiperAsPreferredEngine(context)) {
+      return { eligible: false, reason: 'browser_engine' };
+    }
+    const activeVoiceId = getActivePiperVoiceId();
+    if (
+      state.piper.status !== 'ready' ||
+      !state.piper.workerReady ||
+      !state.piper.worker ||
+      state.piper.loadedVoiceId !== activeVoiceId
+    ) {
+      return { eligible: false, reason: 'worker_not_ready' };
+    }
+    if (!snap || snap.cancelled || snap.closed || snap.errorCode || snap.safetyBlocked) {
+      return { eligible: false, reason: 'stream_inactive_or_error' };
+    }
+    if (snap.replyComplete || snap.jsonComplete) {
+      return { eligible: false, reason: 'reply_already_complete' };
+    }
+    if (!snap.emotionComplete || !snap.emotionValid) {
+      return { eligible: false, reason: 'emotion_not_validated' };
+    }
+    if (state.piper.activeSpeculative) {
+      return { eligible: false, reason: 'speculation_already_active' };
+    }
+    if (hasSpeculativeOnnxInFlight()) {
+      return { eligible: false, reason: 'onnx_in_flight_guard' };
+    }
+
+    const rawPhrase = String(firstPhrase || '').trim();
+    if (!rawPhrase || !/[\p{L}\p{N}]/u.test(rawPhrase)) {
+      return { eligible: false, reason: 'empty_first_phrase' };
+    }
+    if (rawPhrase.includes(';')) {
+      return { eligible: false, reason: 'semicolon_risk' };
+    }
+    if (SPECULATIVE_EMOJI_RE.test(rawPhrase) || SPECULATIVE_MARKDOWN_OR_URL_RE.test(rawPhrase)) {
+      return { eligible: false, reason: 'formatting_or_emoji_risk' };
+    }
+    if (SPECULATIVE_TRAILING_ABBREV_RE.test(rawPhrase) || SPECULATIVE_AMBIGUOUS_TRAILING_RE.test(rawPhrase)) {
+      return { eligible: false, reason: 'trailing_abbreviation_or_numeric_risk' };
+    }
+    SPECULATIVE_CONTEXTUAL_ONOMATOPOEIA_RE.lastIndex = 0;
+    let onomMatch;
+    while ((onomMatch = SPECULATIVE_CONTEXTUAL_ONOMATOPOEIA_RE.exec(rawPhrase)) !== null) {
+      const remainingAfterMatch = rawPhrase.length - (onomMatch.index + onomMatch[0].length);
+      if (remainingAfterMatch < 105) {
+        return { eligible: false, reason: 'contextual_onomatopoeia_risk' };
+      }
+    }
+
+    const normalizedEmotion =
+      window.PaulineContext && typeof window.PaulineContext.normalizePaulineEmotion === 'function'
+        ? window.PaulineContext.normalizePaulineEmotion(
+            snap.emotionRaw || snap.emotionValue,
+            null
+          )
+        : snap.emotionValue || null;
+    if (!normalizedEmotion) {
+      return { eligible: false, reason: 'invalid_emotion' };
+    }
+
+    const normalizedFirst = sanitizeTextForSpeech(rawPhrase, { emotion: normalizedEmotion });
+    if (!normalizedFirst || !/[\p{L}\p{N}]/u.test(normalizedFirst)) {
+      return { eligible: false, reason: 'empty_after_normalization' };
+    }
+    if (normalizedFirst.includes(';')) {
+      return { eligible: false, reason: 'semicolon_risk' };
+    }
+    if (normalizedFirst.length < SPECULATIVE_SEG0_MIN_CHARS) {
+      return { eligible: false, reason: 'too_short_merge_risk' };
+    }
+    if (normalizedFirst.length > SPECULATIVE_SEG0_MAX_CHARS) {
+      return { eligible: false, reason: 'exceeds_seg0_max_chars' };
+    }
+
+    if (
+      !window.PaulineSpeech ||
+      typeof window.PaulineSpeech.segmentExpressiveSpeech !== 'function'
+    ) {
+      return { eligible: false, reason: 'speech_module_unavailable' };
+    }
+
+    const speechSpeed = getActivePiperSpeechSpeed();
+    const preSegments = window.PaulineSpeech.segmentExpressiveSpeech(
+      normalizedFirst,
+      normalizedEmotion,
+      { speechSpeed }
+    );
+    if (!Array.isArray(preSegments) || preSegments.length === 0) {
+      return { eligible: false, reason: 'no_pre_segments' };
+    }
+    const seg0 = preSegments[0];
+    if (
+      !seg0 ||
+      !seg0.text ||
+      seg0.text.includes(';') ||
+      seg0.text.length < SPECULATIVE_SEG0_MIN_CHARS ||
+      seg0.text.length > SPECULATIVE_SEG0_MAX_CHARS ||
+      !seg0.scales ||
+      !Number.isFinite(Number(seg0.scales.noiseScale)) ||
+      !Number.isFinite(Number(seg0.scales.lengthScale)) ||
+      !Number.isFinite(Number(seg0.scales.noiseW))
+    ) {
+      return { eligible: false, reason: 'seg0_unstable_or_missing_scales' };
+    }
+
+    return {
+      eligible: true,
+      voiceId: activeVoiceId,
+      speechSpeed,
+      emotion: normalizedEmotion,
+      seg0: {
+        text: seg0.text,
+        kind: seg0.kind || 'statement',
+        scales: {
+          noiseScale: Number(seg0.scales.noiseScale),
+          lengthScale: Number(seg0.scales.lengthScale),
+          noiseW: Number(seg0.scales.noiseW),
+        },
+      },
+    };
+  }
+
+  function startSpeculativePiperSeg0(firstPhrase, snap, context = {}) {
+    const check = evaluateSpeculativeSeg0Eligibility(firstPhrase, snap, context);
+    if (!check.eligible) {
+      markSpeculativeSkippedInTrace(check.reason, context);
+      return null;
+    }
+
+    state.piper.speculativeSeq += 1;
+    const specRunId = -state.piper.speculativeSeq;
+    let resolvePhonemizeDone;
+    const phonemizeDonePromise = new Promise((resolve) => {
+      resolvePhonemizeDone = resolve;
+    });
+
+    const ticket = {
+      specRunId,
+      turnId: context.turnId,
+      attemptSeq: context.attemptSeq,
+      voiceId: check.voiceId,
+      speechSpeed: check.speechSpeed,
+      emotion: check.emotion,
+      seg0Text: check.seg0.text,
+      scales: check.seg0.scales,
+      status: 'phonemizing',
+      invalidated: false,
+      invalidatedReason: null,
+      consumed: false,
+      onnxSubmitted: false,
+      onnxMsgId: null,
+      onnxInFlightAtInvalidation: false,
+      startPerfMs: getHighResNowMs(),
+      phonemizeEndPerfMs: null,
+      onnxStartPerfMs: null,
+      readyPerfMs: null,
+      phonemizeMs: null,
+      onnxMs: null,
+      savedMs: null,
+      phonemeIds: null,
+      phonemeStat: null,
+      audioData: null,
+      synthPromise: null,
+      phonemizeDonePromise,
+      voiceTrace: context.voiceTrace || null,
+    };
+
+    state.piper.activeSpeculative = ticket;
+    syncSpeculativeTraceFromTicket(ticket);
+
+    (async () => {
+      try {
+        const batchRes = await callPiperWorker(
+          'phonemizeBatch',
+          { runId: specRunId, chunks: [ticket.seg0Text], mainSentEpochMs: nowEpochMs() },
+          { runId: specRunId, isSpeculative: true }
+        );
+
+        const stillActiveForRun =
+          !ticket.invalidated &&
+          ticket.turnId === state.activeTurnId &&
+          (state.piper.activeSpeculative === ticket ||
+            (ticket.consumed && state.piper.activeConsumedSpecRunId === specRunId));
+        if (!stillActiveForRun) {
+          resolvePhonemizeDone(false);
+          return;
+        }
+
+        const phonemeIds =
+          batchRes && Array.isArray(batchRes.phonemeIdsPerChunk)
+            ? batchRes.phonemeIdsPerChunk[0]
+            : null;
+        if (!Array.isArray(phonemeIds) || phonemeIds.length === 0) {
+          if (state.piper.activeSpeculative === ticket) {
+            invalidateSpeculativePiper('phonemize_empty', { turnId: ticket.turnId, specRunId });
+          }
+          resolvePhonemizeDone(false);
+          return;
+        }
+
+        if (hasSpeculativeOnnxInFlight()) {
+          if (state.piper.activeSpeculative === ticket) {
+            invalidateSpeculativePiper('onnx_in_flight_guard', {
+              turnId: ticket.turnId,
+              specRunId,
+            });
+          }
+          resolvePhonemizeDone(false);
+          return;
+        }
+
+        const phonemeStats = Array.isArray(batchRes.phonemizeStats) ? batchRes.phonemizeStats : [];
+        const pStat = phonemeStats[0] || {};
+        ticket.phonemizeEndPerfMs = getHighResNowMs();
+        ticket.phonemizeMs = Number(
+          (
+            Number(pStat.phonemizeMs) ||
+            Number(batchRes.phonemizeBatchTotalMs) ||
+            Math.max(0, ticket.phonemizeEndPerfMs - ticket.startPerfMs)
+          ).toFixed(2)
+        );
+        ticket.phonemeStat = {
+          ...pStat,
+          phonemizeMs: ticket.phonemizeMs,
+          phonemeCount: Number(pStat.phonemeCount || phonemeIds.length),
+          phonemizerCold: Boolean(pStat.phonemizerCold),
+        };
+        ticket.phonemeIds = phonemeIds;
+        if (!ticket.consumed) {
+          ticket.status = 'synthesizing';
+        }
+        ticket.onnxSubmitted = true;
+        ticket.onnxStartPerfMs = getHighResNowMs();
+
+        const synthEnqueuePerfMs = performance.now();
+        const synthMainSentEpochMs = nowEpochMs();
+        const synthPromise = callPiperWorker(
+          'synthesizeFromPhonemeIds',
+          {
+            runId: specRunId,
+            phonemeIds,
+            scales: ticket.scales,
+            mainSentEpochMs: synthMainSentEpochMs,
+          },
+          {
+            runId: specRunId,
+            isSpeculative: true,
+            isSpeculativeOnnx: true,
+            onMsgId: (msgId) => {
+              ticket.onnxMsgId = msgId;
+            },
+          }
+        ).then((res) => {
+          const resolvedPerfMs = performance.now();
+          const resolvedEpochMs = nowEpochMs();
+          const metrics = (res && res.metrics) || {};
+          const workerSentEpochMs = Number(metrics.workerSentEpochMs || 0);
+          const audioData = {
+            samples: new Float32Array(res.samplesBuffer),
+            sampleRate: Number(res.sampleRate || state.piper.sampleRate || 22050),
+            diag: {
+              enqueuedPerfMs: synthEnqueuePerfMs,
+              resolvedPerfMs,
+              mainRoundTripMs: Number((resolvedPerfMs - synthEnqueuePerfMs).toFixed(2)),
+              workerToMainMs:
+                workerSentEpochMs > 0
+                  ? Number(Math.max(0, resolvedEpochMs - workerSentEpochMs).toFixed(2))
+                  : 0,
+              metrics,
+              fromSpeculativeSeg0: true,
+            },
+          };
+
+          const invalidatedAfterReply =
+            ticket.invalidated ||
+            ticket.status === 'invalidated' ||
+            (!ticket.consumed && state.piper.activeSpeculative !== ticket) ||
+            (ticket.consumed &&
+              state.piper.activeConsumedSpecRunId !== null &&
+              state.piper.activeConsumedSpecRunId !== specRunId);
+          if (invalidatedAfterReply) {
+            audioData.samples = null;
+            return null;
+          }
+
+          ticket.readyPerfMs = getHighResNowMs();
+          ticket.onnxMs = Number(
+            (
+              Number(metrics.onnxInferenceMs) ||
+              Math.max(0, ticket.readyPerfMs - ticket.onnxStartPerfMs)
+            ).toFixed(2)
+          );
+
+          if (!ticket.consumed) {
+            ticket.audioData = audioData;
+            ticket.status = 'ready';
+          }
+          syncSpeculativeTraceFromTicket(ticket);
+          return audioData;
+        });
+
+        synthPromise.catch((err) => {
+          if (state.piper.activeSpeculative === ticket && !ticket.consumed && !ticket.invalidated) {
+            invalidateSpeculativePiper(
+              err && err.cancelled ? 'worker_cancelled' : 'worker_onnx_error',
+              { turnId: ticket.turnId, specRunId }
+            );
+          }
+        });
+        synthPromise.enqueuedPerfMs = synthEnqueuePerfMs;
+        ticket.synthPromise = synthPromise;
+        syncSpeculativeTraceFromTicket(ticket);
+        resolvePhonemizeDone(true);
+      } catch (err) {
+        if (state.piper.activeSpeculative === ticket && !ticket.invalidated) {
+          invalidateSpeculativePiper(
+            err && err.cancelled ? 'worker_cancelled' : 'worker_phonemize_error',
+            { turnId: ticket.turnId, specRunId }
+          );
+        }
+        resolvePhonemizeDone(false);
+      }
+    })();
+
+    return ticket;
+  }
+
+  function claimSpeculativePiperSeg0ForTurn(segments, options = {}) {
+    const active = state.piper.activeSpeculative;
+    if (!active) return null;
+
+    const voiceTrace = options && options.voiceTrace ? options.voiceTrace : null;
+    if (
+      !voiceTrace ||
+      typeof voiceTrace.turnId !== 'number' ||
+      options.isTest ||
+      options.isSpeedTest
+    ) {
+      invalidateSpeculativePiper('non_voice_playback');
+      return null;
+    }
+
+    if (active.turnId !== voiceTrace.turnId || active.turnId !== state.activeTurnId) {
+      invalidateSpeculativePiper('turn_mismatch', { voiceTrace });
+      return null;
+    }
+
+    if (
+      active.invalidated ||
+      active.consumed ||
+      (active.status !== 'phonemizing' &&
+        active.status !== 'synthesizing' &&
+        active.status !== 'ready')
+    ) {
+      invalidateSpeculativePiper('invalid_ticket_state', { voiceTrace });
+      return null;
+    }
+
+    const finalSeg0 = Array.isArray(segments) && segments.length > 0 ? segments[0] : null;
+    const activeVoiceId = getActivePiperVoiceId();
+    const speechSpeed = getActivePiperSpeechSpeed();
+    const normalizedFinalEmotion =
+      window.PaulineContext && typeof window.PaulineContext.normalizePaulineEmotion === 'function'
+        ? window.PaulineContext.normalizePaulineEmotion(options.emotion, 'neutre')
+        : options.emotion || 'neutre';
+
+    const finalScales = finalSeg0 && finalSeg0.scales ? finalSeg0.scales : null;
+    const parityOk = Boolean(
+      finalSeg0 &&
+        finalScales &&
+        activeVoiceId === active.voiceId &&
+        speechSpeed === active.speechSpeed &&
+        normalizedFinalEmotion === active.emotion &&
+        finalSeg0.text === active.seg0Text &&
+        Number(finalScales.noiseScale) === active.scales.noiseScale &&
+        Number(finalScales.lengthScale) === active.scales.lengthScale &&
+        Number(finalScales.noiseW) === active.scales.noiseW
+    );
+
+    if (!parityOk) {
+      invalidateSpeculativePiper('t4_parity_mismatch', { voiceTrace });
+      return null;
+    }
+
+    // Consommation à usage unique et prise en charge stricte par ce tour T4
+    active.consumed = true;
+    active.status = 'consumed';
+    active.voiceTrace = voiceTrace;
+    state.piper.activeSpeculative = null;
+    state.piper.activeConsumedSpecRunId = active.specRunId;
+    syncSpeculativeTraceFromTicket(active, voiceTrace);
+    return active;
   }
 
   function startPiperChunkSynthesis(runId, phonemeIds, scales = null) {
@@ -4494,6 +5094,16 @@
       likelyCause: 'FLUIDE',
     };
 
+    const t4BaselinePerfMs =
+      voiceTrace && voiceTrace.milestones && typeof voiceTrace.milestones.t4PerfMs === 'number'
+        ? voiceTrace.milestones.t4PerfMs
+        : getHighResNowMs();
+    let claimedSpeculative = claimSpeculativePiperSeg0ForTurn(segments, {
+      ...options,
+      voiceTrace,
+    });
+    const consumedSpecRunId = claimedSpeculative ? claimedSpeculative.specRunId : null;
+
     const prebuffered = [];
     let synthPromises = [];
     const clearPrebuffered = () => {
@@ -4513,35 +5123,114 @@
 
     try {
       const chunksText = segments.map((s) => s.text);
-      const t5aPerfMs = getHighResNowMs();
+      const t5aPerfMs = Math.max(t4BaselinePerfMs, getHighResNowMs());
       if (voiceTrace) {
         voiceTrace.voiceEngine = 'piper';
         voiceTrace.milestones.t5aPerfMs = t5aPerfMs;
         voiceTrace.piper.voiceId = activeSpec.id;
       }
-      const batch = await runPiperPhonemizeWithRecovery(chunksText, runId);
-      const t5BatchEndPerfMs = getHighResNowMs();
-      if (!batch || runId !== state.speechRunId) {
-        if (voiceTrace) {
-          finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_phonemize');
+
+      if (claimedSpeculative && !claimedSpeculative.phonemeIds) {
+        const phonOk = await claimedSpeculative.phonemizeDonePromise;
+        if (runId !== state.speechRunId) {
+          if (voiceTrace) {
+            finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_phonemize');
+          }
+          return;
         }
-        return;
+        if (!phonOk || !claimedSpeculative.phonemeIds || !claimedSpeculative.synthPromise) {
+          claimedSpeculative.consumed = false;
+          claimedSpeculative.status = 'invalidated';
+          claimedSpeculative.invalidatedReason =
+            claimedSpeculative.invalidatedReason || 'phonemize_failed';
+          syncSpeculativeTraceFromTicket(claimedSpeculative, voiceTrace);
+          if (state.piper.activeConsumedSpecRunId === consumedSpecRunId) {
+            state.piper.activeConsumedSpecRunId = null;
+          }
+          claimedSpeculative = null;
+        }
       }
 
-      diagRun.workerEnsureMs = Number(batch.workerEnsureMs || 0);
-      diagRun.phonemizeBatchTotalMs = Number(batch.phonemizeBatchTotalMs || 0);
-      diagRun.ensureSessionBeforePhonemizeMs = Number(batch.ensureSessionBeforePhonemizeMs || 0);
-      diagRun.sessionColdBeforeBatch = Boolean(batch.sessionColdBeforeBatch || batch.workerRecovered);
-      diagRun.mainToWorkerPhonemizeMs = Number(batch.mainToWorkerPhonemizeMs || 0);
-      diagRun.workerUptimeMs = Number(batch.workerUptimeMs || 0);
-      if (batch.sampleRate) {
-        diagRun.sampleRate = Number(batch.sampleRate);
+      let batch = null;
+      let phonemeStats = [];
+      let phonemeIdsPerChunk = [];
+      let t5BatchEndPerfMs = Math.max(t5aPerfMs, getHighResNowMs());
+
+      if (claimedSpeculative) {
+        const tailChunksText = chunksText.slice(1);
+        if (tailChunksText.length > 0) {
+          batch = await runPiperPhonemizeWithRecovery(tailChunksText, runId);
+          t5BatchEndPerfMs = Math.max(t5aPerfMs, getHighResNowMs());
+          if (!batch || runId !== state.speechRunId) {
+            if (voiceTrace) {
+              finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_phonemize');
+            }
+            return;
+          }
+          diagRun.workerEnsureMs = Number(batch.workerEnsureMs || 0);
+          diagRun.phonemizeBatchTotalMs = Number(batch.phonemizeBatchTotalMs || 0);
+          diagRun.ensureSessionBeforePhonemizeMs = Number(
+            batch.ensureSessionBeforePhonemizeMs || 0
+          );
+          diagRun.sessionColdBeforeBatch = Boolean(
+            batch.sessionColdBeforeBatch || batch.workerRecovered
+          );
+          diagRun.mainToWorkerPhonemizeMs = Number(batch.mainToWorkerPhonemizeMs || 0);
+          diagRun.workerUptimeMs = Number(batch.workerUptimeMs || 0);
+          if (batch.sampleRate) {
+            diagRun.sampleRate = Number(batch.sampleRate);
+          }
+          const tailStats = Array.isArray(batch.phonemizeStats) ? batch.phonemizeStats : [];
+          const tailIds = Array.isArray(batch.phonemeIdsPerChunk)
+            ? batch.phonemeIdsPerChunk
+            : [];
+          phonemeStats = [
+            claimedSpeculative.phonemeStat || {
+              phonemizeMs: Number(claimedSpeculative.phonemizeMs || 0),
+              phonemeCount: claimedSpeculative.phonemeIds.length,
+              phonemizerCold: false,
+            },
+            ...tailStats,
+          ];
+          phonemeIdsPerChunk = [claimedSpeculative.phonemeIds, ...tailIds];
+        } else {
+          phonemeStats = [
+            claimedSpeculative.phonemeStat || {
+              phonemizeMs: Number(claimedSpeculative.phonemizeMs || 0),
+              phonemeCount: claimedSpeculative.phonemeIds.length,
+              phonemizerCold: false,
+            },
+          ];
+          phonemeIdsPerChunk = [claimedSpeculative.phonemeIds];
+        }
+      } else {
+        batch = await runPiperPhonemizeWithRecovery(chunksText, runId);
+        t5BatchEndPerfMs = Math.max(t5aPerfMs, getHighResNowMs());
+        if (!batch || runId !== state.speechRunId) {
+          if (voiceTrace) {
+            finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'piper_phonemize');
+          }
+          return;
+        }
+
+        diagRun.workerEnsureMs = Number(batch.workerEnsureMs || 0);
+        diagRun.phonemizeBatchTotalMs = Number(batch.phonemizeBatchTotalMs || 0);
+        diagRun.ensureSessionBeforePhonemizeMs = Number(batch.ensureSessionBeforePhonemizeMs || 0);
+        diagRun.sessionColdBeforeBatch = Boolean(
+          batch.sessionColdBeforeBatch || batch.workerRecovered
+        );
+        diagRun.mainToWorkerPhonemizeMs = Number(batch.mainToWorkerPhonemizeMs || 0);
+        diagRun.workerUptimeMs = Number(batch.workerUptimeMs || 0);
+        if (batch.sampleRate) {
+          diagRun.sampleRate = Number(batch.sampleRate);
+        }
+
+        phonemeStats = Array.isArray(batch.phonemizeStats) ? batch.phonemizeStats : [];
+        phonemeIdsPerChunk = Array.isArray(batch.phonemeIdsPerChunk)
+          ? batch.phonemeIdsPerChunk
+          : [];
       }
 
-      const phonemeStats = Array.isArray(batch.phonemizeStats) ? batch.phonemizeStats : [];
-      const phonemeIdsPerChunk = Array.isArray(batch.phonemeIdsPerChunk)
-        ? batch.phonemeIdsPerChunk
-        : [];
       if (phonemeIdsPerChunk.length === 0) {
         throw wrapPiperStageError(
           'Phonémisation WASM',
@@ -4556,14 +5245,17 @@
             ? Number(phonemeStats[0].phonemizeMs)
             : null;
         let t5bPerfMs = t5BatchEndPerfMs;
-        if (total > 1 && seg0PhonMs !== null) {
+        if (claimedSpeculative) {
+          t5bPerfMs = t5aPerfMs;
+          voiceTrace.piper.t5bEstimatedSeg0 = false;
+        } else if (total > 1 && seg0PhonMs !== null) {
           const seg0EndEstimate =
             t5aPerfMs +
             diagRun.workerEnsureMs +
             diagRun.mainToWorkerPhonemizeMs +
             diagRun.ensureSessionBeforePhonemizeMs +
             seg0PhonMs;
-          t5bPerfMs = Math.min(t5BatchEndPerfMs, seg0EndEstimate);
+          t5bPerfMs = Math.max(t5aPerfMs, Math.min(t5BatchEndPerfMs, seg0EndEstimate));
           voiceTrace.piper.t5bEstimatedSeg0 = true;
         }
         voiceTrace.milestones.t5bPerfMs = t5bPerfMs;
@@ -4579,6 +5271,61 @@
       const segDiagByIdx = new Array(total);
       let nextToEnqueue = 0;
       let completedCount = 0;
+
+      if (claimedSpeculative) {
+        nextToEnqueue = 1;
+        const postT4EnqueuePerfMs = Math.max(
+          t4BaselinePerfMs,
+          voiceTrace && typeof voiceTrace.milestones.t5bPerfMs === 'number'
+            ? voiceTrace.milestones.t5bPerfMs
+            : t5aPerfMs,
+          performance.now()
+        );
+        const wrapClaimedAudioData = (rawAudioData) => {
+          const resolvedPostT4PerfMs = Math.max(
+            postT4EnqueuePerfMs,
+            getHighResNowMs(),
+            rawAudioData && rawAudioData.diag && typeof rawAudioData.diag.resolvedPerfMs === 'number'
+              ? rawAudioData.diag.resolvedPerfMs
+              : 0
+          );
+          if (claimedSpeculative) {
+            const totalSeg0ComputeMs =
+              (Number(claimedSpeculative.phonemizeMs) || 0) +
+              (Number(claimedSpeculative.onnxMs) || 0);
+            const elapsedBeforeT4Ms = Math.max(0, t4BaselinePerfMs - claimedSpeculative.startPerfMs);
+            claimedSpeculative.savedMs = Number(
+              Math.min(elapsedBeforeT4Ms, totalSeg0ComputeMs).toFixed(1)
+            );
+            syncSpeculativeTraceFromTicket(claimedSpeculative, voiceTrace);
+          }
+          if (!rawAudioData) return null;
+          return {
+            ...rawAudioData,
+            diag: {
+              ...(rawAudioData.diag || {}),
+              enqueuedPerfMs: postT4EnqueuePerfMs,
+              resolvedPerfMs: resolvedPostT4PerfMs,
+            },
+          };
+        };
+
+        if (claimedSpeculative.audioData) {
+          const preAudioData = claimedSpeculative.audioData;
+          claimedSpeculative.audioData = null;
+          synthPromises[0] = Promise.resolve(wrapClaimedAudioData(preAudioData));
+        } else if (claimedSpeculative.synthPromise) {
+          synthPromises[0] = claimedSpeculative.synthPromise.then((resAudio) =>
+            wrapClaimedAudioData(resAudio)
+          );
+        } else {
+          nextToEnqueue = 0;
+        }
+        if (synthPromises[0]) {
+          synthPromises[0].catch(() => undefined);
+          synthPromises[0].enqueuedPerfMs = postT4EnqueuePerfMs;
+        }
+      }
 
       const pumpSynthesisQueue = (baseIdx) => {
         const targetLimit = Math.min(total, baseIdx + PIPER_LOOKAHEAD_CHUNKS);
@@ -4616,7 +5363,11 @@
       // Immediately pipeline the first window of segments into the Worker queue
       pumpSynthesisQueue(0);
       if (voiceTrace && synthPromises[0] && typeof synthPromises[0].enqueuedPerfMs === 'number') {
-        voiceTrace.milestones.t6aPerfMs = synthPromises[0].enqueuedPerfMs;
+        const minT6a =
+          typeof voiceTrace.milestones.t5bPerfMs === 'number'
+            ? voiceTrace.milestones.t5bPerfMs
+            : t5aPerfMs;
+        voiceTrace.milestones.t6aPerfMs = Math.max(minT6a, synthPromises[0].enqueuedPerfMs);
       }
 
       let prevEndDiag = null;
@@ -4803,8 +5554,11 @@
         if (!voiceTrace || voiceTrace.milestones.t6bPerfMs !== null) return;
         const aDiag = audioData && audioData.diag ? audioData.diag : null;
         const wMetrics = aDiag && aDiag.metrics ? aDiag.metrics : {};
-        voiceTrace.milestones.t6bPerfMs =
+        const rawT6b =
           aDiag && typeof aDiag.resolvedPerfMs === 'number' ? aDiag.resolvedPerfMs : getHighResNowMs();
+        const minT6a =
+          typeof voiceTrace.milestones.t6aPerfMs === 'number' ? voiceTrace.milestones.t6aPerfMs : 0;
+        voiceTrace.milestones.t6bPerfMs = Math.max(minT6a, rawT6b);
         voiceTrace.piper.onnxQueueWaitMs = Number(wMetrics.onnxQueueWaitMs || 0);
         voiceTrace.piper.onnxInferenceMs = Number(wMetrics.onnxInferenceMs || 0);
         voiceTrace.piper.workerTotalMs = Number(wMetrics.workerTotalMs || 0);
@@ -5276,6 +6030,16 @@
       if (Array.isArray(synthPromises)) {
         synthPromises.fill(null);
       }
+      if (
+        consumedSpecRunId !== null &&
+        state.piper.activeConsumedSpecRunId === consumedSpecRunId
+      ) {
+        state.piper.activeConsumedSpecRunId = null;
+      }
+      if (claimedSpeculative && claimedSpeculative.audioData) {
+        claimedSpeculative.audioData.samples = null;
+        claimedSpeculative.audioData = null;
+      }
     }
   }
 
@@ -5400,6 +6164,7 @@
     const voiceTrace = options && options.voiceTrace ? options.voiceTrace : null;
     const ignoreVoiceToggle = Boolean(options.ignoreVoiceToggle);
     if (!ignoreVoiceToggle && !state.settings.voiceEnabled) {
+      invalidateSpeculativePiper('voice_disabled');
       if (voiceTrace) {
         finalizeVoiceTurnTrace(voiceTrace, 'incomplete', 'voice_disabled');
       }
@@ -5408,13 +6173,25 @@
 
     const clean = sanitizeTextForSpeech(rawText, { emotion: options.emotion });
     if (!clean) {
+      invalidateSpeculativePiper('empty_speech_text');
       if (voiceTrace) {
         finalizeVoiceTurnTrace(voiceTrace, 'incomplete', 'empty_speech_text');
       }
       return;
     }
 
-    stopSpeaking();
+    const canPreserveSpeculativeForThisTurn =
+      Boolean(voiceTrace && typeof voiceTrace.turnId === 'number') &&
+      !options.isTest &&
+      !options.isSpeedTest &&
+      wantsPiperAsPreferredEngine(options) &&
+      state.piper.status === 'ready';
+
+    stopSpeaking(
+      canPreserveSpeculativeForThisTurn
+        ? { preserveSpeculativeForTurnId: voiceTrace.turnId }
+        : {}
+    );
     state.activeSpeedTest = Boolean(options.isSpeedTest);
     const runId = state.speechRunId;
     if (voiceTrace) {
@@ -5440,6 +6217,7 @@
     if (wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready') {
       await speakWithPiper(clean, runId, options);
     } else {
+      invalidateSpeculativePiper('browser_engine_fallback');
       if (voiceTrace) {
         voiceTrace.voiceEngine = 'browser';
         voiceTrace.piper.unavailableReason = wantsPiperAsPreferredEngine(options)
@@ -6562,7 +7340,17 @@
 
     const voiceTrace = options && options.voiceTrace ? options.voiceTrace : null;
     const externalSignal = options && options.signal ? options.signal : null;
+    const speculativeTurnId =
+      typeof options.turnId === 'number'
+        ? options.turnId
+        : voiceTrace && typeof voiceTrace.turnId === 'number'
+          ? voiceTrace.turnId
+          : null;
+    const speculativeVoiceMode = Boolean(options && options.voiceMode);
     if (externalSignal && externalSignal.aborted) {
+      if (speculativeTurnId !== null) {
+        invalidateSpeculativePiper('stream_aborted', { turnId: speculativeTurnId });
+      }
       if (voiceTrace && voiceTrace.sse) {
         voiceTrace.sse.geminiStreamMode = 'sse';
         voiceTrace.sse.sseCancelled = true;
@@ -6574,12 +7362,16 @@
 
     let externalAborted = false;
     let timedOut = false;
+    let sseSucceeded = false;
     let attemptsUsed = 0;
     let activeAttemptCanceller = null;
     let activeRetryWaitCanceller = null;
 
     const onExternalAbort = () => {
       externalAborted = true;
+      if (speculativeTurnId !== null) {
+        invalidateSpeculativePiper('stream_aborted', { turnId: speculativeTurnId });
+      }
       if (activeRetryWaitCanceller) {
         activeRetryWaitCanceller('cancelled');
       }
@@ -6595,6 +7387,9 @@
     const globalDeadlinePerfMs = t2bPerfMs + GEMINI_GLOBAL_TIMEOUT_MS;
     const timeoutId = setTimeout(() => {
       timedOut = true;
+      if (speculativeTurnId !== null) {
+        invalidateSpeculativePiper('sse_timeout', { turnId: speculativeTurnId });
+      }
       if (activeRetryWaitCanceller) {
         activeRetryWaitCanceller('timeout');
       }
@@ -6756,6 +7551,9 @@
     };
 
     const runProtocolFallbackIfEligible = async (fallbackErrorCode, triggerHttpStatus = null) => {
+      if (speculativeTurnId !== null) {
+        invalidateSpeculativePiper('protocol_fallback', { turnId: speculativeTurnId });
+      }
       if (attemptsUsed >= GEMINI_MAX_ATTEMPTS) {
         throw new Error('Plafond maximal de requêtes Gemini atteint.');
       }
@@ -6862,15 +7660,47 @@
     };
 
     const runSseAttempt = async (isRetryAttempt) => {
+      if (isRetryAttempt && speculativeTurnId !== null) {
+        invalidateSpeculativePiper('retry_attempt_started', { turnId: speculativeTurnId });
+      }
       if (attemptsUsed >= GEMINI_MAX_ATTEMPTS) {
         throw new Error('Plafond maximal de requêtes Gemini atteint.');
       }
       attemptsUsed += 1;
+      const attemptSeq = attemptsUsed;
 
       const { apiKey, endpoint, body } = buildGeminiRequestSpec(promptOrPayload, jsonMode, true);
       const attemptController = new AbortController();
       let activeReader = null;
-      const session = streamApi.createGeminiStreamSession();
+      const canWireSpeculation =
+        !isRetryAttempt &&
+        attemptSeq === 1 &&
+        speculativeVoiceMode &&
+        speculativeTurnId !== null;
+      const session = streamApi.createGeminiStreamSession(
+        canWireSpeculation
+          ? {
+              onFirstPhraseReady: (firstPhrase, snap) => {
+                startSpeculativePiperSeg0(firstPhrase, snap, {
+                  voiceMode: speculativeVoiceMode,
+                  turnId: speculativeTurnId,
+                  attemptSeq,
+                  isRetryAttempt: false,
+                  aborted: externalAborted,
+                  timedOut,
+                  signal: externalSignal,
+                  voiceTrace,
+                });
+              },
+              onError: (streamErr) => {
+                invalidateSpeculativePiper(
+                  (streamErr && streamErr.code) || 'sse_session_error',
+                  { turnId: speculativeTurnId, voiceTrace }
+                );
+              },
+            }
+          : {}
+      );
       let hasHttpResponse = false;
       let hadReceivedAnySseByte = false;
       let hadReadError = false;
@@ -7191,6 +8021,9 @@
     };
 
     const runRestRetryAttempt = async () => {
+      if (speculativeTurnId !== null) {
+        invalidateSpeculativePiper('retry_rest_started', { turnId: speculativeTurnId });
+      }
       if (attemptsUsed >= GEMINI_MAX_ATTEMPTS) {
         throw new Error('Plafond maximal de requêtes Gemini atteint.');
       }
@@ -7440,6 +8273,12 @@
       const attempt1 = await runSseAttempt(false);
 
       if (attempt1.outcome === 'protocol_fallback') {
+        if (speculativeTurnId !== null) {
+          invalidateSpeculativePiper(attempt1.triggerCode || 'protocol_fallback', {
+            turnId: speculativeTurnId,
+            voiceTrace,
+          });
+        }
         clearTimeout(timeoutId);
         return await runProtocolFallbackIfEligible(
           attempt1.triggerCode,
@@ -7448,6 +8287,12 @@
       }
 
       if (attempt1.outcome === 'cancelled') {
+        if (speculativeTurnId !== null) {
+          invalidateSpeculativePiper('sse_cancelled', {
+            turnId: speculativeTurnId,
+            voiceTrace,
+          });
+        }
         sseEndPerfMs = getHighResNowMs();
         sseCompletePerfMs = null;
         resolvedStreamEndStatus = 'cancelled';
@@ -7456,6 +8301,12 @@
       }
 
       if (attempt1.outcome === 'timeout') {
+        if (speculativeTurnId !== null) {
+          invalidateSpeculativePiper('sse_timeout', {
+            turnId: speculativeTurnId,
+            voiceTrace,
+          });
+        }
         sseEndPerfMs = getHighResNowMs();
         sseCompletePerfMs = null;
         resolvedStreamEndStatus = 'timeout';
@@ -7464,11 +8315,20 @@
       }
 
       if (attempt1.outcome === 'success') {
+        sseSucceeded = true;
         sseEndPerfMs = getHighResNowMs();
         sseCompletePerfMs = sseEndPerfMs;
         resolvedStreamEndStatus = 'success';
         syncSseTrace(attempt1.diag, null, { streamEndStatus: 'success' });
         return attempt1.result;
+      }
+
+      // Invalider immédiatement toute spéculation de tentative 1 avant décision/attente de retry
+      if (speculativeTurnId !== null) {
+        invalidateSpeculativePiper(attempt1.code || 'sse_attempt1_failed', {
+          turnId: speculativeTurnId,
+          voiceTrace,
+        });
       }
 
       // Tentative 1 en erreur : capturer toutes les métadonnées anonymisées sans écrasement ultérieur
@@ -7632,6 +8492,12 @@
       throw buildExhaustedUserError(attempt2, attempt1);
     } finally {
       clearTimeout(timeoutId);
+      if (!sseSucceeded && speculativeTurnId !== null) {
+        invalidateSpeculativePiper('stream_not_succeeded', {
+          turnId: speculativeTurnId,
+          voiceTrace,
+        });
+      }
       if (activeRetryWaitCanceller) {
         activeRetryWaitCanceller('cancelled');
       }
@@ -7800,6 +8666,7 @@
     }
 
     const turnId = (state.activeTurnId += 1);
+    invalidateSpeculativePiper('new_turn');
     const isTurnStale = () =>
       turnId !== state.activeTurnId || Boolean(signal && signal.aborted);
 
@@ -7964,6 +8831,8 @@
         ? await callGeminiStreaming(chatPayload, window.PaulineContext ? 'chat' : false, {
             signal,
             voiceTrace,
+            voiceMode: Boolean(options && options.voiceMode),
+            turnId,
           })
         : await callGemini(chatPayload, window.PaulineContext ? 'chat' : false, {
             signal,
@@ -8054,6 +8923,10 @@
         emotion: parsedReply.emotion,
       };
     } catch (err) {
+      invalidateSpeculativePiper(
+        isTurnStale() || (err && err.name === 'AbortError') ? 'turn_aborted' : 'turn_error',
+        { turnId, voiceTrace }
+      );
       if (err && err.name === 'AbortError') {
         if (userMsg) {
           userMsg.interruptedBeforeReply = true;

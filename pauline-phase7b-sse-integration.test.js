@@ -873,7 +873,7 @@ function createPhase7bHarness(options = {}) {
   };
 }
 
-test('01. index.html charge pauline-gemini-stream.js avant app.js et sw.js précache en v42', () => {
+test('01. index.html charge pauline-gemini-stream.js avant app.js et sw.js précache en v43', () => {
   const indexHtml = fs.readFileSync(path.join(PWA_DIR, 'index.html'), 'utf8');
   const swJs = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
 
@@ -882,7 +882,7 @@ test('01. index.html charge pauline-gemini-stream.js avant app.js et sw.js préc
   assert.ok(streamPos > 0, 'pauline-gemini-stream.js doit être chargé dans index.html');
   assert.ok(appPos > streamPos, 'pauline-gemini-stream.js doit être chargé avant app.js');
 
-  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v42';"));
+  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v43';"));
   assert.ok(swJs.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swJs.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
   assert.ok(swJs.includes("'./pauline-gemini-stream.js'"));
@@ -1287,7 +1287,7 @@ test('13. Annulation (AbortController / barge-in / raccrochage) pendant le flux 
   assert.equal(tr.sse.sseErrorCode, 'STREAM_CANCELLED');
 });
 
-test('14. Aucun appel Piper ni changement phase speaking ni activeSpokenText avant T4', async () => {
+test('14. Aucun audio ni changement phase speaking avant T4 (seule la préparation spéculative isolée seg0 runId < 0 est autorisée)', async () => {
   let releaseFinalChunk = null;
   const finalChunkGate = new Promise((resolve) => {
     releaseFinalChunk = resolve;
@@ -1306,9 +1306,18 @@ test('14. Aucun appel Piper ni changement phase speaking ni activeSpokenText ava
   await h.triggerVoiceUserUtterance('Qu’est-ce que tu as préparé ?');
   await h.flushMicrotasks(15);
 
-  // Flux SSE en cours (T4 non atteint) : Pauline réfléchit encore, zéro appel Piper !
+  // Flux SSE en cours (T4 non atteint) : Pauline réfléchit encore, zéro lecture audio et zéro run normal Piper (>= 0) !
   assert.equal(h.PaulineVoiceMode.getState().phase, 'thinking');
-  assert.equal(h.piperCallEvents.length, 0, 'Aucun phonemizeBatch/ONNX avant T4');
+  assert.equal(
+    h.piperCallEvents.filter((ev) => ev.payload && ev.payload.runId >= 0).length,
+    0,
+    'Aucun run normal Piper (>= 0) avant T4'
+  );
+  const preT4SpecCalls = h.piperCallEvents.filter((ev) => ev.payload && ev.payload.runId < 0);
+  assert.ok(preT4SpecCalls.length >= 1, 'La spéculation seg0 isolée (runId < 0) prépare uniquement seg0');
+  const preT4Phon = preT4SpecCalls.filter((ev) => ev.type === 'phonemizeBatch');
+  assert.equal(preT4Phon.length, 1);
+  assert.equal(preT4Phon[0].payload.chunks.length, 1);
   assert.equal(h.audioScheduleEvents.length, 0, 'Aucun AudioContext avant T4');
   assert.equal(h.getTraces()[0].milestones.t4PerfMs, null);
 
@@ -1324,7 +1333,12 @@ test('14. Aucun appel Piper ni changement phase speaking ni activeSpokenText ava
     `T5a (${trace.milestones.t5aPerfMs}) doit impérativement être >= T4 (${trace.milestones.t4PerfMs})`
   );
   assert.ok(h.piperCallEvents.length > 0);
-  assert.ok(h.piperCallEvents.every((ev) => ev.atMs >= trace.milestones.t4PerfMs));
+  assert.ok(
+    h.piperCallEvents
+      .filter((ev) => ev.payload && ev.payload.runId >= 0)
+      .every((ev) => ev.atMs >= trace.milestones.t4PerfMs)
+  );
+  assert.ok(h.audioScheduleEvents.length > 0);
 });
 
 test('15. Format final {reply, emotion} inchangé et mesures SSE complètes en RAM uniquement', async () => {
