@@ -882,7 +882,7 @@ test('01. index.html charge pauline-gemini-stream.js avant app.js et sw.js préc
   assert.ok(streamPos > 0, 'pauline-gemini-stream.js doit être chargé dans index.html');
   assert.ok(appPos > streamPos, 'pauline-gemini-stream.js doit être chargé avant app.js');
 
-  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v43';"));
+  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v44';"));
   assert.ok(swJs.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swJs.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
   assert.ok(swJs.includes("'./pauline-gemini-stream.js'"));
@@ -1380,20 +1380,41 @@ test('15. Format final {reply, emotion} inchangé et mesures SSE complètes en R
   assert.equal(/pauline-pwa-v\d+/i.test(report), false, 'Aucun nom de cache SW inventé dans le rapport');
 });
 
-test('16. JSON invalide reçu dans SSE : erreur contrôlée sans retour de JSON brut', async () => {
+test('16. JSON invalide reçu dans SSE : 1 retry REST max puis erreur contrôlée sans retour de JSON brut', async () => {
   const h = createPhase7bHarness({
-    onChatFetch: () =>
-      makeControlledSseResponse([
-        sseTextChunk('{"emotion":"joie","reply":"Bonjour",}'),
-        sseStopChunk(),
-      ]),
+    onChatFetch: ({ url }) => {
+      if (url.includes(':streamGenerateContent?alt=sse')) {
+        return makeControlledSseResponse([
+          sseTextChunk('{"emotion":"joie","reply":"Bonjour",}'),
+          sseStopChunk(),
+        ]);
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          candidates: [
+            {
+              content: { parts: [{ text: '{"emotion":"joie","reply":"Bonjour",}' }] },
+              finishReason: 'STOP',
+            },
+          ],
+        }),
+      };
+    },
   });
 
-  await assert.rejects(
-    () => h.callProcessTurn('Test invalide', { voiceMode: true }),
-    /JSON|Clé JSON/i
+  const turnP = h.callProcessTurn('Test invalide', { voiceMode: true });
+  const rejectP = assert.rejects(
+    () => turnP,
+    /JSON|Clé JSON|invalide/i
   );
+  await h.advanceTime(1500);
+  await rejectP;
+  assert.equal(h.fetchRequests.length, 2);
   assert.equal(h.getTraces()[0].sse.sseErrorCode, 'INVALID_JSON');
+  assert.equal(h.getTraces()[0].sse.retryCount, 1);
+  assert.equal(h.getTraces()[0].sse.retryTransport, 'rest');
   assert.equal(h.piperCallEvents.length, 0);
 });
 

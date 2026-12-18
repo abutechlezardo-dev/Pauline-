@@ -1426,7 +1426,7 @@ test('12. Aucun retry si > 15s écoulés depuis T2b ou si timeout global 30s att
   assert.equal(hTimeout.getTraces()[0].sse.retryCount, 0);
 });
 
-test('13. Erreurs définitives (400, 401, 403, SAFETY, MAX_TOKENS, INVALID_JSON) -> 0 retry (1 seule requête)', async () => {
+test('13. Erreurs définitives (400, 401, 403, SAFETY, MAX_TOKENS, EMPTY_REPLY) -> 0 retry (1 seule requête)', async () => {
   const httpDef = [400, 401, 403];
   for (const status of httpDef) {
     const h = createHarness({
@@ -1443,7 +1443,7 @@ test('13. Erreurs définitives (400, 401, 403, SAFETY, MAX_TOKENS, INVALID_JSON)
       sseTextChunk('{"emotion":"joie","reply":"Coupé'),
       sseData({ candidates: [{ content: { parts: [{}] }, finishReason: 'MAX_TOKENS' }] }),
     ],
-    [sseTextChunk('pas un json valide'), sseStopChunk()],
+    [sseTextChunk('{"emotion":"joie","reply":"   "}'), sseStopChunk()],
   ];
   for (const chunks of sseDef) {
     const h = createHarness({ onChatFetch: () => makeControlledSseResponse(chunks) });
@@ -1483,18 +1483,18 @@ test('14. Formatage rapport diagnostic RETRY sans texte brut ni fuite mémoire',
   assertNoSensitiveLeak(h, ['Fragment confidentiel', 'Réponse finale très claire', 'Secret 503 diagnostic text']);
 });
 
-test('15. Phase 7C-2E : Cache sw.js v43 (vendor/pocket conservés) + APP_BUILD_ID p7c3a-app-20261216 dans le diagnostic T0-T8', async () => {
+test('15. Phase 7C-4 : Cache sw.js v44 (vendor/pocket conservés) + APP_BUILD_ID p7c4-app-20261217 dans le diagnostic T0-T8', async () => {
   const swJs = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v43';"));
+  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v44';"));
   assert.ok(swJs.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swJs.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
 
   const h = createHarness();
   await h.openCallAndReachListening();
   await h.triggerVoiceUserUtterance('Vérif build.', 2000);
-  assert.equal(h.getBuildId(), 'p7c3a-app-20261216');
+  assert.equal(h.getBuildId(), 'p7c4-app-20261217');
   const report = h.getVoiceDelayReport();
-  assert.ok(report.includes('app=p7c3a-app-20261216'));
+  assert.ok(report.includes('app=p7c4-app-20261217'));
 });
 
 test('16. Phase 7C-2E : Tour vocal HTTP 503 avec corps non JSON -> retry SSE -> succès', async () => {

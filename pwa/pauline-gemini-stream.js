@@ -77,6 +77,7 @@
   const PHASE4_SHORT_OPENER_MAX_CHARS = 26;
   const EARLY_FIRST_PHRASE_MIN_CHARS = 30;
   const EARLY_FIRST_PHRASE_MIN_WORDS = 4;
+  const SHORT_PREAMBLE_MAX_CHARS = 32;
 
   const NON_BREAKING_ABBREVIATIONS = new Set([
     'm',
@@ -716,6 +717,22 @@
     return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
   }
 
+  function isToleratedOuterWhitespace(ch) {
+    if (isJsonWhitespace(ch)) return true;
+    const code = ch.charCodeAt(0);
+    return (
+      code === 0xfeff ||
+      code === 0x00a0 ||
+      code === 0x1680 ||
+      (code >= 0x2000 && code <= 0x200a) ||
+      code === 0x2028 ||
+      code === 0x2029 ||
+      code === 0x202f ||
+      code === 0x205f ||
+      code === 0x3000
+    );
+  }
+
   function isHexDigit(ch) {
     const code = ch.charCodeAt(0);
     return (
@@ -727,11 +744,19 @@
 
   function createIncrementalJsonReplyParser() {
     let rawBuffer = '';
+    let jsonBuffer = '';
     let state = 'ROOT_WAIT_OPEN';
     let invalidReason = null;
     let finished = false;
     let jsonValid = false;
     let parsedObject = null;
+    let rootOpened = false;
+    let rootClosed = false;
+    let hasOpenMarkdownFence = false;
+    let openFenceTicks = 0;
+    let openFenceLang = '';
+    let closeFenceTicks = 0;
+    let preambleBuffer = '';
 
     // Contexte clé / valeur au niveau racine
     let currentKey = '';
@@ -935,6 +960,11 @@
       }
     }
 
+    function enterRootObjectOpen() {
+      rootOpened = true;
+      state = 'OBJ_EXPECT_KEY_OR_END';
+    }
+
     function stepChar(ch) {
       if (state === 'INVALID') return;
 
@@ -958,21 +988,145 @@
         return;
       }
 
+      if (state === 'ROOT_WAIT_OPEN') {
+        if (isToleratedOuterWhitespace(ch)) {
+          return;
+        }
+        if (ch === '{') {
+          enterRootObjectOpen();
+        } else if (ch === '[') {
+          fail('Un tableau JSON n\'est pas accepté : un objet JSON commençant par "{" est attendu.');
+        } else if (ch === '"') {
+          fail('Une chaîne JSON doublement encodée n\'est pas acceptée : un objet JSON commençant par "{" est attendu.');
+        } else if (ch === '`') {
+          openFenceTicks = 1;
+          openFenceLang = '';
+          state = 'OPEN_FENCE_TICKS';
+        } else {
+          preambleBuffer = ch;
+          if (preambleBuffer.length > SHORT_PREAMBLE_MAX_CHARS) {
+            fail('Le flux JSON doit commencer par "{".');
+            return;
+          }
+          state = 'SHORT_PREAMBLE';
+        }
+        return;
+      }
+
+      if (state === 'OPEN_FENCE_TICKS') {
+        if (ch === '`') {
+          openFenceTicks += 1;
+          if (openFenceTicks === 3) {
+            hasOpenMarkdownFence = true;
+            state = 'OPEN_FENCE_LANG';
+          }
+        } else {
+          fail('Clôture Markdown initiale invalide avant "{".');
+        }
+        return;
+      }
+
+      if (state === 'OPEN_FENCE_LANG') {
+        if (ch === '{') {
+          const langLower = openFenceLang.toLowerCase();
+          if (langLower === '' || langLower === 'json') {
+            enterRootObjectOpen();
+          } else {
+            fail('Clôture Markdown initiale invalide avant "{".');
+          }
+          return;
+        }
+        if (isToleratedOuterWhitespace(ch)) {
+          const langLower = openFenceLang.toLowerCase();
+          if (langLower === '' || langLower === 'json') {
+            state = 'AFTER_OPEN_FENCE_WS';
+          } else {
+            fail('Clôture Markdown initiale invalide avant "{".');
+          }
+          return;
+        }
+        openFenceLang += ch;
+        if (openFenceLang.length > 4 || !'json'.startsWith(openFenceLang.toLowerCase())) {
+          fail('Clôture Markdown initiale invalide avant "{".');
+        }
+        return;
+      }
+
+      if (state === 'AFTER_OPEN_FENCE_WS') {
+        if (isToleratedOuterWhitespace(ch)) {
+          return;
+        }
+        if (ch === '{') {
+          enterRootObjectOpen();
+        } else if (ch === '[') {
+          fail('Un tableau JSON n\'est pas accepté : un objet JSON commençant par "{" est attendu.');
+        } else if (ch === '"') {
+          fail('Une chaîne JSON doublement encodée n\'est pas acceptée : un objet JSON commençant par "{" est attendu.');
+        } else {
+          fail('Le flux JSON doit commencer par "{".');
+        }
+        return;
+      }
+
+      if (state === 'SHORT_PREAMBLE') {
+        if (ch === '{') {
+          enterRootObjectOpen();
+          return;
+        }
+        if (ch === '[' || ch === '"' || ch === '`') {
+          fail('Le flux JSON doit commencer par "{".');
+          return;
+        }
+        preambleBuffer += ch;
+        if (preambleBuffer.length > SHORT_PREAMBLE_MAX_CHARS) {
+          fail('Le flux JSON doit commencer par "{".');
+        }
+        return;
+      }
+
+      if (state === 'ROOT_DONE') {
+        if (isToleratedOuterWhitespace(ch)) {
+          return;
+        }
+        if (ch === '`' && hasOpenMarkdownFence) {
+          closeFenceTicks = 1;
+          state = 'CLOSE_FENCE_TICKS';
+          return;
+        }
+        fail('Contenu inattendu après la fermeture du JSON racine.');
+        return;
+      }
+
+      if (state === 'CLOSE_FENCE_TICKS') {
+        if (ch === '`') {
+          closeFenceTicks += 1;
+          if (closeFenceTicks === 3) {
+            state = 'AFTER_CLOSE_FENCE';
+          } else if (closeFenceTicks > 3) {
+            fail('Contenu inattendu après la fermeture du JSON racine.');
+          }
+          return;
+        }
+        fail('Contenu inattendu après la fermeture du JSON racine.');
+        return;
+      }
+
+      if (state === 'AFTER_CLOSE_FENCE') {
+        if (isToleratedOuterWhitespace(ch)) {
+          return;
+        }
+        fail('Contenu inattendu après la fermeture du JSON racine.');
+        return;
+      }
+
       if (isJsonWhitespace(ch)) {
         return;
       }
 
       switch (state) {
-        case 'ROOT_WAIT_OPEN':
-          if (ch === '{') {
-            state = 'OBJ_EXPECT_KEY_OR_END';
-          } else {
-            fail('Le flux JSON doit commencer par "{".');
-          }
-          return;
-
         case 'OBJ_EXPECT_KEY_OR_END':
           if (ch === '}') {
+            rootClosed = true;
             state = 'ROOT_DONE';
           } else if (ch === '"') {
             beginString('KEY', 'OBJ_AFTER_KEY');
@@ -1026,14 +1180,11 @@
           if (ch === ',') {
             state = 'OBJ_EXPECT_KEY';
           } else if (ch === '}') {
+            rootClosed = true;
             state = 'ROOT_DONE';
           } else {
             fail('"," ou "}" attendu après une valeur JSON.');
           }
-          return;
-
-        case 'ROOT_DONE':
-          fail('Contenu inattendu après la fermeture du JSON racine.');
           return;
 
         default:
@@ -1050,7 +1201,16 @@
       rawBuffer += str;
       for (let i = 0; i < str.length; i += 1) {
         if (state === 'INVALID') break;
-        stepChar(str[i]);
+        const ch = str[i];
+        const wasInRootJson = rootOpened && !rootClosed;
+        stepChar(ch);
+        if (state !== 'INVALID') {
+          if (!wasInRootJson && rootOpened && !rootClosed) {
+            jsonBuffer += ch;
+          } else if (wasInRootJson) {
+            jsonBuffer += ch;
+          }
+        }
       }
       return getState();
     }
@@ -1064,13 +1224,28 @@
         return getState();
       }
 
-      if (state !== 'ROOT_DONE') {
+      if (!rootOpened) {
+        fail('Le flux JSON doit commencer par "{".');
+        return getState();
+      }
+
+      if (!rootClosed) {
         fail('JSON tronqué ou incomplet en fin de flux.');
         return getState();
       }
 
+      if (state === 'CLOSE_FENCE_TICKS') {
+        fail('Clôture Markdown finale invalide après le JSON.');
+        return getState();
+      }
+
+      if (state !== 'ROOT_DONE' && state !== 'AFTER_CLOSE_FENCE') {
+        fail('Contenu inattendu après la fermeture du JSON racine.');
+        return getState();
+      }
+
       try {
-        const parsed = JSON.parse(rawBuffer);
+        const parsed = JSON.parse(jsonBuffer);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
           fail('Le JSON final doit être un objet.');
           return getState();
@@ -1105,7 +1280,7 @@
     }
 
     function getState() {
-      const jsonComplete = state === 'ROOT_DONE';
+      const jsonComplete = rootClosed && state !== 'INVALID' && state !== 'CLOSE_FENCE_TICKS';
       const jsonInvalid = state === 'INVALID';
       return {
         rawLength: rawBuffer.length,
@@ -1121,6 +1296,7 @@
         jsonValid,
         jsonInvalid,
         error: invalidReason,
+        jsonText: jsonValid ? jsonBuffer : null,
         parsedObject,
       };
     }
@@ -1129,6 +1305,65 @@
       push,
       finish,
       getState,
+    };
+  }
+
+  function parseStrictGeminiJsonReply(rawText) {
+    const raw = rawText === null || rawText === undefined ? '' : String(rawText);
+    if (!raw.trim()) {
+      return {
+        ok: false,
+        errorCode: 'EMPTY_REPLY',
+        error: "Pauline n'a pas pu formuler de réponse pour le moment.",
+        reply: '',
+        emotion: 'neutre',
+        emotionRaw: null,
+        emotionValid: false,
+        jsonText: null,
+        parsedObject: null,
+      };
+    }
+    const parser = createIncrementalJsonReplyParser();
+    parser.push(raw);
+    const st = parser.finish();
+    if (st.jsonInvalid || !st.jsonValid) {
+      const isTrunc = Boolean(st.error && /tronqué|incomplet/i.test(st.error));
+      return {
+        ok: false,
+        errorCode: isTrunc ? 'TRUNCATED_JSON' : 'INVALID_JSON',
+        error: st.error || 'Réponse Gemini REST JSON invalide ou incomplète.',
+        reply: '',
+        emotion: 'neutre',
+        emotionRaw: st.emotionRaw,
+        emotionValid: false,
+        jsonText: null,
+        parsedObject: null,
+      };
+    }
+    const cleanReply = String(st.replyDecodedBuffer || '').trim();
+    if (!cleanReply) {
+      return {
+        ok: false,
+        errorCode: 'EMPTY_REPLY',
+        error: "Pauline n'a pas pu formuler de réponse pour le moment.",
+        reply: '',
+        emotion: st.emotionValue || 'neutre',
+        emotionRaw: st.emotionRaw,
+        emotionValid: st.emotionValid,
+        jsonText: st.jsonText,
+        parsedObject: st.parsedObject,
+      };
+    }
+    return {
+      ok: true,
+      errorCode: null,
+      error: null,
+      reply: cleanReply,
+      emotion: st.emotionValue || 'neutre',
+      emotionRaw: st.emotionRaw,
+      emotionValid: st.emotionValid,
+      jsonText: st.jsonText,
+      parsedObject: st.parsedObject,
     };
   }
 
@@ -1570,6 +1805,13 @@
         return getState();
       }
 
+      if (!String(jState.replyDecodedBuffer || '').trim()) {
+        setError(
+          createStreamError('EMPTY_REPLY', "Pauline n'a pas pu formuler de réponse pour le moment.")
+        );
+        return getState();
+      }
+
       succeeded = true;
       evaluateProgress();
 
@@ -1815,6 +2057,7 @@
     PHASE4_SHORT_OPENER_MAX_CHARS,
     EARLY_FIRST_PHRASE_MIN_CHARS,
     EARLY_FIRST_PHRASE_MIN_WORDS,
+    SHORT_PREAMBLE_MAX_CHARS,
     normalizeEmotion,
     parseGeminiDurationMs,
     parseRetryAfterHeaderMs,
@@ -1822,6 +2065,7 @@
     createSseEventParser,
     extractGeminiSsePayload,
     createIncrementalJsonReplyParser,
+    parseStrictGeminiJsonReply,
     findFirstCompleteSentence,
     createGeminiStreamSession,
   };

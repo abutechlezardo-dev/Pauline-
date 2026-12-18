@@ -2942,7 +2942,7 @@
     renderPiperDiagUI();
   }
 
-  const APP_BUILD_ID = 'p7c3a-app-20261216';
+  const APP_BUILD_ID = 'p7c4-app-20261217';
   const VOICE_DELAY_TRACE_MAX = 5;
   const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
@@ -7026,7 +7026,8 @@
       code === 'GEMINI_FINISH_REASON' ||
       code === 'MISSING_FINISH_REASON' ||
       code === 'INVALID_JSON' ||
-      code === 'EMPTY_REPLY'
+      code === 'EMPTY_REPLY' ||
+      (code === 'TRUNCATED_JSON' && err && err.errorCode === 'TRUNCATED_JSON')
     ) {
       return err || new Error('Réponse Gemini invalide.');
     }
@@ -7037,9 +7038,11 @@
       code === 'STREAM_PREMATURE_CLOSE' ||
       code === 'NETWORK_ERROR'
     ) {
-      return new Error(
+      const netErr = new Error(
         'Problème réseau temporaire avec Gemini après deux tentatives. Réessaie dans un instant.'
       );
+      netErr.errorCode = code;
+      return netErr;
     }
     const m2 = (attempt2Failure && attempt2Failure.meta) || {};
     const m1 = (attempt1Failure && attempt1Failure.meta) || {};
@@ -7223,7 +7226,9 @@
           textParts.push(p.text);
         }
       }
-      const text = textParts.join('').trim();
+      const rawText = textParts.join('');
+      const text = rawText.trim();
+      let validatedStrictJsonText = null;
       const { safetyMeta, usageMetadata } = collectRestSafetyAndUsage(
         data,
         candidate,
@@ -7270,30 +7275,57 @@
           emptyErr.thoughtPartsIgnored = thoughtPartsIgnored;
           throw emptyErr;
         }
-        let parsedObj = null;
-        try {
-          parsedObj = JSON.parse(text);
-        } catch {
-          parsedObj = null;
-        }
-        const hasValidJsonObj = Boolean(
-          parsedObj &&
-            typeof parsedObj === 'object' &&
-            !Array.isArray(parsedObj) &&
-            (typeof parsedObj.reply === 'string' ||
-              typeof parsedObj.text === 'string' ||
-              typeof parsedObj.message === 'string' ||
-              typeof parsedObj.reponse === 'string')
-        );
-        if (!hasValidJsonObj) {
-          const jsonErr = new Error('Réponse Gemini REST JSON invalide ou incomplète.');
-          jsonErr.errorCode = 'INVALID_JSON';
-          jsonErr.httpStatus = typeof response.status === 'number' ? response.status : 200;
-          jsonErr.finishReason = finishReason;
-          jsonErr.safetyMeta = safetyMeta;
-          jsonErr.usageMetadata = usageMetadata;
-          jsonErr.thoughtPartsIgnored = thoughtPartsIgnored;
-          throw jsonErr;
+        const streamApiForRest = window.PaulineGeminiStream;
+        if (streamApiForRest && typeof streamApiForRest.parseStrictGeminiJsonReply === 'function') {
+          const strictRes = streamApiForRest.parseStrictGeminiJsonReply(rawText);
+          if (!strictRes.ok) {
+            const strictMsg =
+              strictRes.errorCode === 'TRUNCATED_JSON'
+                ? 'Réponse Gemini REST JSON invalide ou tronquée.'
+                : strictRes.error || 'Réponse Gemini REST JSON invalide ou incomplète.';
+            const strictErr = new Error(strictMsg);
+            strictErr.errorCode = strictRes.errorCode || 'INVALID_JSON';
+            strictErr.httpStatus = typeof response.status === 'number' ? response.status : 200;
+            strictErr.finishReason = finishReason;
+            strictErr.safetyMeta = safetyMeta;
+            strictErr.usageMetadata = usageMetadata;
+            strictErr.thoughtPartsIgnored = thoughtPartsIgnored;
+            throw strictErr;
+          }
+          validatedStrictJsonText = strictRes.jsonText;
+        } else {
+          let parsedObj = null;
+          try {
+            parsedObj = JSON.parse(text);
+          } catch {
+            parsedObj = null;
+          }
+          const hasReplyField = Boolean(
+            parsedObj &&
+              typeof parsedObj === 'object' &&
+              !Array.isArray(parsedObj) &&
+              typeof parsedObj.reply === 'string'
+          );
+          if (!hasReplyField) {
+            const jsonErr = new Error('Réponse Gemini REST JSON invalide ou incomplète.');
+            jsonErr.errorCode = 'INVALID_JSON';
+            jsonErr.httpStatus = typeof response.status === 'number' ? response.status : 200;
+            jsonErr.finishReason = finishReason;
+            jsonErr.safetyMeta = safetyMeta;
+            jsonErr.usageMetadata = usageMetadata;
+            jsonErr.thoughtPartsIgnored = thoughtPartsIgnored;
+            throw jsonErr;
+          }
+          if (!parsedObj.reply.trim()) {
+            const emptyReplyErr = new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
+            emptyReplyErr.errorCode = 'EMPTY_REPLY';
+            emptyReplyErr.httpStatus = typeof response.status === 'number' ? response.status : 200;
+            emptyReplyErr.finishReason = finishReason;
+            emptyReplyErr.safetyMeta = safetyMeta;
+            emptyReplyErr.usageMetadata = usageMetadata;
+            emptyReplyErr.thoughtPartsIgnored = thoughtPartsIgnored;
+            throw emptyReplyErr;
+          }
         }
       } else if (!text) {
         const nonStrictReason = blockReason || finishReason;
@@ -7316,7 +7348,7 @@
         });
       }
 
-      return text;
+      return validatedStrictJsonText !== null ? validatedStrictJsonText : text;
     } catch (err) {
       if (timedOut && (!externalSignal || !externalSignal.aborted)) {
         const timeoutErr = new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
@@ -7930,10 +7962,15 @@
           } else {
             errObj = new Error("Pauline n'a pas pu formuler de réponse pour le moment.");
           }
+          const resolvedSseErrorCode =
+            finalState.errorCode ||
+            (!cleanReply && finalState.jsonValid && finalState.finishReason === 'STOP'
+              ? 'EMPTY_REPLY'
+              : 'INVALID_JSON');
           return {
             outcome: 'error',
             afterStreamStart: true,
-            code: finalState.errorCode || 'INVALID_JSON',
+            code: resolvedSseErrorCode,
             err: errObj,
             meta: {
               httpStatus:
@@ -8116,7 +8153,12 @@
       if (!failure || failure.outcome !== 'error') {
         return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
       }
-      if (attemptsUsed >= GEMINI_MAX_ATTEMPTS || externalAborted || timedOut) {
+      if (
+        attemptsUsed >= GEMINI_MAX_ATTEMPTS ||
+        externalAborted ||
+        (externalSignal && externalSignal.aborted) ||
+        timedOut
+      ) {
         return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
       }
       const nowMs = getHighResNowMs();
@@ -8128,6 +8170,7 @@
 
       const code = failure.code || null;
       const meta = failure.meta || {};
+      const diag = failure.diag || {};
       const httpStatus = typeof meta.httpStatus === 'number' ? meta.httpStatus : null;
       const apiStatus = typeof meta.apiStatus === 'string' ? meta.apiStatus : null;
       const apiCode = meta.apiCode;
@@ -8138,24 +8181,43 @@
         code === 'SSE_TIMEOUT' ||
         code === 'GEMINI_BLOCKED' ||
         code === 'GEMINI_FINISH_REASON' ||
-        code === 'INVALID_JSON' ||
+        code === 'EMPTY_REPLY' ||
         code === 'SSE_JSON_PARSE_ERROR' ||
         code === 'SSE_INVALID_PAYLOAD' ||
         code === 'SSE_DECODE_ERROR' ||
         code === 'SSE_FLUSH_ERROR' ||
         code === 'MISSING_FINISH_REASON' ||
         code === 'STREAM_UNSUPPORTED' ||
-        httpStatus === 400 ||
-        httpStatus === 401 ||
-        httpStatus === 403 ||
-        httpStatus === 404 ||
-        httpStatus === 405 ||
+        diag.safetyBlocked ||
+        (diag.finishReason && diag.finishReason !== 'STOP') ||
+        (httpStatus !== null && httpStatus >= 400 && httpStatus < 500 && httpStatus !== 429) ||
         httpStatus === 501 ||
         apiStatus === 'INVALID_ARGUMENT' ||
         apiStatus === 'UNAUTHENTICATED' ||
         apiStatus === 'PERMISSION_DENIED'
       ) {
         return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+      }
+
+      if (meta.isDailyQuota) {
+        return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+      }
+
+      if (code === 'INVALID_JSON') {
+        if (attemptsUsed !== 1 || retryCount > 0) {
+          return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+        }
+        const jitter = Math.floor(Math.random() * (GEMINI_RETRY_MAX_JITTER_MS + 1));
+        const waitMs = GEMINI_RETRY_BASE_DELAY_MS + jitter;
+        if (waitMs >= globalRemainingMs) {
+          return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+        }
+        return {
+          shouldRetry: true,
+          transport: 'rest',
+          waitMs,
+          reasonCode: 'INVALID_JSON',
+        };
       }
 
       const targetTransport = failure.afterStreamStart ? 'rest' : 'sse';
