@@ -918,13 +918,30 @@ body {
   color: var(--text-muted);
 }
 
-.notif-section {
+.notif-section,
+.backup-section {
   margin-top: 4px;
   padding-top: 12px;
   border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.field-hint.success {
+  color: #9ae6b4;
+  font-weight: 500;
+}
+
+.sr-only-file-input {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0.001;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 .voices-section {

@@ -914,14 +914,14 @@ function makeExactUnitPrebufferCase(targetDeficitMs) {
   };
 }
 
-test('1. Build ID p7c4-app-20261217, CACHE_NAME v44, constantes prébuffer et décisions unitaires (420, 650, 950, <= 0)', async () => {
+test('1. Build ID p8a1-app-20261218, CACHE_NAME v46, constantes prébuffer et décisions unitaires (420, 650, 950, <= 0)', async () => {
   const swCode = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swCode.includes("const CACHE_NAME = 'pauline-pwa-v44';"), 'sw.js doit utiliser pauline-pwa-v44');
+  assert.ok(swCode.includes("const CACHE_NAME = 'pauline-pwa-v46';"), 'sw.js doit utiliser pauline-pwa-v46');
 
   const h = createPhase7c1Harness();
   try {
     await waitUntil(() => h.getStatePiper().status === 'ready');
-    assert.equal(h.getBuildId(), 'p7c4-app-20261217');
+    assert.equal(h.getBuildId(), 'p8a1-app-20261218');
     assert.equal(h.getConstants().maxWaitMs, 800);
     assert.equal(h.getConstants().maxChunks, 2);
 

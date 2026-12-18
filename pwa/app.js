@@ -12,6 +12,14 @@
     settings: 'pauline_pwa_settings_v1',
   };
 
+  const RESERVED_CAPSULE_KEYS =
+    window.PaulineBackup && window.PaulineBackup.RESERVED_CAPSULE_KEYS
+      ? window.PaulineBackup.RESERVED_CAPSULE_KEYS
+      : {
+          memoryCapsules: 'pauline_pwa_memory_capsules_v1',
+          messageCapsules: 'pauline_pwa_message_capsules_v1',
+        };
+
   const DEFAULT_SETTINGS = {
     userName: '',
     apiKey: '',
@@ -23,6 +31,7 @@
     piperReadyHint: false,
     browserVoiceExplicit: false,
     piperNeedsVerification: false,
+    compactionEnabled: false,
   };
 
   const OBSOLETE_MODELS = new Set(['gemini-2.5-flash-lite']);
@@ -227,6 +236,7 @@
     isSending: false,
     isFlushingPending: false,
     chatRenderPendingAfterVoiceCall: false,
+    lastStorageError: null,
     activeTurnId: 0,
     pendingExtractionPromise: null,
     pendingWeatherRefreshPromise: null,
@@ -394,6 +404,13 @@
     notifTestBtn: document.getElementById('notif-test-btn'),
     lifeResetAvailabilityBtn: document.getElementById('life-reset-availability-btn'),
     notifHintText: document.getElementById('notif-hint-text'),
+    backupExportBtn: document.getElementById('backup-export-btn'),
+    backupImportBtn: document.getElementById('backup-import-btn'),
+    backupImportFile: document.getElementById('backup-import-file'),
+    backupStatusHint: document.getElementById('backup-status-hint'),
+    memoriesStorageWarning: document.getElementById('memories-storage-warning'),
+    memoriesStorageWarningText: document.getElementById('memories-storage-warning-text'),
+    memoriesOpenBackupBtn: document.getElementById('memories-open-backup-btn'),
     voicesCount: document.getElementById('voices-count'),
     voicesListBox: document.getElementById('voices-list-box'),
     refreshVoicesBtn: document.getElementById('refresh-voices-btn'),
@@ -403,9 +420,43 @@
     memoryForm: document.getElementById('memory-form'),
     memoryTitleInput: document.getElementById('memory-title-input'),
     memoryDetailInput: document.getElementById('memory-detail-input'),
+    memoryFormError: document.getElementById('memory-form-error'),
     installGuideModal: document.getElementById('install-guide-modal'),
     installGuideText: document.getElementById('install-guide-text'),
   };
+
+  function isQuotaExceededStorageError(err) {
+    if (window.PaulineBackup && typeof window.PaulineBackup.isQuotaExceededError === 'function') {
+      return window.PaulineBackup.isQuotaExceededError(err);
+    }
+    if (!err || typeof err !== 'object') return false;
+    if (err.name === 'QuotaExceededError' || err.name === 'NS_ERROR_DOM_QUOTA_REACHED') return true;
+    if (err.code === 22 || err.code === 1014) return true;
+    return /quota/i.test(String(err.message || ''));
+  }
+
+  function setBackupStatusHint(message, tone = 'neutral') {
+    if (!els.backupStatusHint) return;
+    els.backupStatusHint.textContent = message ? String(message) : '';
+    els.backupStatusHint.classList.remove('error', 'success');
+    if (tone === 'error') {
+      els.backupStatusHint.classList.add('error');
+    } else if (tone === 'success') {
+      els.backupStatusHint.classList.add('success');
+    }
+  }
+
+  function showMemoriesStorageWarning(message) {
+    if (!els.memoriesStorageWarning || !els.memoriesStorageWarningText) return;
+    els.memoriesStorageWarningText.textContent = message;
+    els.memoriesStorageWarning.classList.remove('hidden');
+  }
+
+  function hideMemoriesStorageWarning() {
+    if (!els.memoriesStorageWarning || !els.memoriesStorageWarningText) return;
+    els.memoriesStorageWarning.classList.add('hidden');
+    els.memoriesStorageWarningText.textContent = '';
+  }
 
   function loadJson(key, fallback) {
     try {
@@ -416,11 +467,47 @@
     }
   }
 
-  function saveJson(key, value) {
+  function setMemoryFormError(message) {
+    if (!els.memoryFormError) return;
+    if (message) {
+      els.memoryFormError.textContent = String(message);
+      els.memoryFormError.classList.remove('hidden');
+    } else {
+      els.memoryFormError.textContent = '';
+      els.memoryFormError.classList.add('hidden');
+    }
+  }
+
+  function saveJson(key, value, options = {}) {
     try {
-      localStorage.setItem(key, JSON.stringify(value));
+      const serialized = JSON.stringify(value);
+      localStorage.setItem(key, serialized);
+      return true;
     } catch (e) {
       console.warn('Impossible de sauvegarder localement :', e);
+      const isQuota = isQuotaExceededStorageError(e);
+      const warningMsg = isQuota
+        ? 'Espace de stockage local saturé : impossible de sauvegarder ces données. Ouvre Paramètres → « Sauvegarder mes données » pour exporter une copie JSON sans rien perdre.'
+        : 'Impossible de sauvegarder localement sur cet appareil. Pense à exporter une sauvegarde dans Paramètres.';
+      state.lastStorageError = {
+        at: Date.now(),
+        failedKey: key,
+        isQuota,
+        secondary: Boolean(options && options.secondary),
+        message: e && e.message ? String(e.message) : warningMsg,
+      };
+      if (!options || options.silent !== true) {
+        if (options && options.secondary === true) {
+          // Données secondaires (météo, stats d'usage) : signalement discret sans bannière intrusive répétée
+          showMemoriesStorageWarning(warningMsg);
+          setBackupStatusHint(warningMsg, 'error');
+        } else {
+          showError(warningMsg);
+          showMemoriesStorageWarning(warningMsg);
+          setBackupStatusHint(warningMsg, 'error');
+        }
+      }
+      return false;
     }
   }
 
@@ -750,7 +837,7 @@
     }
   }
 
-  function normalizeStoredMessages() {
+  function normalizeStoredMessages(options = {}) {
     if (!Array.isArray(state.messages)) {
       state.messages = [];
       return;
@@ -785,7 +872,7 @@
         }
         return msg;
       });
-    if (changed) {
+    if (changed && (!options || options.skipPersist !== true)) {
       saveJson(STORAGE_KEYS.messages, state.messages);
     }
   }
@@ -1027,8 +1114,13 @@
       delBtn.className = 'ghost-btn';
       delBtn.textContent = 'Supprimer';
       delBtn.addEventListener('click', () => {
-        state.memories = state.memories.filter((item) => item.id !== mem.id);
-        saveJson(STORAGE_KEYS.memories, state.memories);
+        const nextMemories = state.memories.filter((item) => item.id !== mem.id);
+        const savedOk = saveJson(STORAGE_KEYS.memories, nextMemories);
+        if (!savedOk) {
+          // Ne pas supprimer le souvenir en mémoire si sa persistance a échoué
+          return;
+        }
+        state.memories = nextMemories;
         renderMemories();
       });
 
@@ -1043,6 +1135,7 @@
     els.memoryModalTitle.textContent = memory ? 'Modifier le souvenir' : 'Nouveau souvenir';
     els.memoryTitleInput.value = memory ? memory.title : '';
     els.memoryDetailInput.value = memory ? memory.detail : '';
+    setMemoryFormError('');
     openModal(els.memoryModal);
   }
 
@@ -2942,7 +3035,7 @@
     renderPiperDiagUI();
   }
 
-  const APP_BUILD_ID = 'p7c4-app-20261217';
+  const APP_BUILD_ID = 'p8a1-app-20261218';
   const VOICE_DELAY_TRACE_MAX = 5;
   const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
@@ -6392,7 +6485,7 @@
           nextFetchedAt >= Math.max(requestSnapshotFetchedAt, currentFetchedAt)
         ) {
           state.weather = weather;
-          saveJson(STORAGE_KEYS.weather, weather);
+          saveJson(STORAGE_KEYS.weather, weather, { secondary: true });
           if (!options.skipLifeSync) {
             syncPaulineLifeAndNotify({
               suppressNotification: Boolean(options.suppressNotification),
@@ -8619,15 +8712,17 @@
             window.PaulineContext.applyExtractionResult(parsed, state, createId, exchangeNowMs);
 
           if (addedMemories.length > 0) {
-            saveJson(STORAGE_KEYS.memories, state.memories);
+            const savedMemoriesOk = saveJson(STORAGE_KEYS.memories, state.memories);
             renderMemories();
-            showMemoryNotice(addedMemories[0].title);
+            if (savedMemoriesOk) {
+              showMemoryNotice(addedMemories[0].title);
+            }
           }
           if (eventsChanged) {
             saveJson(STORAGE_KEYS.events, state.events);
           }
           if (usageChanged) {
-            saveJson(STORAGE_KEYS.memoryUsage, state.memoryUsage);
+            saveJson(STORAGE_KEYS.memoryUsage, state.memoryUsage, { secondary: true });
           }
           if (lifeChanged) {
             saveJson(STORAGE_KEYS.life, state.paulineLife);
@@ -8673,9 +8768,11 @@
             createdAt: Date.now(),
           };
           state.memories.unshift(newMemory);
-          saveJson(STORAGE_KEYS.memories, state.memories);
+          const savedMemoriesOk = saveJson(STORAGE_KEYS.memories, state.memories);
           renderMemories();
-          showMemoryNotice(newMemory.title);
+          if (savedMemoriesOk) {
+            showMemoryNotice(newMemory.title);
+          }
         }
       } catch {
         // Ne bloque pas la discussion si l'extraction échoue
@@ -9497,6 +9594,312 @@
     }
   }
 
+  function reloadAppStateFromStorage(options = {}) {
+    const fromRestore = Boolean(options && options.fromRestore);
+    const loadedMessages = loadJson(STORAGE_KEYS.messages, []);
+    state.messages = Array.isArray(loadedMessages) ? loadedMessages : [];
+
+    const loadedMemories = loadJson(STORAGE_KEYS.memories, []);
+    state.memories = Array.isArray(loadedMemories) ? loadedMemories : [];
+
+    try {
+      const loadedEvents = loadJson(STORAGE_KEYS.events, []);
+      if (
+        window.PaulineContext &&
+        typeof window.PaulineContext.sanitizePersistedEvents === 'function'
+      ) {
+        state.events = window.PaulineContext.sanitizePersistedEvents(loadedEvents);
+      } else {
+        state.events = Array.isArray(loadedEvents) ? loadedEvents : [];
+      }
+    } catch {
+      state.events = [];
+    }
+
+    state.weather = loadJson(STORAGE_KEYS.weather, null);
+
+    const loadedUsage = loadJson(STORAGE_KEYS.memoryUsage, {});
+    state.memoryUsage =
+      loadedUsage && typeof loadedUsage === 'object' && !Array.isArray(loadedUsage)
+        ? loadedUsage
+        : {};
+
+    state.lastExchangeAt = loadJson(STORAGE_KEYS.lastExchangeAt, null);
+
+    try {
+      const loadedLife = loadJson(STORAGE_KEYS.life, null);
+      if (
+        window.PaulineLife &&
+        typeof window.PaulineLife.sanitizePersistedLifeState === 'function'
+      ) {
+        state.paulineLife = window.PaulineLife.sanitizePersistedLifeState(loadedLife);
+      } else {
+        state.paulineLife = loadedLife && typeof loadedLife === 'object' ? loadedLife : null;
+      }
+    } catch {
+      state.paulineLife =
+        window.PaulineLife && typeof window.PaulineLife.createEmptyLifeState === 'function'
+          ? window.PaulineLife.createEmptyLifeState(Date.now())
+          : null;
+    }
+
+    const loadedSettings = loadJson(STORAGE_KEYS.settings, {});
+    state.settings =
+      loadedSettings && typeof loadedSettings === 'object' && !Array.isArray(loadedSettings)
+        ? { ...DEFAULT_SETTINGS, ...loadedSettings }
+        : { ...DEFAULT_SETTINGS };
+
+    state.lastStorageError = null;
+    hideMemoriesStorageWarning();
+    hideError();
+
+    migrateSettings({ skipPersist: fromRestore });
+    normalizeStoredMessages({ skipPersist: fromRestore });
+
+    if (els.prenomInput) els.prenomInput.value = state.settings.userName || '';
+    if (els.geminiKeyInput) els.geminiKeyInput.value = state.settings.apiKey || '';
+    if (els.modelSelect) {
+      els.modelSelect.value =
+        !state.settings.model || OBSOLETE_MODELS.has(state.settings.model)
+          ? 'gemini-3.5-flash-lite'
+          : state.settings.model;
+    }
+
+    updateApiKeyBanner();
+    updateVoiceButtonUI();
+    updatePiperUI();
+    updateNotificationSettingsUI();
+    updateLifeAvailabilityUI();
+    updateStatusLine();
+    updateSendButtonState();
+    renderMessages();
+    renderMemories();
+    void refreshPiperStoredStatus({ forceReload: true });
+  }
+
+  function exportBackupToFile() {
+    if (!window.PaulineBackup) {
+      const errMsg = 'Module de sauvegarde indisponible.';
+      setBackupStatusHint(errMsg, 'error');
+      return { ok: false, error: errMsg };
+    }
+    try {
+      const nowMs = Date.now();
+      const payload = window.PaulineBackup.buildBackupPayload({
+        storage: localStorage,
+        storageKeys: STORAGE_KEYS,
+        appBuildId: APP_BUILD_ID,
+        now: nowMs,
+      });
+      const jsonText = window.PaulineBackup.serializeBackupPayload(payload);
+      const filename = window.PaulineBackup.formatBackupFilename(nowMs);
+
+      const canTriggerBrowserDownload =
+        typeof Blob !== 'undefined' &&
+        typeof URL !== 'undefined' &&
+        typeof URL.createObjectURL === 'function' &&
+        document &&
+        typeof document.createElement === 'function';
+
+      if (!canTriggerBrowserDownload) {
+        const errMsg =
+          'Le navigateur ne permet pas de lancer un téléchargement Blob local pour exporter le fichier.';
+        setBackupStatusHint(errMsg, 'error');
+        showError(errMsg);
+        return { ok: false, error: errMsg };
+      }
+
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      link.style.display = 'none';
+      if (document.body && typeof document.body.appendChild === 'function') {
+        document.body.appendChild(link);
+      }
+      if (typeof link.click !== 'function') {
+        if (document.body && typeof document.body.removeChild === 'function' && link.parentNode === document.body) {
+          document.body.removeChild(link);
+        }
+        if (typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+        const errMsg = 'Impossible de déclencher l’export du fichier dans ce navigateur.';
+        setBackupStatusHint(errMsg, 'error');
+        showError(errMsg);
+        return { ok: false, error: errMsg };
+      }
+      link.click();
+      if (document.body && typeof document.body.removeChild === 'function' && link.parentNode === document.body) {
+        document.body.removeChild(link);
+      }
+      if (typeof URL.revokeObjectURL === 'function') {
+        setTimeout(() => URL.revokeObjectURL(url), 15000);
+      }
+
+      const memCount = Array.isArray(payload.keys[STORAGE_KEYS.memories])
+        ? payload.keys[STORAGE_KEYS.memories].length
+        : 0;
+      const msgCount = Array.isArray(payload.keys[STORAGE_KEYS.messages])
+        ? payload.keys[STORAGE_KEYS.messages].length
+        : 0;
+      const corruptedList =
+        payload.corruptedKeys && typeof payload.corruptedKeys === 'object'
+          ? Object.keys(payload.corruptedKeys)
+          : [];
+
+      if (corruptedList.length > 0) {
+        const warnMsg =
+          'Sauvegarde préparée et export lancé (' +
+          filename +
+          ') — Attention : ' +
+          corruptedList.length +
+          ' clé(s) illisible(s) en JSON ont été conservées à l’état brut (' +
+          corruptedList.join(', ') +
+          '). Vérifie le dossier Téléchargements.';
+        setBackupStatusHint(warnMsg, 'error');
+        showError(warnMsg);
+      } else {
+        setBackupStatusHint(
+          'Sauvegarde préparée et export lancé : ' +
+            filename +
+            ' (' +
+            memCount +
+            ' souvenir(s), ' +
+            msgCount +
+            ' message(s)). Vérifie tes Téléchargements pour confirmer l’enregistrement sur l’appareil.',
+          'success'
+        );
+      }
+      return {
+        ok: true,
+        filename,
+        jsonText,
+        payload,
+        corruptedKeyNames: corruptedList,
+      };
+    } catch (err) {
+      const errMsg =
+        err && err.message ? err.message : 'Impossible de générer la sauvegarde JSON.';
+      setBackupStatusHint(errMsg, 'error');
+      showError(errMsg);
+      return { ok: false, error: errMsg };
+    }
+  }
+
+  function importBackupFromText(rawText, confirmFn) {
+    if (!window.PaulineBackup) {
+      const errMsg = 'Module de sauvegarde indisponible.';
+      setBackupStatusHint(errMsg, 'error');
+      return { ok: false, error: errMsg, cancelled: false, rolledBack: false };
+    }
+
+    const maxBytes = window.PaulineBackup.MAX_BACKUP_BYTES || 20 * 1024 * 1024;
+    if (typeof rawText === 'string' && rawText.length > maxBytes) {
+      const sizeErr =
+        'Le fichier de sauvegarde dépasse la limite autorisée de 20 Mo et ne peut pas être importé.';
+      setBackupStatusHint(sizeErr, 'error');
+      showError(sizeErr);
+      return { ok: false, error: sizeErr, cancelled: false, rolledBack: false };
+    }
+
+    const validation = window.PaulineBackup.validateBackupPayload(rawText, {
+      storageKeys: STORAGE_KEYS,
+    });
+    if (!validation.ok) {
+      setBackupStatusHint(validation.error, 'error');
+      showError(validation.error);
+      return { ok: false, error: validation.error, cancelled: false, rolledBack: false };
+    }
+
+    const s = validation.summary;
+    const corruptedWarnLine =
+      s.corruptedKeyCount > 0
+        ? '\nAttention : ' +
+          s.corruptedKeyCount +
+          ' clé(s) corrompue(s) brute(s) (' +
+          s.corruptedKeyNames.join(', ') +
+          ') seront restaurées à l’identique.'
+        : '';
+    const confirmPrompt =
+      'Restaurer la sauvegarde du ' +
+      s.exportedAt.slice(0, 10) +
+      ' ?\n\nContenu : ' +
+      s.memoryCount +
+      ' souvenir(s), ' +
+      s.messageCount +
+      ' message(s), ' +
+      s.eventCount +
+      ' projet(s).' +
+      corruptedWarnLine +
+      '\n\nCette restauration remplacera les données actuelles de Pauline couvertes par la sauvegarde.';
+
+    const askConfirm = typeof confirmFn === 'function' ? confirmFn : (msg) => window.confirm(msg);
+    if (!askConfirm(confirmPrompt)) {
+      setBackupStatusHint('Restauration annulée : aucune donnée actuelle n’a été modifiée.', 'neutral');
+      return { ok: false, cancelled: true, rolledBack: false };
+    }
+
+    const restoreRes = window.PaulineBackup.restoreBackupToStorage(localStorage, validation.data, {
+      storageKeys: STORAGE_KEYS,
+    });
+    if (!restoreRes.ok) {
+      setBackupStatusHint(restoreRes.error, 'error');
+      showError(restoreRes.error);
+      if (restoreRes.isQuotaError || (restoreRes.failedRollbackKeys && restoreRes.failedRollbackKeys.length > 0)) {
+        showMemoriesStorageWarning(restoreRes.error);
+      }
+      return restoreRes;
+    }
+
+    stopSpeaking();
+    try {
+      reloadAppStateFromStorage({ fromRestore: true });
+    } catch (reloadErr) {
+      const reloadMsg =
+        'Les données ont été écrites dans le stockage, mais le rechargement de l’interface a échoué (' +
+        (reloadErr && reloadErr.message ? reloadErr.message : 'erreur interne') +
+        '). Recharge la page avant de continuer.';
+      setBackupStatusHint(reloadMsg, 'error');
+      showError(reloadMsg);
+      showMemoriesStorageWarning(reloadMsg);
+      return {
+        ok: false,
+        cancelled: false,
+        rolledBack: false,
+        reloadFailed: true,
+        error: reloadMsg,
+        summary: s,
+        restoreRes,
+      };
+    }
+
+    if (s.corruptedKeyCount > 0) {
+      const warnSuccess =
+        'Restauration effectuée (' +
+        s.memoryCount +
+        ' souvenir(s), ' +
+        s.messageCount +
+        ' message(s)), avec ' +
+        s.corruptedKeyCount +
+        ' clé(s) brute(s) conservée(s) (' +
+        s.corruptedKeyNames.join(', ') +
+        ').';
+      setBackupStatusHint(warnSuccess, 'error');
+    } else {
+      setBackupStatusHint(
+        'Restauration complète effectuée : ' +
+          s.memoryCount +
+          ' souvenir(s) et ' +
+          s.messageCount +
+          ' message(s) rétablis.',
+        'success'
+      );
+    }
+    return { ok: true, cancelled: false, rolledBack: false, reloadFailed: false, summary: s, restoreRes };
+  }
+
   function openSettingsDialog() {
     els.prenomInput.value = state.settings.userName || '';
     els.geminiKeyInput.value = state.settings.apiKey || '';
@@ -9504,6 +9907,14 @@
       !state.settings.model || OBSOLETE_MODELS.has(state.settings.model)
         ? 'gemini-3.5-flash-lite'
         : state.settings.model;
+    if (state.lastStorageError && state.lastStorageError.isQuota) {
+      setBackupStatusHint(
+        'Stockage local saturé : exporte une sauvegarde JSON maintenant pour sécuriser tes données.',
+        'error'
+      );
+    } else {
+      setBackupStatusHint('', 'neutral');
+    }
     updatePiperUI();
     updateNotificationSettingsUI();
     renderPiperDiagUI();
@@ -9891,32 +10302,46 @@
       event.preventDefault();
       const prevEngine = state.settings.voiceEngine;
       const prevVoiceId = getActivePiperVoiceId();
-      state.settings.userName = els.prenomInput.value.trim();
-      state.settings.apiKey = els.geminiKeyInput.value.trim();
-      state.settings.model = els.modelSelect.value;
+      const prevSettings = { ...state.settings };
+      const nextSettings = { ...state.settings };
+
+      nextSettings.userName = els.prenomInput.value.trim();
+      nextSettings.apiKey = els.geminiKeyInput.value.trim();
+      nextSettings.model = els.modelSelect.value;
       if (els.piperVoiceSelect) {
         const selectedVoiceId = normalizePiperVoiceId(els.piperVoiceSelect.value);
         if (selectedVoiceId !== prevVoiceId) {
-          state.settings.piperVoiceId = selectedVoiceId;
-          state.settings.piperNeedsVerification = false;
+          nextSettings.piperVoiceId = selectedVoiceId;
+          nextSettings.piperNeedsVerification = false;
         }
       }
       if (els.piperSpeedRange) {
-        state.settings.piperSpeechSpeed = normalizePiperSpeechSpeed(els.piperSpeedRange.value);
+        nextSettings.piperSpeechSpeed = normalizePiperSpeechSpeed(els.piperSpeedRange.value);
       }
       if (state.piper.status === 'ready') {
         if (els.voiceEngineSelect.value === 'piper') {
-          state.settings.voiceEngine = 'piper';
-          state.settings.browserVoiceExplicit = false;
+          nextSettings.voiceEngine = 'piper';
+          nextSettings.browserVoiceExplicit = false;
         } else {
-          state.settings.voiceEngine = 'browser';
-          state.settings.browserVoiceExplicit = true;
+          nextSettings.voiceEngine = 'browser';
+          nextSettings.browserVoiceExplicit = true;
         }
       }
+
+      const savedSettingsOk = saveJson(STORAGE_KEYS.settings, nextSettings);
+      if (!savedSettingsOk) {
+        state.settings = prevSettings;
+        setBackupStatusHint(
+          'Impossible d’enregistrer les paramètres sur cet appareil (stockage saturé ou bloqué). Exporte une sauvegarde JSON avant de réessayer.',
+          'error'
+        );
+        return;
+      }
+
+      state.settings = nextSettings;
       if (state.settings.voiceEngine !== prevEngine || state.settings.piperVoiceId !== prevVoiceId) {
         stopSpeaking();
       }
-      saveJson(STORAGE_KEYS.settings, state.settings);
       if (state.settings.piperVoiceId !== prevVoiceId) {
         state.piper.refreshSeq = (state.piper.refreshSeq || 0) + 1;
         state.piper.workerReady = false;
@@ -9940,24 +10365,94 @@
       const detail = els.memoryDetailInput.value.trim();
       if (!title || !detail) return;
 
+      setMemoryFormError('');
+      let nextMemories;
       if (state.editingMemoryId) {
-        state.memories = state.memories.map((item) =>
+        nextMemories = state.memories.map((item) =>
           item.id === state.editingMemoryId ? { ...item, title, detail } : item
         );
       } else {
-        state.memories.unshift({
-          id: createId(),
-          title,
-          detail,
-          source: 'manual',
-          createdAt: Date.now(),
-        });
+        nextMemories = [
+          {
+            id: createId(),
+            title,
+            detail,
+            source: 'manual',
+            createdAt: Date.now(),
+          },
+          ...state.memories,
+        ];
       }
 
-      saveJson(STORAGE_KEYS.memories, state.memories);
+      const savedMemoriesOk = saveJson(STORAGE_KEYS.memories, nextMemories);
+      if (!savedMemoriesOk) {
+        setMemoryFormError(
+          'Impossible d’enregistrer ce souvenir sur cet appareil (stockage saturé ou bloqué). Tes saisies restent conservées ici ; exporte une sauvegarde dans Paramètres avant de réessayer.'
+        );
+        return;
+      }
+
+      state.memories = nextMemories;
       renderMemories();
       closeModal(els.memoryModal);
     });
+
+    if (els.backupExportBtn) {
+      els.backupExportBtn.addEventListener('click', () => {
+        exportBackupToFile();
+      });
+    }
+
+    if (els.backupImportBtn && els.backupImportFile) {
+      els.backupImportBtn.addEventListener('click', () => {
+        els.backupImportFile.value = '';
+        els.backupImportFile.click();
+      });
+
+      els.backupImportFile.addEventListener('change', async (event) => {
+        const files = event && event.target && event.target.files ? event.target.files : null;
+        const file = files && files[0] ? files[0] : null;
+        if (!file) return;
+        const maxBytes =
+          window.PaulineBackup && window.PaulineBackup.MAX_BACKUP_BYTES
+            ? window.PaulineBackup.MAX_BACKUP_BYTES
+            : 20 * 1024 * 1024;
+        if (typeof file.size === 'number' && file.size > maxBytes) {
+          const sizeErr =
+            'Le fichier sélectionné dépasse la limite de 20 Mo (' +
+            (file.size / (1024 * 1024)).toFixed(1) +
+            ' Mo) et ne peut pas être importé.';
+          setBackupStatusHint(sizeErr, 'error');
+          showError(sizeErr);
+          els.backupImportFile.value = '';
+          return;
+        }
+        try {
+          const text =
+            typeof file.text === 'function'
+              ? await file.text()
+              : await new Promise((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(String(reader.result || ''));
+                  reader.onerror = () => reject(new Error('Impossible de lire le fichier sélectionné.'));
+                  reader.readAsText(file);
+                });
+          importBackupFromText(text);
+        } catch (err) {
+          const errMsg = err && err.message ? err.message : 'Lecture du fichier impossible.';
+          setBackupStatusHint(errMsg, 'error');
+          showError(errMsg);
+        } finally {
+          els.backupImportFile.value = '';
+        }
+      });
+    }
+
+    if (els.memoriesOpenBackupBtn) {
+      els.memoriesOpenBackupBtn.addEventListener('click', () => {
+        openSettingsDialog();
+      });
+    }
 
     document.querySelectorAll('.modal-close').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -9969,7 +10464,7 @@
     setupKeyboardViewportBehavior();
   }
 
-  function migrateSettings() {
+  function migrateSettings(options = {}) {
     let changed = false;
     if (!state.settings.model || OBSOLETE_MODELS.has(state.settings.model)) {
       state.settings.model = 'gemini-3.5-flash-lite';
@@ -9997,8 +10492,12 @@
       state.settings.piperNeedsVerification = false;
       changed = true;
     }
-    if (changed) {
-      saveJson(STORAGE_KEYS.settings, state.settings);
+    if (typeof state.settings.compactionEnabled !== 'boolean') {
+      state.settings.compactionEnabled = false;
+      changed = true;
+    }
+    if (changed && (!options || options.skipPersist !== true)) {
+      saveJson(STORAGE_KEYS.settings, state.settings, { silent: true });
     }
   }
 

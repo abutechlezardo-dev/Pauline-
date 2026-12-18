@@ -281,6 +281,12 @@
                 + Ajouter
               </button>
             </div>
+            <div id="memories-storage-warning" class="banner banner-error hidden" role="alert">
+              <span id="memories-storage-warning-text"></span>
+              <button type="button" id="memories-open-backup-btn" class="banner-action-btn">
+                Sauvegarder
+              </button>
+            </div>
             <div id="memories-list" class="memories-list"></div>
           </div>
         </section>
@@ -476,6 +482,32 @@
             </div>
           </div>
 
+          <div class="backup-section" id="backup-section">
+            <div class="piper-header-row">
+              <div>
+                <span class="field-label">Sauvegarde et restauration</span>
+                <p class="field-hint">
+                  Exporte toutes tes données (souvenirs, messages, projets, vie de Pauline et réglages) dans un fichier JSON local ou restaure une sauvegarde existante.
+                </p>
+              </div>
+            </div>
+            <div class="piper-actions-row">
+              <button type="button" id="backup-export-btn" class="primary-btn small-btn">
+                Sauvegarder mes données
+              </button>
+              <button type="button" id="backup-import-btn" class="ghost-btn mini-btn">
+                Restaurer mes données
+              </button>
+              <input
+                type="file"
+                id="backup-import-file"
+                class="sr-only-file-input"
+                accept=".json,application/json,text/plain"
+              />
+            </div>
+            <p id="backup-status-hint" class="field-hint" aria-live="polite"></p>
+          </div>
+
           <div class="voices-section">
             <div class="voices-toolbar">
               <span class="field-label">Voix disponibles (<span id="voices-count">0</span>)</span>
@@ -508,6 +540,8 @@
 
           <label class="field-label" for="memory-detail-input">Détail</label>
           <textarea id="memory-detail-input" class="field-input" rows="3" maxlength="1000" required placeholder="Ex : Tu adores ton café serré sans sucre."></textarea>
+
+          <p id="memory-form-error" class="field-hint error hidden" role="alert"></p>
 
           <div class="modal-actions">
             <button type="button" class="ghost-btn modal-close" data-close="memory-modal">Annuler</button>
@@ -637,6 +671,7 @@
     <script src="pauline-speech.js" defer></script>
     <script src="pauline-voice-mode.js" defer></script>
     <script src="pauline-gemini-stream.js" defer></script>
+    <script src="pauline-backup.js" defer></script>
     <script src="app.js" defer></script>
     <script>
       if ('serviceWorker' in navigator) {

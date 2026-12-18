@@ -3087,7 +3087,9 @@
       } = params;
       const clock = getRealtimeClockContext(null, now);
 
-    const windowMemories = Array.isArray(existingMemories) ? existingMemories.slice(0, 35) : [];
+    const allMemories = Array.isArray(existingMemories) ? existingMemories : [];
+    const windowMemories = allMemories.slice(0, 35);
+    const olderMemories = allMemories.slice(35);
     const ONE_DAY_MS = 24 * 3600 * 1000;
     const TWO_DAYS_MS = 48 * 3600 * 1000;
     const combinedMemoryQuery = [userMessage || '', paulineReply || '']
@@ -3145,6 +3147,23 @@
             })
             .filter(Boolean)
             .join('\n');
+    const olderMemoryIndexLines = olderMemories
+      .filter((m) => m && typeof m === 'object')
+      .map((m) => {
+        const memId = String(m.id || '').trim();
+        const memTitle = String(m.title || '')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 120);
+        if (!memId && !memTitle) return '';
+        return '- [' + memId + '] ' + memTitle;
+      })
+      .filter(Boolean);
+    const olderMemoriesIndexBlock =
+      olderMemoryIndexLines.length === 0
+        ? ''
+        : 'Index compact des souvenirs plus anciens (déjà retenus — ne pas recréer de doublon) :\n' +
+          olderMemoryIndexLines.join('\n');
     const prioritizedEvents = prioritizeEventsForContext(existingEvents || []);
     const resolveEventAgeRefMs = (ev) => {
       if (!ev || typeof ev !== 'object') return null;
@@ -3348,6 +3367,7 @@
       '',
       'Projets / événements existants :',
       existingEventSummary,
+      olderMemoriesIndexBlock ? '\n' + olderMemoriesIndexBlock : '',
       '',
       'Missions d’intérim de Pauline aujourd’hui :',
       todayLifeMissionsSummary,
@@ -3505,9 +3525,115 @@
         ? [{ title: parsed.title, detail: parsed.detail }]
         : [];
 
+    const normalizeMemoryTitleKey = (rawTitle) =>
+      normalizeText(rawTitle)
+        .replace(/^(?:le|la|les|l|un|une|des|du|de|d)\s+/g, '')
+        .trim();
+
+    const GENERIC_TITLE_META_WORDS = new Set([
+      'autre',
+      'intitule',
+      'souvenir',
+      'info',
+      'information',
+      'detail',
+      'note',
+      'habitude',
+      'preference',
+    ]);
+
+    const detectPossessivePerson = (rawTitle) => {
+      const tokens = normalizeText(rawTitle).split(' ').filter(Boolean);
+      const has1st = tokens.some((t) => t === 'mon' || t === 'ma' || t === 'mes');
+      const has2nd = tokens.some((t) => t === 'ton' || t === 'ta' || t === 'tes');
+      const has3rd = tokens.some((t) => t === 'son' || t === 'sa' || t === 'ses');
+      const count = (has1st ? 1 : 0) + (has2nd ? 1 : 0) + (has3rd ? 1 : 0);
+      if (count !== 1) return null;
+      if (has1st) return '1st';
+      if (has2nd) return '2nd';
+      return '3rd';
+    };
+
     const existingTitles = new Set(
       (state.memories || []).map((m) => normalizeText(m.title))
     );
+    const existingCanonicalTitles = new Set(
+      (state.memories || []).map((m) => normalizeMemoryTitleKey(m.title)).filter(Boolean)
+    );
+    const existingDetailEntries = new Map();
+    const registerExistingDetailEntry = (mem) => {
+      if (!mem) return;
+      const nd = normalizeText(mem.detail);
+      if (nd.length < 20) return;
+      const entry = {
+        normTitle: normalizeText(mem.title),
+        keywords: expandKeywordsWithSynonyms(mem.title),
+        possessive: detectPossessivePerson(mem.title),
+      };
+      if (!existingDetailEntries.has(nd)) {
+        existingDetailEntries.set(nd, [entry]);
+      } else {
+        existingDetailEntries.get(nd).push(entry);
+      }
+    };
+    (state.memories || []).forEach(registerExistingDetailEntry);
+
+    const isDetailDuplicateOfExisting = (cleanTitle, normTitle, normDetail) => {
+      if (normDetail.length < 20) return false;
+      const matches = existingDetailEntries.get(normDetail);
+      if (!matches || matches.length === 0) return false;
+
+      const candPossessive = detectPossessivePerson(cleanTitle);
+      const candKeywords = expandKeywordsWithSynonyms(cleanTitle);
+      const candKeywordSet = new Set(candKeywords);
+      const detailKeywordSet = new Set(expandKeywordsWithSynonyms(normDetail));
+
+      for (let j = 0; j < matches.length; j += 1) {
+        const entry = matches[j];
+        if (entry.normTitle === normTitle) return true;
+        if (candPossessive && entry.possessive && candPossessive !== entry.possessive) {
+          continue;
+        }
+        const entryKeywordSet = new Set(entry.keywords);
+        const sharedTitleKeywords = candKeywords.filter((k) => entryKeywordSet.has(k));
+        const candExclusiveUncovered = candKeywords.filter(
+          (k) =>
+            !entryKeywordSet.has(k) &&
+            !detailKeywordSet.has(k) &&
+            !GENERIC_TITLE_META_WORDS.has(k)
+        );
+        const entryExclusiveUncovered = entry.keywords.filter(
+          (k) =>
+            !candKeywordSet.has(k) &&
+            !detailKeywordSet.has(k) &&
+            !GENERIC_TITLE_META_WORDS.has(k)
+        );
+
+        // Deux titres portant chacun des entités distinctes absentes du détail ne doivent pas se bloquer (ex: "Anniversaire maman" vs "Anniversaire Noémie")
+        if (candExclusiveUncovered.length > 0 && entryExclusiveUncovered.length > 0) {
+          continue;
+        }
+
+        if (sharedTitleKeywords.length >= 1) {
+          return true;
+        }
+
+        // Sans mot-clé commun dans le titre, n'accepter le doublon que si le détail est spécifique (>= 4 mots-clés)
+        // et que l'un des titres est entièrement expliqué par le détail partagé sans conflit.
+        if (
+          detailKeywordSet.size >= 4 &&
+          candKeywords.length > 0 &&
+          entry.keywords.length > 0 &&
+          candExclusiveUncovered.length === 0 &&
+          entryExclusiveUncovered.length === 0 &&
+          (candKeywords.some((k) => detailKeywordSet.has(k)) ||
+            entry.keywords.some((k) => detailKeywordSet.has(k)))
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
     const activeEventHaystacks = (state.events || [])
       .filter((e) => e && e.status !== 'done' && e.status !== 'cancelled')
       .map((e) => buildEventSearchHaystack(e));
@@ -3519,7 +3645,11 @@
       const cleanDetail = String(item.detail).trim().slice(0, 1000);
       if (!cleanTitle || !cleanDetail) continue;
       const normTitle = normalizeText(cleanTitle);
+      const canonicalTitle = normalizeMemoryTitleKey(cleanTitle);
+      const normDetail = normalizeText(cleanDetail);
       if (existingTitles.has(normTitle)) continue;
+      if (canonicalTitle && existingCanonicalTitles.has(canonicalTitle)) continue;
+      if (isDetailDuplicateOfExisting(cleanTitle, normTitle, normDetail)) continue;
       // Éviter de dupliquer dans les souvenirs durables un trajet/événement ponctuel déjà suivi dans state.events
       const memKws = expandKeywordsWithSynonyms(cleanTitle + ' ' + cleanDetail);
       const overlapsActiveEvent = activeEventHaystacks.some((evNorm) => {
@@ -3537,6 +3667,8 @@
       };
       state.memories.unshift(memObj);
       existingTitles.add(normTitle);
+      if (canonicalTitle) existingCanonicalTitles.add(canonicalTitle);
+      registerExistingDetailEntry(memObj);
       addedMemories.push(memObj);
     }
 

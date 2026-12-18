@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pauline-pwa-v44';
+const CACHE_NAME = 'pauline-pwa-v46';
 const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';
 const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';
 const NAVIGATION_TIMEOUT_MS = 2500;
@@ -12,6 +12,7 @@ const APP_SHELL_ASSETS = [
   './pauline-speech.js',
   './pauline-voice-mode.js',
   './pauline-gemini-stream.js',
+  './pauline-backup.js',
   './app.js',
   './piper-worker.js',
   './manifest.json',
