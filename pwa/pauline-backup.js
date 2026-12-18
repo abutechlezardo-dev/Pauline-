@@ -165,7 +165,23 @@
     return { ...DEFAULT_COMPACTION_CONFIG };
   }
 
+  function getCapsulesHelper() {
+    if (root && root.PaulineCapsules) return root.PaulineCapsules;
+    if (typeof require === 'function') {
+      try {
+        return require('./pauline-capsules.js');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
   function sanitizeMemoryCapsules(raw) {
+    const capsulesHelper = getCapsulesHelper();
+    if (capsulesHelper && typeof capsulesHelper.sanitizeMemoryCapsules === 'function') {
+      return capsulesHelper.sanitizeMemoryCapsules(raw);
+    }
     if (!Array.isArray(raw)) return [];
     const out = [];
     for (let i = 0; i < raw.length; i += 1) {
@@ -336,10 +352,27 @@
       return null;
     }
 
-    if (
-      storageKey === RESERVED_CAPSULE_KEYS.memoryCapsules ||
-      storageKey === RESERVED_CAPSULE_KEYS.messageCapsules
-    ) {
+    if (storageKey === RESERVED_CAPSULE_KEYS.memoryCapsules) {
+      if (!Array.isArray(value)) {
+        return 'La clé de capsules « ' + storageKey + ' » doit être un tableau JSON ou null.';
+      }
+      const capsulesHelper = getCapsulesHelper();
+      if (capsulesHelper && typeof capsulesHelper.validateMemoryCapsulesList === 'function') {
+        const listCheck = capsulesHelper.validateMemoryCapsulesList(value);
+        if (!listCheck.ok) {
+          return listCheck.error;
+        }
+        return null;
+      }
+      for (let i = 0; i < value.length; i += 1) {
+        if (!isPlainObject(value[i]) || typeof value[i].id !== 'string' || !value[i].id.trim()) {
+          return 'Capsule invalide détectée dans « ' + storageKey + ' » à l’index ' + i + '.';
+        }
+      }
+      return null;
+    }
+
+    if (storageKey === RESERVED_CAPSULE_KEYS.messageCapsules) {
       if (!Array.isArray(value)) {
         return 'La clé de capsules « ' + storageKey + ' » doit être un tableau JSON ou null.';
       }

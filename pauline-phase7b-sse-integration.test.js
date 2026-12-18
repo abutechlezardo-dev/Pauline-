@@ -882,7 +882,7 @@ test('01. index.html charge pauline-gemini-stream.js avant app.js et sw.js préc
   assert.ok(streamPos > 0, 'pauline-gemini-stream.js doit être chargé dans index.html');
   assert.ok(appPos > streamPos, 'pauline-gemini-stream.js doit être chargé avant app.js');
 
-  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v46';"));
+  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v47';"));
   assert.ok(swJs.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swJs.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
   assert.ok(swJs.includes("'./pauline-gemini-stream.js'"));

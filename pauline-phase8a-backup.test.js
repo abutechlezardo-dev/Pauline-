@@ -835,9 +835,10 @@ test('7. Préparation capsules (sans activation) et non-régression voix / strea
   // Vérification sw.js v46, délais URL.revokeObjectURL 15s, sélecteur Android sr-only et fichiers protégés
   const swJs = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
   const indexHtml = fs.readFileSync(path.join(PWA_DIR, 'index.html'), 'utf8');
-  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v46';"));
+  assert.ok(swJs.includes("const CACHE_NAME = 'pauline-pwa-v47';"));
   assert.ok(swJs.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swJs.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
+  assert.ok(swJs.includes("'./pauline-capsules.js'"));
   assert.ok(swJs.includes("'./pauline-backup.js'"));
   assert.ok(indexHtml.includes('id="backup-import-file"'));
   assert.ok(indexHtml.includes('class="sr-only-file-input"'));

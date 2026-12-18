@@ -511,6 +511,122 @@
     }
   }
 
+  function readMemoryCapsulesFromStorage() {
+    if (
+      window.PaulineCapsules &&
+      typeof window.PaulineCapsules.readMemoryCapsules === 'function'
+    ) {
+      return window.PaulineCapsules.readMemoryCapsules(localStorage, {
+        storageKey: RESERVED_CAPSULE_KEYS.memoryCapsules,
+      });
+    }
+    const raw = loadJson(RESERVED_CAPSULE_KEYS.memoryCapsules, null);
+    if (raw === null) {
+      return { ok: true, exists: false, capsules: [], rejectedCount: 0, errors: [] };
+    }
+    return {
+      ok: Array.isArray(raw),
+      exists: true,
+      capsules: Array.isArray(raw) ? raw : [],
+      rejectedCount: 0,
+      errors: Array.isArray(raw) ? [] : ['Données de capsules invalides.'],
+    };
+  }
+
+  function saveMemoryCapsules(capsules) {
+    if (
+      window.PaulineCapsules &&
+      typeof window.PaulineCapsules.validateMemoryCapsulesList === 'function'
+    ) {
+      const check = window.PaulineCapsules.validateMemoryCapsulesList(capsules);
+      if (!check.ok) {
+        console.warn('Capsules mémoire rejetées avant écriture :', check.error);
+        showMemoriesStorageWarning(check.error);
+        setBackupStatusHint(check.error, 'error');
+        return false;
+      }
+      return saveJson(RESERVED_CAPSULE_KEYS.memoryCapsules, check.capsules, {
+        secondary: true,
+      });
+    }
+    return saveJson(RESERVED_CAPSULE_KEYS.memoryCapsules, capsules, {
+      secondary: true,
+    });
+  }
+
+  function invalidateMemoryCapsulesOnMemoryChange(memoryId, changeType = 'edited') {
+    if (!memoryId || !window.PaulineCapsules) {
+      return { ok: true, changed: false, invalidatedIds: [] };
+    }
+    const readRes = readMemoryCapsulesFromStorage();
+    if (!readRes.exists) {
+      return { ok: true, changed: false, invalidatedIds: [] };
+    }
+    if (!readRes.ok || (typeof readRes.rejectedCount === 'number' && readRes.rejectedCount > 0)) {
+      const detail =
+        readRes.error ||
+        (readRes.rejectedCount > 0
+          ? readRes.rejectedCount + ' capsule(s) rejetée(s)'
+          : 'données de capsules invalides');
+      const warningMsg =
+        'Des capsules mémoire stockées sont invalides ou corrompues (' +
+        detail +
+        '). La clé existante est conservée sans réécriture ; exporte une sauvegarde dans Paramètres.';
+      console.warn('Invalidation des capsules interrompue pour préserver les données existantes :', warningMsg);
+      state.lastStorageError = {
+        at: Date.now(),
+        failedKey: RESERVED_CAPSULE_KEYS.memoryCapsules,
+        isQuota: false,
+        secondary: true,
+        message: warningMsg,
+      };
+      showMemoriesStorageWarning(warningMsg);
+      setBackupStatusHint(warningMsg, 'error');
+      return {
+        ok: false,
+        changed: false,
+        invalidatedIds: [],
+        preservedExisting: true,
+        rejectedCount: readRes.rejectedCount || 0,
+        error: warningMsg,
+      };
+    }
+    if (!Array.isArray(readRes.capsules) || readRes.capsules.length === 0) {
+      return { ok: true, changed: false, invalidatedIds: [] };
+    }
+    const invRes = window.PaulineCapsules.invalidateCapsulesForMemoryChange(
+      readRes.capsules,
+      memoryId,
+      changeType,
+      Date.now()
+    );
+    if (invRes && invRes.ok === false) {
+      const warningMsg =
+        'Invalidation des capsules refusée pour préserver les données existantes : ' +
+        (invRes.error || 'capsule invalide.');
+      console.warn(warningMsg);
+      showMemoriesStorageWarning(warningMsg);
+      setBackupStatusHint(warningMsg, 'error');
+      return {
+        ok: false,
+        changed: false,
+        invalidatedIds: [],
+        preservedExisting: true,
+        error: warningMsg,
+      };
+    }
+    if (!invRes.changed) {
+      return { ok: true, changed: false, invalidatedIds: [] };
+    }
+    const savedOk = saveMemoryCapsules(invRes.capsules);
+    return {
+      ok: savedOk,
+      changed: true,
+      invalidatedIds: invRes.invalidatedIds,
+      storageFailed: !savedOk,
+    };
+  }
+
   function createId() {
     if (window.crypto && typeof window.crypto.randomUUID === 'function') {
       return window.crypto.randomUUID();
@@ -1121,6 +1237,7 @@
           return;
         }
         state.memories = nextMemories;
+        invalidateMemoryCapsulesOnMemoryChange(mem.id, 'deleted');
         renderMemories();
       });
 
@@ -3035,7 +3152,7 @@
     renderPiperDiagUI();
   }
 
-  const APP_BUILD_ID = 'p8a1-app-20261218';
+  const APP_BUILD_ID = 'p8b1-app-20261218';
   const VOICE_DELAY_TRACE_MAX = 5;
   const VOICE_DELAY_STALE_T0_MAX_MS = 30000;
 
@@ -10392,7 +10509,11 @@
         return;
       }
 
+      const wasEditingMemoryId = state.editingMemoryId;
       state.memories = nextMemories;
+      if (wasEditingMemoryId) {
+        invalidateMemoryCapsulesOnMemoryChange(wasEditingMemoryId, 'edited');
+      }
       renderMemories();
       closeModal(els.memoryModal);
     });
