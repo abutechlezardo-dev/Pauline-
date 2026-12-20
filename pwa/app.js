@@ -34,6 +34,8 @@
     compactionEnabled: false,
   };
 
+  const USE_MEMORY_CAPSULES = false;
+
   const OBSOLETE_MODELS = new Set(['gemini-2.5-flash-lite']);
   const DEFAULT_PIPER_VOICE_ID = 'fr_FR-siwis-medium';
   const DEFAULT_PIPER_SPEECH_SPEED = 1.0;
@@ -191,6 +193,7 @@
       const loaded = loadJson(STORAGE_KEYS.memories, []);
       return Array.isArray(loaded) ? loaded : [];
     })(),
+    memoryCapsules: [],
     events: (() => {
       try {
         const loaded = loadJson(STORAGE_KEYS.events, []);
@@ -554,15 +557,38 @@
     });
   }
 
+  function refreshMemoryCapsulesCacheFromStorage() {
+    try {
+      const readRes = readMemoryCapsulesFromStorage();
+      if (
+        readRes &&
+        readRes.ok === true &&
+        readRes.exists === true &&
+        (!readRes.rejectedCount || readRes.rejectedCount === 0) &&
+        Array.isArray(readRes.capsules)
+      ) {
+        state.memoryCapsules = readRes.capsules.slice();
+        return state.memoryCapsules;
+      }
+      state.memoryCapsules = [];
+      return state.memoryCapsules;
+    } catch {
+      state.memoryCapsules = [];
+      return state.memoryCapsules;
+    }
+  }
+
   function invalidateMemoryCapsulesOnMemoryChange(memoryId, changeType = 'edited') {
     if (!memoryId || !window.PaulineCapsules) {
       return { ok: true, changed: false, invalidatedIds: [] };
     }
     const readRes = readMemoryCapsulesFromStorage();
     if (!readRes.exists) {
+      state.memoryCapsules = [];
       return { ok: true, changed: false, invalidatedIds: [] };
     }
     if (!readRes.ok || (typeof readRes.rejectedCount === 'number' && readRes.rejectedCount > 0)) {
+      state.memoryCapsules = [];
       const detail =
         readRes.error ||
         (readRes.rejectedCount > 0
@@ -592,6 +618,7 @@
       };
     }
     if (!Array.isArray(readRes.capsules) || readRes.capsules.length === 0) {
+      state.memoryCapsules = [];
       return { ok: true, changed: false, invalidatedIds: [] };
     }
     const invRes = window.PaulineCapsules.invalidateCapsulesForMemoryChange(
@@ -601,6 +628,7 @@
       Date.now()
     );
     if (invRes && invRes.ok === false) {
+      state.memoryCapsules = [];
       const warningMsg =
         'Invalidation des capsules refusée pour préserver les données existantes : ' +
         (invRes.error || 'capsule invalide.');
@@ -616,9 +644,13 @@
       };
     }
     if (!invRes.changed) {
+      state.memoryCapsules = readRes.capsules.slice();
       return { ok: true, changed: false, invalidatedIds: [] };
     }
     const savedOk = saveMemoryCapsules(invRes.capsules);
+    if (savedOk) {
+      state.memoryCapsules = invRes.capsules.slice();
+    }
     return {
       ok: savedOk,
       changed: true,
@@ -7066,6 +7098,8 @@
         events: state.events,
         weather: state.weather,
         memoryUsage: state.memoryUsage,
+        memoryCapsules: state.memoryCapsules,
+        useMemoryCapsules: USE_MEMORY_CAPSULES,
         paulineLife: state.paulineLife,
         now: new Date(exchangeNowMs),
       });
@@ -7120,6 +7154,8 @@
         events: state.events,
         weather: state.weather,
         memoryUsage: state.memoryUsage,
+        memoryCapsules: state.memoryCapsules,
+        useMemoryCapsules: USE_MEMORY_CAPSULES,
         paulineLife: state.paulineLife,
         now: new Date(exchangeNowMs),
         voiceMode: Boolean(timeContext.voiceMode),
@@ -9304,6 +9340,8 @@
               events: state.events,
               weather: state.weather,
               memoryUsage: state.memoryUsage,
+              memoryCapsules: state.memoryCapsules,
+              useMemoryCapsules: USE_MEMORY_CAPSULES,
               paulineLife: state.paulineLife,
               now: new Date(exchangeNow),
               lifeAlreadySynced: true,
@@ -9718,6 +9756,7 @@
 
     const loadedMemories = loadJson(STORAGE_KEYS.memories, []);
     state.memories = Array.isArray(loadedMemories) ? loadedMemories : [];
+    refreshMemoryCapsulesCacheFromStorage();
 
     try {
       const loadedEvents = loadJson(STORAGE_KEYS.events, []);
@@ -10633,6 +10672,7 @@
 
     safeRun('migrateSettings', () => migrateSettings());
     safeRun('normalizeStoredMessages', () => normalizeStoredMessages());
+    safeRun('refreshMemoryCapsulesCache', () => refreshMemoryCapsulesCacheFromStorage());
     safeRun('ui', () => {
       updateInstallButtons();
       updateConnectivityBanner();

@@ -16,6 +16,8 @@
     sourceModified: 'source_modified',
     sourceDeleted: 'source_deleted',
     sourceProtected: 'source_protected',
+    periodMismatch: 'period_mismatch',
+    futureDate: 'future_date',
     signatureMismatch: 'signature_mismatch',
     manualInvalidation: 'manual_invalidation',
   });
@@ -235,7 +237,7 @@
     }
   }
 
-  function validateMemoryCapsule(raw) {
+  function validateMemoryCapsule(raw, options = {}) {
     const errors = [];
     if (!isPlainObject(raw)) {
       return {
@@ -353,6 +355,24 @@
     ) {
       errors.push('Incohérence chronologique : « updatedAt » < « createdAt ».');
     }
+    if (
+      isValidEpochMs(raw.toCreatedAt) &&
+      isValidEpochMs(raw.createdAt) &&
+      raw.toCreatedAt > raw.createdAt
+    ) {
+      errors.push('Incohérence chronologique : « toCreatedAt » > « createdAt ».');
+    }
+
+    const refNowMs = options && isValidEpochMs(options.nowMs) ? options.nowMs : Date.now();
+    if (
+      (isValidEpochMs(raw.fromCreatedAt) && raw.fromCreatedAt > refNowMs) ||
+      (isValidEpochMs(raw.toCreatedAt) && raw.toCreatedAt > refNowMs) ||
+      (isValidEpochMs(raw.createdAt) && raw.createdAt > refNowMs) ||
+      (isValidEpochMs(raw.updatedAt) && raw.updatedAt > refNowMs) ||
+      (raw.stale === true && isValidEpochMs(raw.staleAt) && raw.staleAt > refNowMs)
+    ) {
+      errors.push('Date future injustifiée détectée dans la capsule.');
+    }
 
     validateStringListField(raw.people, 'people', 50, 120, errors);
     validateStringListField(raw.places, 'places', 50, 120, errors);
@@ -399,7 +419,7 @@
     };
   }
 
-  function validateMemoryCapsulesList(list) {
+  function validateMemoryCapsulesList(list, options = {}) {
     if (!Array.isArray(list)) {
       return {
         ok: false,
@@ -414,10 +434,12 @@
         index: MAX_CAPSULES_COUNT,
       };
     }
+    const validateOpts =
+      options && isValidEpochMs(options.nowMs) ? { nowMs: options.nowMs } : undefined;
     const capsules = [];
     const seenIds = new Set();
     for (let i = 0; i < list.length; i += 1) {
-      const res = validateMemoryCapsule(list[i]);
+      const res = validateMemoryCapsule(list[i], validateOpts);
       if (!res.ok) {
         return {
           ok: false,
@@ -438,12 +460,14 @@
     return { ok: true, capsules };
   }
 
-  function sanitizeMemoryCapsules(raw) {
+  function sanitizeMemoryCapsules(raw, options = {}) {
     if (!Array.isArray(raw)) return [];
+    const validateOpts =
+      options && isValidEpochMs(options.nowMs) ? { nowMs: options.nowMs } : undefined;
     const out = [];
     const seenIds = new Set();
     for (let i = 0; i < raw.length && out.length < MAX_CAPSULES_COUNT; i += 1) {
-      const res = validateMemoryCapsule(raw[i]);
+      const res = validateMemoryCapsule(raw[i], validateOpts);
       if (!res.ok) continue;
       if (seenIds.has(res.capsule.id)) continue;
       seenIds.add(res.capsule.id);
@@ -734,7 +758,7 @@
       summaryText: typeof options.summaryText === 'string' ? options.summaryText : '',
     };
 
-    const validated = validateMemoryCapsule(candidate);
+    const validated = validateMemoryCapsule(candidate, { nowMs });
     if (!validated.ok) {
       return {
         ok: false,
@@ -746,8 +770,9 @@
     return { ok: true, capsule: validated.capsule };
   }
 
-  function verifyCapsuleSignature(capsule, memories) {
-    const schemaCheck = validateMemoryCapsule(capsule);
+  function verifyCapsuleSignature(capsule, memories, options = {}) {
+    const refNowMs = options && isValidEpochMs(options.nowMs) ? options.nowMs : Date.now();
+    const schemaCheck = validateMemoryCapsule(capsule, { nowMs: refNowMs });
     if (!schemaCheck.ok) {
       return {
         valid: false,
@@ -807,6 +832,9 @@
       };
     }
 
+    let expectedFromCreatedAt = Infinity;
+    let expectedToCreatedAt = 0;
+
     for (let i = 0; i < foundMemories.length; i += 1) {
       const fm = foundMemories[i];
       if (
@@ -825,6 +853,36 @@
           actualSignature: schemaCheck.capsule.sourceSignature,
         };
       }
+      if (fm.createdAt > refNowMs) {
+        return {
+          valid: false,
+          reason: STALE_REASONS.futureDate,
+          error: 'Souvenir source daté dans le futur par rapport à l’horloge de référence.',
+          missingIds: [],
+          expectedSignature: null,
+          actualSignature: schemaCheck.capsule.sourceSignature,
+        };
+      }
+      if (fm.createdAt < expectedFromCreatedAt) expectedFromCreatedAt = fm.createdAt;
+      if (fm.createdAt > expectedToCreatedAt) expectedToCreatedAt = fm.createdAt;
+    }
+
+    if (
+      schemaCheck.capsule.fromCreatedAt !== expectedFromCreatedAt ||
+      schemaCheck.capsule.toCreatedAt !== expectedToCreatedAt
+    ) {
+      return {
+        valid: false,
+        reason: STALE_REASONS.periodMismatch,
+        error: 'La période de la capsule ne correspond pas aux bornes réelles des souvenirs sources.',
+        missingIds: [],
+        expectedFromCreatedAt,
+        expectedToCreatedAt,
+        actualFromCreatedAt: schemaCheck.capsule.fromCreatedAt,
+        actualToCreatedAt: schemaCheck.capsule.toCreatedAt,
+        expectedSignature: null,
+        actualSignature: schemaCheck.capsule.sourceSignature,
+      };
     }
 
     const expectedSignature = computeCapsuleSourceSignature(foundMemories);
@@ -842,6 +900,8 @@
       valid: true,
       reason: 'ok',
       missingIds: [],
+      expectedFromCreatedAt,
+      expectedToCreatedAt,
       expectedSignature,
       actualSignature: schemaCheck.capsule.sourceSignature,
     };
@@ -869,7 +929,7 @@
 
     const validatedList = [];
     for (let i = 0; i < capsules.length; i += 1) {
-      const check = validateMemoryCapsule(capsules[i]);
+      const check = validateMemoryCapsule(capsules[i], { nowMs: safeNowMs });
       if (!check.ok) {
         return {
           ok: false,
@@ -912,9 +972,10 @@
     if (!Array.isArray(capsules)) {
       return { ok: false, capsules: [], invalidatedIds: [], changed: false, error: 'Liste de capsules invalide.' };
     }
+    const safeNowMs = isValidEpochMs(nowMsInput) ? nowMsInput : Date.now();
     const validatedList = [];
     for (let i = 0; i < capsules.length; i += 1) {
-      const check = validateMemoryCapsule(capsules[i]);
+      const check = validateMemoryCapsule(capsules[i], { nowMs: safeNowMs });
       if (!check.ok) {
         return {
           ok: false,
@@ -927,14 +988,13 @@
       validatedList.push(check.capsule);
     }
 
-    const safeNowMs = isValidEpochMs(nowMsInput) ? nowMsInput : Date.now();
     const nextCapsules = [];
     const invalidatedIds = [];
     let changed = false;
 
     for (let i = 0; i < validatedList.length; i += 1) {
       const cap = validatedList[i];
-      const sigCheck = verifyCapsuleSignature(cap, memories);
+      const sigCheck = verifyCapsuleSignature(cap, memories, { nowMs: safeNowMs });
       if (!sigCheck.valid && !cap.stale) {
         changed = true;
         invalidatedIds.push(cap.id);
@@ -1015,11 +1075,13 @@
       };
     }
 
+    const validateOpts =
+      options && isValidEpochMs(options.nowMs) ? { nowMs: options.nowMs } : undefined;
     const capsules = [];
     const errors = [];
     const seenIds = new Set();
     for (let i = 0; i < parsed.length; i += 1) {
-      const check = validateMemoryCapsule(parsed[i]);
+      const check = validateMemoryCapsule(parsed[i], validateOpts);
       if (!check.ok) {
         errors.push('Capsule #' + i + ' rejetée : ' + check.error);
         continue;
@@ -1056,7 +1118,9 @@
       };
     }
 
-    const check = validateMemoryCapsulesList(capsules);
+    const validateOpts =
+      options && isValidEpochMs(options.nowMs) ? { nowMs: options.nowMs } : undefined;
+    const check = validateMemoryCapsulesList(capsules, validateOpts);
     if (!check.ok) {
       return {
         ok: false,

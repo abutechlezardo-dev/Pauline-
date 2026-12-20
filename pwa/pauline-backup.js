@@ -177,10 +177,16 @@
     return null;
   }
 
-  function sanitizeMemoryCapsules(raw) {
+  function sanitizeMemoryCapsules(raw, options = {}) {
     const capsulesHelper = getCapsulesHelper();
     if (capsulesHelper && typeof capsulesHelper.sanitizeMemoryCapsules === 'function') {
-      return capsulesHelper.sanitizeMemoryCapsules(raw);
+      const sanitizeOpts =
+        options && Number.isInteger(options.nowMs) && options.nowMs > 0
+          ? { nowMs: options.nowMs }
+          : undefined;
+      return sanitizeOpts
+        ? capsulesHelper.sanitizeMemoryCapsules(raw, sanitizeOpts)
+        : capsulesHelper.sanitizeMemoryCapsules(raw);
     }
     if (!Array.isArray(raw)) return [];
     const out = [];
@@ -290,7 +296,7 @@
     return text;
   }
 
-  function validateKeyValueType(storageKey, value, knownMap) {
+  function validateKeyValueType(storageKey, value, knownMap, options = {}) {
     if (value === null) return null;
 
     if (storageKey === knownMap.messages) {
@@ -358,7 +364,13 @@
       }
       const capsulesHelper = getCapsulesHelper();
       if (capsulesHelper && typeof capsulesHelper.validateMemoryCapsulesList === 'function') {
-        const listCheck = capsulesHelper.validateMemoryCapsulesList(value);
+        const validateOpts =
+          options && Number.isInteger(options.nowMs) && options.nowMs > 0
+            ? { nowMs: options.nowMs }
+            : undefined;
+        const listCheck = validateOpts
+          ? capsulesHelper.validateMemoryCapsulesList(value, validateOpts)
+          : capsulesHelper.validateMemoryCapsulesList(value);
         if (!listCheck.ok) {
           return listCheck.error;
         }
@@ -568,7 +580,7 @@
       if (normalizedCorrupted && hasOwn(normalizedCorrupted, k)) {
         continue;
       }
-      const errMsg = validateKeyValueType(k, parsed.keys[k], knownMap);
+      const errMsg = validateKeyValueType(k, parsed.keys[k], knownMap, options);
       if (errMsg) {
         return { ok: false, error: errMsg };
       }

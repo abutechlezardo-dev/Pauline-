@@ -930,6 +930,2409 @@
     return { associative, recentGeneral };
   }
 
+  const USE_MEMORY_CAPSULES_DEFAULT = false;
+  const MAX_SUPPORTING_CAPSULES = 2;
+  const MAX_SUPPORTING_CAPSULES_TOTAL_CHARS = 1000;
+
+  const GENERIC_CAPSULE_FILLER_WORDS = new Set([
+    'souvenir',
+    'souvenirs',
+    'ancien',
+    'ancienne',
+    'anciens',
+    'anciennes',
+    'general',
+    'generale',
+    'generaux',
+    'divers',
+    'diverse',
+    'diverses',
+    'chose',
+    'choses',
+    'moment',
+    'moments',
+    'info',
+    'infos',
+    'information',
+    'informations',
+    'detail',
+    'details',
+    'synthese',
+    'resume',
+    'capsule',
+    'capsules',
+    'note',
+    'notes',
+    'quotidien',
+    'quotidienne',
+    'sujet',
+    'sujets',
+    'element',
+    'elements',
+  ]);
+
+  const CONTRADICTION_NEGATION_TOKENS = new Set([
+    'pas',
+    'plus',
+    'jamais',
+    'detest',
+    'deteste',
+    'detester',
+    'evit',
+    'evite',
+    'eviter',
+    'allergique',
+  ]);
+
+  const CONTRADICTION_CHANGE_MARKERS = new Set([
+    'arrete',
+    'arreter',
+    'stoppe',
+    'stopper',
+    'fini',
+    'termine',
+    'quitte',
+    'vendu',
+    'demenage',
+    'demenager',
+    'remplace',
+    'change',
+    'desormais',
+    'maintenant',
+    'finalement',
+    'plutot',
+    'prefere',
+  ]);
+
+  const VERB_CANONICAL_STEMS = {
+    habite: '__v_habiter',
+    habites: '__v_habiter',
+    habitent: '__v_habiter',
+    habitais: '__v_habiter',
+    habitait: '__v_habiter',
+    habitaient: '__v_habiter',
+    habitez: '__v_habiter',
+    habitons: '__v_habiter',
+    habiter: '__v_habiter',
+    habitee: '__v_habiter',
+    habitees: '__v_habiter',
+    vis: '__v_vivre',
+    vit: '__v_vivre',
+    vivent: '__v_vivre',
+    vivais: '__v_vivre',
+    vivait: '__v_vivre',
+    vivaient: '__v_vivre',
+    vivez: '__v_vivre',
+    vivons: '__v_vivre',
+    vivre: '__v_vivre',
+    vecu: '__v_vivre',
+    vecue: '__v_vivre',
+    travaille: '__v_travailler',
+    travailles: '__v_travailler',
+    travaillent: '__v_travailler',
+    travaillais: '__v_travailler',
+    travaillait: '__v_travailler',
+    travaillaient: '__v_travailler',
+    travaillez: '__v_travailler',
+    travaillons: '__v_travailler',
+    travailler: '__v_travailler',
+    travail: '__v_travailler',
+    aime: '__v_aimer',
+    aimes: '__v_aimer',
+    aiment: '__v_aimer',
+    aimais: '__v_aimer',
+    aimait: '__v_aimer',
+    aimaient: '__v_aimer',
+    aimez: '__v_aimer',
+    aimons: '__v_aimer',
+    aimer: '__v_aimer',
+    adore: '__v_adorer',
+    adores: '__v_adorer',
+    adorent: '__v_adorer',
+    adorais: '__v_adorer',
+    adorait: '__v_adorer',
+    adoraient: '__v_adorer',
+    adorez: '__v_adorer',
+    adorons: '__v_adorer',
+    adorer: '__v_adorer',
+    prefere: '__v_preferer',
+    preferes: '__v_preferer',
+    preferent: '__v_preferer',
+    preferais: '__v_preferer',
+    preferait: '__v_preferer',
+    preferaient: '__v_preferer',
+    preferez: '__v_preferer',
+    preferons: '__v_preferer',
+    preferer: '__v_preferer',
+    joue: '__v_jouer',
+    joues: '__v_jouer',
+    jouent: '__v_jouer',
+    jouais: '__v_jouer',
+    jouait: '__v_jouer',
+    jouaient: '__v_jouer',
+    jouez: '__v_jouer',
+    jouons: '__v_jouer',
+    jouer: '__v_jouer',
+    pratique: '__v_pratiquer',
+    pratiques: '__v_pratiquer',
+    pratiquent: '__v_pratiquer',
+    pratiquais: '__v_pratiquer',
+    pratiquait: '__v_pratiquer',
+    pratiquaient: '__v_pratiquer',
+    pratiquez: '__v_pratiquer',
+    pratiquons: '__v_pratiquer',
+    pratiquer: '__v_pratiquer',
+    cuisine: '__v_cuisiner',
+    cuisines: '__v_cuisiner',
+    cuisinent: '__v_cuisiner',
+    cuisinais: '__v_cuisiner',
+    cuisinait: '__v_cuisiner',
+    cuisinaient: '__v_cuisiner',
+    cuisinez: '__v_cuisiner',
+    cuisinons: '__v_cuisiner',
+    cuisiner: '__v_cuisiner',
+    prepare: '__v_preparer',
+    prepares: '__v_preparer',
+    preparent: '__v_preparer',
+    preparais: '__v_preparer',
+    preparait: '__v_preparer',
+    preparaient: '__v_preparer',
+    preparez: '__v_preparer',
+    preparons: '__v_preparer',
+    preparer: '__v_preparer',
+    voyage: '__v_voyager',
+    voyages: '__v_voyager',
+    voyagent: '__v_voyager',
+    voyageais: '__v_voyager',
+    voyageait: '__v_voyager',
+    voyageaient: '__v_voyager',
+    voyagez: '__v_voyager',
+    voyageons: '__v_voyager',
+    voyager: '__v_voyager',
+    bois: '__v_boire',
+    boit: '__v_boire',
+    boivent: '__v_boire',
+    buvais: '__v_boire',
+    buvait: '__v_boire',
+    buvaient: '__v_boire',
+    buvez: '__v_boire',
+    buvons: '__v_boire',
+    boire: '__v_boire',
+    lis: '__v_lire',
+    lit: '__v_lire',
+    lisent: '__v_lire',
+    lisais: '__v_lire',
+    lisait: '__v_lire',
+    lisaient: '__v_lire',
+    lisez: '__v_lire',
+    lisons: '__v_lire',
+    lire: '__v_lire',
+    cours: '__v_courir',
+    court: '__v_courir',
+    courent: '__v_courir',
+    courais: '__v_courir',
+    courait: '__v_courir',
+    couraient: '__v_courir',
+    courez: '__v_courir',
+    courons: '__v_courir',
+    courir: '__v_courir',
+    peins: '__v_peindre',
+    peint: '__v_peindre',
+    peignent: '__v_peindre',
+    peignais: '__v_peindre',
+    peignait: '__v_peindre',
+    peignaient: '__v_peindre',
+    peignez: '__v_peindre',
+    peignons: '__v_peindre',
+    peindre: '__v_peindre',
+    dessine: '__v_dessiner',
+    dessines: '__v_dessiner',
+    dessinent: '__v_dessiner',
+    dessinais: '__v_dessiner',
+    dessinait: '__v_dessiner',
+    dessinaient: '__v_dessiner',
+    dessinez: '__v_dessiner',
+    dessinons: '__v_dessiner',
+    dessiner: '__v_dessiner',
+    ecoute: '__v_ecouter',
+    ecoutes: '__v_ecouter',
+    ecoutent: '__v_ecouter',
+    ecoutais: '__v_ecouter',
+    ecoutait: '__v_ecouter',
+    ecoutaient: '__v_ecouter',
+    ecoutez: '__v_ecouter',
+    ecoutons: '__v_ecouter',
+    ecouter: '__v_ecouter',
+    demenage: '__v_demenager',
+    demenages: '__v_demenager',
+    demenagent: '__v_demenager',
+    demenageais: '__v_demenager',
+    demenageait: '__v_demenager',
+    demenageaient: '__v_demenager',
+    demenagez: '__v_demenager',
+    demenageons: '__v_demenager',
+    demenager: '__v_demenager',
+    prends: '__v_prendre',
+    prend: '__v_prendre',
+    prennent: '__v_prendre',
+    prenais: '__v_prendre',
+    prenait: '__v_prendre',
+    prenaient: '__v_prendre',
+    prenez: '__v_prendre',
+    prenons: '__v_prendre',
+    prendre: '__v_prendre',
+    consomme: '__v_consommer',
+    consommes: '__v_consommer',
+    consomment: '__v_consommer',
+    consommais: '__v_consommer',
+    consommait: '__v_consommer',
+    consommaient: '__v_consommer',
+    consommez: '__v_consommer',
+    consommons: '__v_consommer',
+    consommer: '__v_consommer',
+  };
+
+  const LINKED_VERB_STEMS = {
+    __v_habiter: '__v_vivre',
+    __v_vivre: '__v_habiter',
+  };
+
+  const CAPSULE_ALLOWED_VERB_TOKENS = new Set(['vivre']);
+
+  const CONTRADICTION_HARD_NEG_VERBS = new Set([
+    'deteste',
+    'detester',
+    'evite',
+    'eviter',
+    'allergique',
+  ]);
+
+  const CONTRADICTION_TERMINATION_MARKERS = new Set([
+    'arret',
+    'arrete',
+    'arreter',
+    'stoppe',
+    'stopper',
+    'fini',
+    'termine',
+    'quitte',
+    'vendu',
+  ]);
+
+  const CONTRADICTION_SHIFT_MARKERS = new Set([
+    'demenage',
+    'demenager',
+    'remplace',
+    'change',
+    'desormais',
+    'maintenant',
+    'finalement',
+    'plutot',
+  ]);
+
+  const WORKPLACE_CATEGORY_TOKENS = new Set([
+    'boulangerie',
+    'cantine',
+    'restaurant',
+    'ecole',
+    'bureau',
+    'magasin',
+    'usine',
+    'banque',
+    'mairie',
+    'pharmacie',
+    'librairie',
+    'boutique',
+    'cafeteria',
+    'supermarche',
+    'bibliotheque',
+    'hotel',
+    'garage',
+    'atelier',
+    'studio',
+    'hopital',
+    'clinique',
+    'college',
+    'lycee',
+    'laboratoire',
+    'cabinet',
+    'agence',
+    'entrepot',
+    'patisserie',
+    'epicerie',
+    'restauration',
+    '__n_marche_lieu',
+  ]);
+
+  const POLARITY_VERB_STEMS = new Set(['__v_aimer', '__v_adorer', '__v_preferer']);
+
+  const MARCHER_VERB_FORMS = new Set([
+    'marcher',
+    'marches',
+    'marchent',
+    'marchais',
+    'marchait',
+    'marchaient',
+    'marchez',
+    'marchons',
+  ]);
+
+  const MARCHE_PLACE_PRECEDERS = new Set([
+    'au',
+    'du',
+    'le',
+    'un',
+    'ce',
+    'cet',
+    'aux',
+    'des',
+    'les',
+    'vieux',
+    'grand',
+    'petit',
+    'nouveau',
+    'bon',
+    'beau',
+  ]);
+
+  const PLACE_PREPOSITIONS = new Set(['a', 'en', 'au', 'aux']);
+  const PLACE_STOP_WORDS = new Set([
+    'pres',
+    'proche',
+    'dans',
+    'avec',
+    'pour',
+    'chez',
+    'sur',
+    'sous',
+    'vers',
+    'depuis',
+    'pendant',
+    'entre',
+    'tout',
+    'toute',
+    'tous',
+    'tres',
+    'mon',
+    'ma',
+    'mes',
+    'son',
+    'sa',
+    'ses',
+    'leur',
+    'notre',
+    'votre',
+    'un',
+    'une',
+    'des',
+    'le',
+    'la',
+    'les',
+    'quartier',
+    'centre',
+    'studio',
+    'appartement',
+    'maison',
+    'logement',
+    'equipe',
+    'ville',
+    'campagne',
+  ]);
+
+  function tokenizeAccentAwareForCapsules(rawText) {
+    const lower = String(rawText || '')
+      .toLowerCase()
+      .replace(/[’']/g, ' ')
+      .replace(/[^a-zà-ÿ0-9\s-]/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!lower) return [];
+    const rawTokens = lower.split(/[\s-]+/).filter(Boolean);
+    const out = [];
+    for (let i = 0; i < rawTokens.length; i += 1) {
+      const tok = rawTokens[i];
+      if (tok === 'marché' || tok === 'marchés') {
+        out.push('__n_marche_lieu');
+        continue;
+      }
+      const norm = normalizeText(tok);
+      if (!norm) continue;
+      if (norm === 'marche') {
+        const prevNorm = i > 0 ? normalizeText(rawTokens[i - 1]) : '';
+        if (MARCHE_PLACE_PRECEDERS.has(prevNorm)) {
+          out.push('__n_marche_lieu');
+        } else {
+          out.push('marche');
+        }
+        continue;
+      }
+      out.push(norm);
+    }
+    return out;
+  }
+
+  const EXCLUSIVE_FACT_ANCHOR_TOKENS = new Set([
+    '__anchor_habitation',
+    '__v_habiter',
+    '__v_vivre',
+    '__v_travailler',
+    '__v_demenager',
+    'habite',
+    'vit',
+    'travaille',
+    'metier',
+    'poste',
+    'ville',
+    'voiture',
+    'logement',
+    'appartement',
+  ]);
+
+  function normalizeTokenStemForCapsules(token) {
+    const clean = String(token || '').trim().toLowerCase();
+    if (!clean) return '';
+    if (clean === '__n_marche_lieu') return '__n_marche_lieu';
+    if (MARCHER_VERB_FORMS.has(clean) || clean === 'marche') return '__v_marcher';
+    if (Object.prototype.hasOwnProperty.call(VERB_CANONICAL_STEMS, clean)) {
+      return VERB_CANONICAL_STEMS[clean];
+    }
+    if (clean.length >= 6 && !/(?:ment|ments|ude|udes|age|ages|tion|tions|sion|sions)$/.test(clean)) {
+      const stripped = clean.replace(
+        /(?:aient|eront|erait|erez|erai|eras|ions|ais|ait|iez|ent|era|ons|es|ez|er|e)$/,
+        ''
+      );
+      if (stripped !== clean && stripped.length >= 5) {
+        return stripped;
+      }
+    }
+    return clean;
+  }
+
+  function toContradictionStem(token) {
+    const stem = normalizeTokenStemForCapsules(token);
+    if (stem === '__v_habiter' || stem === '__v_vivre' || stem === '__v_demenager') {
+      return '__anchor_habitation';
+    }
+    return stem;
+  }
+
+  function getCapsuleCombinedText(cap) {
+    if (!cap || typeof cap !== 'object') return '';
+    return [
+      cap.summaryText || '',
+      ...(Array.isArray(cap.facts) ? cap.facts : []),
+      ...(Array.isArray(cap.people) ? cap.people : []),
+      ...(Array.isArray(cap.places) ? cap.places : []),
+    ].join(' ');
+  }
+
+  function resolveCapsulesHelperForContext(explicitHelper) {
+    if (explicitHelper && typeof explicitHelper.validateMemoryCapsule === 'function') {
+      return explicitHelper;
+    }
+    if (typeof window !== 'undefined' && window && window.PaulineCapsules) {
+      return window.PaulineCapsules;
+    }
+    if (typeof globalThis !== 'undefined' && globalThis && globalThis.PaulineCapsules) {
+      return globalThis.PaulineCapsules;
+    }
+    if (typeof require === 'function') {
+      try {
+        return require('./pauline-capsules.js');
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  const CAPSULE_GRAMMATICAL_STOPWORDS = new Set([
+    'les', 'des', 'aux', 'ses', 'ces', 'mes', 'tes', 'nos', 'vos',
+    'mon', 'ton', 'son', 'une', 'par', 'sur', 'sous', 'est', 'ont',
+    'ete', 'lui', 'eux', 'ils', 'elles', 'qui', 'que', 'quoi', 'dont',
+    'cet', 'cette', 'aucun', 'aucune', 'car', 'ici', 'oui', 'non',
+  ]);
+
+  function extractSpecificKeywords(text) {
+    const tokens = tokenizeAccentAwareForCapsules(text);
+    const out = [];
+    const seen = new Set();
+    for (let i = 0; i < tokens.length; i += 1) {
+      const kw = tokens[i];
+      if (!kw) continue;
+      if (kw === '__n_marche_lieu') {
+        if (!seen.has(kw)) {
+          seen.add(kw);
+          out.push(kw);
+        }
+        continue;
+      }
+      if (
+        kw.length < 3 ||
+        (FRENCH_STOPWORDS.has(kw) && !CAPSULE_ALLOWED_VERB_TOKENS.has(kw)) ||
+        CAPSULE_GRAMMATICAL_STOPWORDS.has(kw) ||
+        GENERIC_CAPSULE_FILLER_WORDS.has(kw) ||
+        seen.has(kw)
+      ) {
+        continue;
+      }
+      seen.add(kw);
+      out.push(kw);
+    }
+    return out;
+  }
+
+  function formatCapsuleEpochDateParis(epochMs) {
+    if (typeof epochMs !== 'number' || !Number.isFinite(epochMs)) return 'date inconnue';
+    try {
+      return getParisParts(new Date(epochMs)).isoDate;
+    } catch {
+      return 'date inconnue';
+    }
+  }
+
+  function buildCapsulePromptSummaryLine(cap) {
+    const fromIso = formatCapsuleEpochDateParis(cap.fromCreatedAt);
+    const toIso = formatCapsuleEpochDateParis(cap.toCreatedAt);
+    const parts = [];
+    if (typeof cap.summaryText === 'string' && cap.summaryText.trim()) {
+      parts.push(cap.summaryText.trim().replace(/\s+/g, ' '));
+    } else if (Array.isArray(cap.facts) && cap.facts.length > 0) {
+      parts.push(cap.facts.map((f) => String(f || '').trim()).filter(Boolean).join(' ; '));
+    }
+    if (Array.isArray(cap.people) && cap.people.length > 0) {
+      parts.push('personnes : ' + cap.people.map((p) => String(p || '').trim()).filter(Boolean).join(', '));
+    }
+    if (Array.isArray(cap.places) && cap.places.length > 0) {
+      parts.push('lieux : ' + cap.places.map((p) => String(p || '').trim()).filter(Boolean).join(', '));
+    }
+    if (typeof cap.summaryText === 'string' && cap.summaryText.trim() && Array.isArray(cap.facts) && cap.facts.length > 0) {
+      parts.push('faits : ' + cap.facts.slice(0, 4).map((f) => String(f || '').trim()).filter(Boolean).join(' ; '));
+    }
+    const body = parts.filter(Boolean).join(' | ');
+    if (!body) return '';
+    return '- [Période du ' + fromIso + ' au ' + toIso + '] ' + body;
+  }
+
+  const PROSPECTIVE_INTENT_PATTERN =
+    /(?:^|[\s'’])(?:envisage\w*|prevoi[st]|prevoient|prevu\w*|projet(?:te\w*|ter)|souhaite\w*|voudr(?:ai|ais|ait|ions|iez|aient)(?:\s+bien)?|aimer(?:ai|ais|ait|ions|iez|aient)(?:\s+bien)?|espere\w*|songe\w*|hesite\w*|peut[- ]etre|eventuellement|hypotheti\w*|pense\s+(?:a\s+)?(?:demenager|quitter|arreter|changer|partir)|compte\s+(?:demenager|quitter|arreter|changer|partir)|veux\s+(?:demenager|quitter|arreter|changer|partir)|veut\s+(?:demenager|quitter|arreter|changer|partir))(?=$|[\s'’.,;:!?()])/i;
+
+  const SMART_ET_SPLIT_RHS_PATTERN =
+    /^(?:ne\b|n['’]|j['’]|pas\b|plus\b|jamais\b|a\s+(?:arret|stopp|fini|termin|quitt|vendu|demenag|chang|remplac)|habite\w*|vit\b|viv\w*|travaill\w*|aime\w*|ador\w*|detest\w*|evit\w*|prefer\w*|joue\w*|pratiq\w*|boit\b|bois\b|mange\w*|demenag\w*|arret\w*|stopp\w*|quitt\w*|envisag\w*|souhait\w*|pense\w*|compte\w*|veut\b|veux\b|voudr\w*|est\b|va\b|fait\b|marche\w*|cour[st]\b|lit\b|lis\b|peint\b|dessin\w*|ecout\w*|cuisin\w*|prepar\w*|voyag\w*|je\b|tu\b|il\b|elle\b|on\b|nous\b|vous\b|ils\b|elles\b)/i;
+
+  const NEGATION_TEMPORAL_FILLER_STEMS = new Set([
+    'depuis',
+    'mois',
+    'dernier',
+    'derniere',
+    'semaine',
+    'semaines',
+    'annee',
+    'annees',
+    'hier',
+    'maintenant',
+    'desormais',
+    'arret',
+    'pause',
+    'cause',
+    'longtemps',
+    'toujours',
+    'jamais',
+  ]);
+
+  const CIRCUMSTANTIAL_COMPLEMENT_STOPWORDS = new Set([
+    'de',
+    'du',
+    'des',
+    'le',
+    'la',
+    'les',
+    'un',
+    'une',
+    'au',
+    'aux',
+    'en',
+    'et',
+    'ou',
+    'mais',
+    'car',
+    'donc',
+    'puis',
+    'alors',
+    'pour',
+    'avec',
+    'sans',
+    'par',
+    'dans',
+    'sur',
+    'sous',
+    'chez',
+    'vers',
+    'qui',
+    'que',
+    'ne',
+    'pas',
+    'plus',
+    'jamais',
+    'toujours',
+    'ce',
+    'cet',
+    'cette',
+    'ces',
+    'mon',
+    'ma',
+    'mes',
+    'ton',
+    'ta',
+    'tes',
+    'son',
+    'sa',
+    'ses',
+    'je',
+    'tu',
+    'il',
+    'elle',
+    'on',
+    'nous',
+    'vous',
+    'ils',
+    'elles',
+    'est',
+    'suis',
+    'sont',
+    'avoir',
+    'etre',
+    'tout',
+    'tous',
+    'toute',
+    'toutes',
+    'rien',
+    'cela',
+    'ca',
+    'quoi',
+    'meme',
+    'aussi',
+  ]);
+
+  const CIRCUMSTANTIAL_RULES = [
+    // Condition explicite : "en cas de stress", "en cas d'insomnie", "en cas d'orage"
+    {
+      regex: /\ben\s+cas\s+(?:de|d)\s+([a-z][a-z0-9-]{2,})\b/g,
+      build: (m) => {
+        const comp = m[1];
+        if (CIRCUMSTANTIAL_COMPLEMENT_STOPWORDS.has(comp)) return null;
+        return {
+          raw: m[0],
+          category: 'condition',
+          complement: comp,
+          canonicalKey: 'cond:en_cas:' + comp,
+          parentKeys: [],
+          scopeTokens: ['cas', comp],
+        };
+      },
+    },
+    // Moment précis imbriqué : "tard le soir" (sous-portée de "le soir" et "tard")
+    {
+      regex: /\btard\s+le\s+soir\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'tard le soir',
+        canonicalKey: 'moment:soir:tard',
+        parentKeys: ['moment:soir', 'moment:tard'],
+        scopeTokens: ['tard'],
+      }),
+    },
+    // Moments / périodes fixes avec équivalences simples et sûres
+    {
+      regex: /\b(?:le\s+soir|en\s+soiree)\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'soir',
+        canonicalKey: 'moment:soir',
+        parentKeys: [],
+        scopeTokens: m[0].indexOf('soiree') !== -1 ? ['soiree'] : [],
+      }),
+    },
+    {
+      regex: /\b(?:le\s+matin|en\s+matinee)\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'matin',
+        canonicalKey: 'moment:matin',
+        parentKeys: [],
+        scopeTokens: m[0].indexOf('matinee') !== -1 ? ['matinee'] : [],
+      }),
+    },
+    {
+      regex: /\b(?:a|le)\s+midi\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'midi',
+        canonicalKey: 'moment:midi',
+        parentKeys: [],
+        scopeTokens: [],
+      }),
+    },
+    {
+      regex: /\bl\s+apres[- ]?midi\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'apres-midi',
+        canonicalKey: 'moment:apres-midi',
+        parentKeys: [],
+        scopeTokens: ['apres', 'apres-midi'],
+      }),
+    },
+    {
+      regex: /\bla\s+nuit\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'nuit',
+        canonicalKey: 'moment:nuit',
+        parentKeys: [],
+        scopeTokens: [],
+      }),
+    },
+    {
+      regex: /\ble\s+week[- ]?end\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'week-end',
+        canonicalKey: 'moment:week-end',
+        parentKeys: [],
+        scopeTokens: ['week', 'end', 'week-end'],
+      }),
+    },
+    {
+      regex: /\ben\s+semaine\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'semaine',
+        canonicalKey: 'moment:semaine',
+        parentKeys: [],
+        scopeTokens: ['semaine'],
+      }),
+    },
+    {
+      regex: /\ble\s+(lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: m[1],
+        canonicalKey: 'moment:jour:' + m[1],
+        parentKeys: [],
+        scopeTokens: [m[1]],
+      }),
+    },
+    {
+      regex: /\ben\s+(hiver|ete|automne|printemps)\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: m[1],
+        canonicalKey: 'moment:saison:' + m[1],
+        parentKeys: [],
+        scopeTokens: [m[1]],
+      }),
+    },
+    // État / lieu / contexte d'usage
+    {
+      regex: /\ba\s+jeun\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'state',
+        complement: 'jeun',
+        canonicalKey: 'state:a_jeun',
+        parentKeys: [],
+        scopeTokens: ['jeun'],
+      }),
+    },
+    {
+      regex: /\ben\s+(voyage|voiture|public|vacances)\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'location',
+        complement: m[1],
+        canonicalKey: 'location:' + m[1],
+        parentKeys: [],
+        scopeTokens: [m[1]],
+      }),
+    },
+    {
+      regex: /\bau\s+(travail|bureau|lit|coucher|reveil|repas|volant)\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'location',
+        complement: m[1],
+        canonicalKey: 'location:' + m[1],
+        parentKeys: [],
+        scopeTokens: [m[1]],
+      }),
+    },
+    // Relations temporelles / durées complètes : "après le repas", "avant de conduire", "pendant le travail"
+    {
+      regex:
+        /\b(apres|avant|pendant)\s+(?:de|du|des|d|le|la|les|l|un|une|mon|ma|mes|son|sa|ses|avoir)\s+([a-z][a-z0-9-]{2,})\b/g,
+      build: (m) => {
+        const rel = m[1];
+        const comp = m[2];
+        if (CIRCUMSTANTIAL_COMPLEMENT_STOPWORDS.has(comp)) return null;
+        return {
+          raw: m[0],
+          category: rel === 'pendant' ? 'duration' : 'relative_time',
+          complement: comp,
+          canonicalKey: (rel === 'pendant' ? 'dur:' : 'rel:') + rel + ':' + comp,
+          parentKeys: [],
+          scopeTokens: rel === 'apres' ? [rel, comp] : [comp],
+        };
+      },
+    },
+    // Formes courtes sans article : "après effort", "après blessure"
+    {
+      regex: /\b(apres|avant|pendant)\s+([a-z][a-z0-9-]{2,})\b/g,
+      build: (m) => {
+        const rel = m[1];
+        const comp = m[2];
+        if (CIRCUMSTANTIAL_COMPLEMENT_STOPWORDS.has(comp) || comp === 'midi') return null;
+        return {
+          raw: m[0],
+          category: rel === 'pendant' ? 'duration' : 'relative_time',
+          complement: comp,
+          canonicalKey: (rel === 'pendant' ? 'dur:' : 'rel:') + rel + ':' + comp,
+          parentKeys: [],
+          scopeTokens: rel === 'apres' ? [rel, comp] : [comp],
+        };
+      },
+    },
+    // Subordonnées circonstancielles bornées à un seul prédicat : "quand je suis fatigué", "lorsque je conduis"
+    {
+      regex:
+        /\b(?:quand|lorsque)\s+(?:je|tu|il|elle|on|nous|vous|ils|elles)\s+(?:(suis|est|es|sommes|etes|sont|me\s+sens|se\s+sent)\s+)?([a-z][a-z0-9-]{2,})\b/g,
+      build: (m) => {
+        const isState = Boolean(m[1]);
+        const comp = m[2];
+        if (CIRCUMSTANTIAL_COMPLEMENT_STOPWORDS.has(comp)) return null;
+        return {
+          raw: m[0],
+          category: 'subordinate',
+          complement: comp,
+          canonicalKey: (isState ? 'sub:etat:' : 'sub:action:') + comp,
+          parentKeys: [],
+          scopeTokens: ['lorsque', comp],
+        };
+      },
+    },
+    // Fréquence atténuée et "tard" autonome
+    {
+      regex: /\btard\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'moment',
+        complement: 'tard',
+        canonicalKey: 'moment:tard',
+        parentKeys: [],
+        scopeTokens: ['tard'],
+      }),
+    },
+    {
+      regex: /\b(parfois|rarement)\b/g,
+      build: (m) => ({
+        raw: m[0],
+        category: 'frequency',
+        complement: m[1],
+        canonicalKey: 'freq:' + m[1],
+        parentKeys: [],
+        scopeTokens: [m[1]],
+      }),
+    },
+  ];
+
+  const UNCONDITIONAL_RESTRICTION_PATTERN =
+    /\b(?:toujours|systematiquement|jamais|absolument|completement|totalement)\b/;
+
+  const ABSOLUTE_RESTRICTION_MARKER_PATTERN =
+    /\b(?:systematiquement|jamais|absolument|completement|totalement)\b/;
+
+  function extractCircumstantialScopes(segNorm) {
+    const scopes = [];
+    if (!segNorm) return scopes;
+    const claimedSpans = [];
+    const seenKeys = new Set();
+    const isSpanClaimed = (start, end) => {
+      for (let i = 0; i < claimedSpans.length; i += 1) {
+        const sp = claimedSpans[i];
+        if (start < sp[1] && end > sp[0]) return true;
+      }
+      return false;
+    };
+    for (let r = 0; r < CIRCUMSTANTIAL_RULES.length; r += 1) {
+      const rule = CIRCUMSTANTIAL_RULES[r];
+      rule.regex.lastIndex = 0;
+      let m;
+      while ((m = rule.regex.exec(segNorm)) !== null) {
+        const start = m.index;
+        const end = start + m[0].length;
+        if (isSpanClaimed(start, end)) continue;
+        const built = rule.build(m);
+        if (!built) continue;
+        claimedSpans.push([start, end]);
+        if (!seenKeys.has(built.canonicalKey)) {
+          seenKeys.add(built.canonicalKey);
+          scopes.push({
+            raw: built.raw.replace(/\s+/g, ' ').trim(),
+            category: built.category,
+            complement: built.complement,
+            canonicalKey: built.canonicalKey,
+            parentKeys: built.parentKeys || [],
+            scopeTokens: built.scopeTokens || [],
+          });
+        }
+      }
+    }
+    return scopes;
+  }
+
+  function compareCircumstantialScopes(scopesA, scopesB) {
+    const listA = Array.isArray(scopesA) ? scopesA : [];
+    const listB = Array.isArray(scopesB) ? scopesB : [];
+    if (listA.length === 0 || listB.length === 0) {
+      return { relation: 'disjoint', matchedTokens: new Set() };
+    }
+    let hasExact = false;
+    let hasOverlap = false;
+    const matchedTokens = new Set();
+    for (let i = 0; i < listA.length; i += 1) {
+      const a = listA[i];
+      for (let j = 0; j < listB.length; j += 1) {
+        const b = listB[j];
+        if (a.canonicalKey === b.canonicalKey) {
+          hasExact = true;
+          a.scopeTokens.forEach((tok) => matchedTokens.add(tok));
+          b.scopeTokens.forEach((tok) => matchedTokens.add(tok));
+        } else if (
+          a.parentKeys.indexOf(b.canonicalKey) !== -1 ||
+          b.parentKeys.indexOf(a.canonicalKey) !== -1
+        ) {
+          hasOverlap = true;
+          a.scopeTokens.forEach((tok) => matchedTokens.add(tok));
+          b.scopeTokens.forEach((tok) => matchedTokens.add(tok));
+        }
+      }
+    }
+    if (hasExact) return { relation: 'exact', matchedTokens };
+    if (hasOverlap) return { relation: 'overlap', matchedTokens };
+    return { relation: 'disjoint', matchedTokens };
+  }
+
+  function normalizePlaceNamePreserveHyphen(rawPlace) {
+    const cleaned = String(rawPlace || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[’']/g, ' ')
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .replace(/\s*-\s*/g, '-')
+      .replace(/\s+/g, ' ')
+      .replace(/^-+|-+$/g, '')
+      .trim();
+    return cleaned;
+  }
+
+  function extractPreferenceFromClauseText(segment) {
+    const preferred = new Set();
+    const excluded = new Set();
+    const normSeg = normalizePlaceNamePreserveHyphen(segment);
+    if (!/\bprefer(?:e|er|es|ent|ais|ait|aient|ez|ons)\b/.test(normSeg)) {
+      return { preferred, excluded };
+    }
+    const compMatch = normSeg.match(
+      /\bprefer(?:e|er|es|ent|ais|ait|aient|ez|ons)\s+(.+?)\s+(?:plutot\s+que|au\s+lieu\s+d[eu]?|a\s+la\s+place\s+d[eu]?)\s+(.+)$/
+    );
+    if (compMatch) {
+      extractSpecificKeywords(compMatch[1]).forEach((kw) => {
+        const st = toContradictionStem(kw);
+        if (st && st !== '__v_preferer' && !CONTRADICTION_CHANGE_MARKERS.has(st)) {
+          preferred.add(st);
+        }
+      });
+      extractSpecificKeywords(compMatch[2]).forEach((kw) => {
+        const st = toContradictionStem(kw);
+        if (st && st !== '__v_preferer' && !CONTRADICTION_CHANGE_MARKERS.has(st)) {
+          excluded.add(st);
+        }
+      });
+      return { preferred, excluded };
+    }
+    const simpleMatch = normSeg.match(/\bprefer(?:e|er|es|ent|ais|ait|aient|ez|ons)\s+(.+)$/);
+    if (simpleMatch) {
+      extractSpecificKeywords(simpleMatch[1]).forEach((kw) => {
+        const st = toContradictionStem(kw);
+        if (st && st !== '__v_preferer' && !CONTRADICTION_CHANGE_MARKERS.has(st)) {
+          preferred.add(st);
+        }
+      });
+    }
+    return { preferred, excluded };
+  }
+
+  function splitSegmentOnSmartEt(segment) {
+    const etRegex = /\s+\bet\b\s+/gi;
+    const parts = [];
+    let lastIndex = 0;
+    let match;
+    while ((match = etRegex.exec(segment)) !== null) {
+      const rhs = segment.slice(match.index + match[0].length).trim();
+      const rhsNorm = normalizePlaceNamePreserveHyphen(rhs);
+      if (rhs && (SMART_ET_SPLIT_RHS_PATTERN.test(rhs) || SMART_ET_SPLIT_RHS_PATTERN.test(rhsNorm))) {
+        const lhs = segment.slice(lastIndex, match.index).trim();
+        if (lhs) parts.push(lhs);
+        lastIndex = match.index + match[0].length;
+      }
+    }
+    const tail = segment.slice(lastIndex).trim();
+    if (tail) parts.push(tail);
+    return parts.length > 0 ? parts : [segment];
+  }
+
+  const ELLIPTIC_COORD_NP_START_PATTERN =
+    /^(?:le|la|les|l['’\s]|un|une|du|des|de\s+la|de\s+l['’\s]|de\s+|d['’\s]|au|aux|ni\s+)\s*[a-zà-ÿ]{2,}/i;
+
+  function hasNonScopeContentWords(partText, scopes) {
+    const partNorm = normalizePlaceNamePreserveHyphen(partText);
+    if (!partNorm) return false;
+    let remaining = partNorm;
+    for (let i = 0; i < scopes.length; i += 1) {
+      const raw = scopes[i].raw;
+      if (raw) {
+        remaining = remaining.replace(raw, ' ');
+      }
+    }
+    const spec = extractSpecificKeywords(remaining);
+    return spec.some((kw) => {
+      const st = toContradictionStem(kw);
+      return (
+        st &&
+        !EXCLUSIVE_FACT_ANCHOR_TOKENS.has(st) &&
+        !CONTRADICTION_NEGATION_TOKENS.has(st) &&
+        !CONTRADICTION_CHANGE_MARKERS.has(st) &&
+        !NEGATION_TEMPORAL_FILLER_STEMS.has(st) &&
+        !POLARITY_VERB_STEMS.has(st)
+      );
+    });
+  }
+
+  function splitEllipticCoordinatedObjectScopes(segment, inheritedHasNegCue, forceNegObjectSplit) {
+    const segNormAll = normalizePlaceNamePreserveHyphen(segment);
+    const hasNegCue =
+      Boolean(inheritedHasNegCue) ||
+      /\b(?:ne|pas|plus|jamais|ni|evit\w*|detest\w*)\b/.test(segNormAll) ||
+      /(?:^|\s)n['’]\s*[a-zà-ÿ]+/i.test(segment);
+    const coordRegex = /\s+\b(et|ni)\b\s+/gi;
+    const pieces = [];
+    let lastIndex = 0;
+    let match;
+    let didSplit = false;
+    while ((match = coordRegex.exec(segment)) !== null) {
+      const sep = match[1].toLowerCase();
+      const lhs = segment.slice(lastIndex, match.index).trim();
+      const rhs = segment.slice(match.index + match[0].length).trim();
+      if (!lhs || !rhs) continue;
+      if (sep === 'et' && !ELLIPTIC_COORD_NP_START_PATTERN.test(rhs)) continue;
+      if (sep === 'ni') {
+        if (!/^[a-zà-ÿ]{2,}/i.test(rhs)) continue;
+        // Ne couper que sur les "ni" suivants d'une énumération ("ni X ni Y"), pas avant le premier "ni"
+        if (!/\bni\b/i.test(lhs)) continue;
+      }
+      const lhsScopes = extractCircumstantialScopes(normalizePlaceNamePreserveHyphen(lhs));
+      const rhsScopes = extractCircumstantialScopes(normalizePlaceNamePreserveHyphen(rhs));
+      const lhsHasObj = hasNonScopeContentWords(lhs, lhsScopes);
+      const rhsHasObj = hasNonScopeContentWords(rhs, rhsScopes);
+      if (!lhsHasObj || !rhsHasObj) continue;
+      // Scinder si chaque objet porte une circonstance propre (A4/A5/A7/A8/A9/B6),
+      // ou si la partie gauche porte une circonstance qui ne doit pas contaminer la droite (A1/A2/A3),
+      // ou si une négation coordonne un objet non borné et un objet circonstancié ("évite le sucre et le café le soir"),
+      // ou si une continuation négative coordonne plusieurs objets ("de poisson et de fromage").
+      const shouldSplit =
+        (lhsScopes.length > 0 && rhsScopes.length > 0) ||
+        (lhsScopes.length > 0 && rhsScopes.length === 0) ||
+        (hasNegCue && lhsScopes.length === 0 && rhsScopes.length > 0) ||
+        (Boolean(forceNegObjectSplit) && hasNegCue);
+      if (shouldSplit) {
+        pieces.push(lhs);
+        lastIndex = match.index + match[0].length;
+        didSplit = true;
+      }
+    }
+    if (!didSplit) return [segment];
+    const tail = segment.slice(lastIndex).trim();
+    if (tail) pieces.push(tail);
+    return pieces.length > 0 ? pieces : [segment];
+  }
+
+  function mergeCircumstantialScopesList(targetList, extraList) {
+    const out = Array.isArray(targetList) ? targetList.slice() : [];
+    const seen = new Set(out.map((s) => s.canonicalKey));
+    const extras = Array.isArray(extraList) ? extraList : [];
+    for (let i = 0; i < extras.length; i += 1) {
+      if (!seen.has(extras[i].canonicalKey)) {
+        seen.add(extras[i].canonicalKey);
+        out.push(extras[i]);
+      }
+    }
+    return out;
+  }
+
+  const NON_QUALIFIER_CONTEXT_STEMS = new Set([
+    'maison',
+    'parc',
+    'jardin',
+    'terrasse',
+    'cuisine',
+    'salon',
+    'chambre',
+    'bureau',
+    'travail',
+    'ecole',
+    'college',
+    'lycee',
+    'universite',
+    'magasin',
+    'supermarche',
+    'restaurant',
+    'atelier',
+    'garage',
+    'hotel',
+    'studio',
+    'appartement',
+    'logement',
+    'ami',
+    'amis',
+    'copain',
+    'copains',
+    'copine',
+    'copines',
+    'famille',
+    'collegue',
+    'collegues',
+    'proche',
+    'proches',
+    'seul',
+    'seule',
+    'seuls',
+    'seules',
+  ]);
+
+  function extractObjectQualifierStems(segNorm, coreStems, scopes) {
+    const scopeStemSet = new Set();
+    const list = Array.isArray(scopes) ? scopes : [];
+    for (let i = 0; i < list.length; i += 1) {
+      const s = list[i];
+      if (s && s.raw) {
+        tokenizeAccentAwareForCapsules(s.raw).forEach((t) => {
+          const st = toContradictionStem(t);
+          if (st) scopeStemSet.add(st);
+        });
+      }
+      if (s && Array.isArray(s.scopeTokens)) {
+        s.scopeTokens.forEach((t) => {
+          const st = toContradictionStem(t);
+          if (st) scopeStemSet.add(st);
+        });
+      }
+    }
+    const sansReplaced = new Set();
+    const sansAdditions = [];
+    const sansRegex = /\bsans\s+([a-z][a-z0-9-]{2,})\b/g;
+    let sm;
+    while ((sm = sansRegex.exec(segNorm || '')) !== null) {
+      const st = toContradictionStem(sm[1]);
+      if (st && !NON_QUALIFIER_CONTEXT_STEMS.has(st)) {
+        sansReplaced.add(st);
+        sansAdditions.push('__sans_' + st);
+      }
+    }
+    const out = new Set();
+    coreStems.forEach((s) => {
+      if (
+        !s ||
+        s.startsWith('__v_') ||
+        scopeStemSet.has(s) ||
+        sansReplaced.has(s) ||
+        NON_QUALIFIER_CONTEXT_STEMS.has(s)
+      ) {
+        return;
+      }
+      if (NEGATION_TEMPORAL_FILLER_STEMS.has(s) || s === 'sans') return;
+      out.add(s);
+    });
+    for (let i = 0; i < sansAdditions.length; i += 1) {
+      out.add(sansAdditions[i]);
+    }
+    return out;
+  }
+
+  function extractInlineExceptionsNonGreedy(chunk) {
+    // Découpe de manière non gloutonne sur toutes les occurrences de "sauf" / "même" en fin de segment
+    const modRegex = /\s+\b(sauf|m[eê]me)\b\s+/gi;
+    const markers = [];
+    let mm;
+    while ((mm = modRegex.exec(chunk)) !== null) {
+      markers.push({
+        kind: normalizePlaceNamePreserveHyphen(mm[1]) === 'sauf' ? 'sauf' : 'meme',
+        start: mm.index,
+        contentStart: mm.index + mm[0].length,
+      });
+    }
+    if (markers.length === 0) {
+      return { body: chunk, excludedScopes: [], extraScopes: [] };
+    }
+    let body = chunk;
+    let cutIndex = chunk.length;
+    const excludedScopes = [];
+    const extraScopes = [];
+    for (let k = markers.length - 1; k >= 0; k -= 1) {
+      const mk = markers[k];
+      const modText = chunk.slice(mk.contentStart, cutIndex).trim();
+      const normMod = normalizePlaceNamePreserveHyphen(modText);
+      if (mk.kind === 'sauf') {
+        const exScopes = extractCircumstantialScopes(normMod);
+        if (exScopes.length > 0 && !hasNonScopeContentWords(normMod, exScopes)) {
+          exScopes.forEach((sc) => excludedScopes.unshift(sc));
+          cutIndex = mk.start;
+          body = chunk.slice(0, cutIndex).trim();
+        }
+      } else {
+        const addScopes = extractCircumstantialScopes(normMod);
+        if (addScopes.length > 0 && !hasNonScopeContentWords(normMod, addScopes)) {
+          addScopes.forEach((sc) => extraScopes.unshift(sc));
+          cutIndex = mk.start;
+          body = chunk.slice(0, cutIndex).trim();
+        }
+      }
+    }
+    return { body, excludedScopes, extraScopes };
+  }
+
+  function isAutonomousClauseStart(chunk) {
+    const normChunk = normalizePlaceNamePreserveHyphen(chunk);
+    return SMART_ET_SPLIT_RHS_PATTERN.test(chunk) || SMART_ET_SPLIT_RHS_PATTERN.test(normChunk);
+  }
+
+  function preprocessCoarseClauseExceptions(rawText) {
+    // Séparer proprement les clauses majeures tout en conservant les groupes de coordination à virgule
+    const majorParts = String(rawText || '').split(
+      /\s*(?:[;.!?()|]+|\b(?:mais|par contre|en revanche|tandis que|alors que|pourtant|toutefois)\b)\s*/i
+    );
+    const out = [];
+    let nextCoordGroupId = 1;
+    for (let i = 0; i < majorParts.length; i += 1) {
+      const part = majorParts[i].trim();
+      if (!part) continue;
+      let currentGroupId = 0;
+      const commaParts = part.split(/\s*,\s*/);
+      for (let c = 0; c < commaParts.length; c += 1) {
+        const chunk = commaParts[c].trim();
+        if (!chunk) continue;
+        const normChunk = normalizePlaceNamePreserveHyphen(chunk);
+        const saufOnly = normChunk.match(/^sauf\s+(.+)$/);
+        if (saufOnly && out.length > 0) {
+          const exScopes = extractCircumstantialScopes(saufOnly[1]);
+          if (exScopes.length > 0) {
+            out[out.length - 1].excludedScopes = mergeCircumstantialScopesList(
+              out[out.length - 1].excludedScopes,
+              exScopes
+            );
+            continue;
+          }
+        }
+        const memeOnly = normChunk.match(/^meme\s+(.+)$/);
+        if (memeOnly && out.length > 0) {
+          const addScopes = extractCircumstantialScopes(memeOnly[1]);
+          if (addScopes.length > 0 && !hasNonScopeContentWords(memeOnly[1], addScopes)) {
+            out[out.length - 1].extraScopes = mergeCircumstantialScopesList(
+              out[out.length - 1].extraScopes,
+              addScopes
+            );
+            continue;
+          }
+        }
+        // Virgule facultative avant "et <GN>" : fusionner avec le segment précédent pour garder une portée identique
+        const commaEtNp = chunk.match(/^et\s+(.+)$/i);
+        if (
+          commaEtNp &&
+          out.length > 0 &&
+          ELLIPTIC_COORD_NP_START_PATTERN.test(commaEtNp[1].trim()) &&
+          !isAutonomousClauseStart(commaEtNp[1].trim())
+        ) {
+          const extracted = extractInlineExceptionsNonGreedy(chunk);
+          out[out.length - 1].text = out[out.length - 1].text + ' ' + extracted.body;
+          if (extracted.excludedScopes.length > 0) {
+            out[out.length - 1].excludedScopes = mergeCircumstantialScopesList(
+              out[out.length - 1].excludedScopes,
+              extracted.excludedScopes
+            );
+          }
+          if (extracted.extraScopes.length > 0) {
+            out[out.length - 1].extraScopes = mergeCircumstantialScopesList(
+              out[out.length - 1].extraScopes,
+              extracted.extraScopes
+            );
+          }
+          continue;
+        }
+        // Gérer "sauf <portée>" / "même <portée>" sans virgule de manière non gloutonne
+        const extracted = extractInlineExceptionsNonGreedy(chunk);
+        const body = extracted.body;
+        if (!body) continue;
+        // Détecter une continuation d'énumération d'objets partageant le verbe/polarité du segment précédent
+        const isCommaContinuation =
+          c > 0 &&
+          out.length > 0 &&
+          currentGroupId > 0 &&
+          ELLIPTIC_COORD_NP_START_PATTERN.test(body) &&
+          !isAutonomousClauseStart(body) &&
+          !/^(?:sauf|m[eê]me)\b/i.test(body);
+        if (!isCommaContinuation) {
+          currentGroupId = nextCoordGroupId;
+          nextCoordGroupId += 1;
+        }
+        out.push({
+          text: body,
+          excludedScopes: extracted.excludedScopes,
+          extraScopes: extracted.extraScopes,
+          coordGroupId: currentGroupId,
+          isCommaContinuation,
+        });
+      }
+    }
+    return out;
+  }
+
+  function hasMultipleCoordinatedObjectsInClause(rawText) {
+    const seg = String(rawText || '');
+    const coordWithArt =
+      /\s+\b(?:et|ou|ni)\b\s+(?:le|la|les|l['’\s]|un|une|du|des|de\s+la|de\s+l['’\s]|de\s+|d['’\s]|au|aux)\s*[a-zà-ÿ]{2,}/i;
+    const coordNiBare = /\bni\s+[a-zà-ÿ]{2,}\b.*\bni\s+[a-zà-ÿ]{2,}\b/i;
+    return coordWithArt.test(seg) || coordNiBare.test(seg);
+  }
+
+  function splitCapsuleClausesForContradiction(rawText) {
+    const coarseItems = preprocessCoarseClauseExceptions(rawText);
+    const clauses = [];
+    const coordGroupHeadPolarity = new Map();
+    const coordGroupClauses = new Map();
+    for (let i = 0; i < coarseItems.length; i += 1) {
+      const coarseItem = coarseItems[i];
+      const groupId = coarseItem.coordGroupId || 0;
+      const inheritedGroupPol =
+        coarseItem.isCommaContinuation && coordGroupHeadPolarity.has(groupId)
+          ? coordGroupHeadPolarity.get(groupId)
+          : null;
+      const subParts = splitSegmentOnSmartEt(coarseItem.text);
+      for (let sIdx = 0; sIdx < subParts.length; sIdx += 1) {
+        const smartSegment = subParts[sIdx].trim();
+        if (!smartSegment) continue;
+        const isLastSmartPart = sIdx === subParts.length - 1;
+        const inheritedHasNegCue =
+          Boolean(inheritedGroupPol) &&
+          (inheritedGroupPol.hasNegParticle || inheritedGroupPol.hasHardNegVerb);
+        const ellipticParts = splitEllipticCoordinatedObjectScopes(
+          smartSegment,
+          inheritedHasNegCue,
+          Boolean(coarseItem.isCommaContinuation && inheritedHasNegCue)
+        );
+        let parentPolarity = inheritedGroupPol;
+        for (let eIdx = 0; eIdx < ellipticParts.length; eIdx += 1) {
+          const segment = ellipticParts[eIdx].trim();
+          if (!segment) continue;
+          const isEllipticChild = (eIdx > 0 || coarseItem.isCommaContinuation) && parentPolarity !== null;
+          const tokens = tokenizeAccentAwareForCapsules(segment);
+          if (tokens.length === 0) continue;
+          const spec = extractSpecificKeywords(segment);
+          const stems = new Set(spec.map((kw) => toContradictionStem(kw)).filter(Boolean));
+          const coreStems = new Set();
+          stems.forEach((s) => {
+            if (
+              !EXCLUSIVE_FACT_ANCHOR_TOKENS.has(s) &&
+              !CONTRADICTION_NEGATION_TOKENS.has(s) &&
+              !CONTRADICTION_CHANGE_MARKERS.has(s) &&
+              !POLARITY_VERB_STEMS.has(s)
+            ) {
+              coreStems.add(s);
+            }
+          });
+          const segNorm = normalizePlaceNamePreserveHyphen(segment);
+          const isRestrictiveNeQue =
+            /(?:^|\s)(?:ne|n)\s+[^,.!?]*\bque\b/.test(segNorm) &&
+            !tokens.some((t) => t === 'pas' || t === 'plus' || t === 'jamais' || t === 'ni');
+          const ownHasNegParticle =
+            !isRestrictiveNeQue &&
+            (tokens.some((t) => t === 'pas' || t === 'plus' || t === 'jamais' || t === 'ni') ||
+              /(?:^|\s)n['’]\s*[a-zà-ÿ]+/i.test(segment));
+          const ownHasTemporalStopNeg =
+            !isRestrictiveNeQue && tokens.some((t) => t === 'plus' || t === 'jamais');
+          const ownHasHardNegVerb = tokens.some((t) => CONTRADICTION_HARD_NEG_VERBS.has(t));
+          const ownHasEviteVerb = tokens.some((t) => t === 'evite' || t === 'eviter');
+
+          const hasNegParticle = isEllipticChild ? parentPolarity.hasNegParticle : ownHasNegParticle;
+          const hasTemporalStopNeg = isEllipticChild
+            ? parentPolarity.hasTemporalStopNeg
+            : ownHasTemporalStopNeg;
+          const hasHardNegVerb = isEllipticChild ? parentPolarity.hasHardNegVerb : ownHasHardNegVerb;
+          const hasEviteVerb = isEllipticChild ? parentPolarity.hasEviteVerb : ownHasEviteVerb;
+          const isHedged = !isEllipticChild && !hasTemporalStopNeg && /\bpas\s+toujours\b/.test(segNorm);
+          const isDoubleNegation = isEllipticChild
+            ? parentPolarity.isDoubleNegation
+            : hasNegParticle && hasHardNegVerb;
+          const hasNeg = isHedged
+            ? false
+            : isDoubleNegation
+              ? false
+              : hasNegParticle || hasHardNegVerb;
+          const isProspective = isEllipticChild
+            ? parentPolarity.isProspective
+            : PROSPECTIVE_INTENT_PATTERN.test(segment) || PROSPECTIVE_INTENT_PATTERN.test(segNorm);
+          const hasTerm =
+            !isProspective && tokens.some((t) => CONTRADICTION_TERMINATION_MARKERS.has(t));
+          const hasShift =
+            !isProspective && tokens.some((t) => CONTRADICTION_SHIFT_MARKERS.has(t));
+          const hasRealizedMove =
+            !isProspective && stems.has('__anchor_habitation') && /\bdemenag\w*/.test(segNorm);
+          const baseScopes = extractCircumstantialScopes(segNorm);
+          let circumstantialScopes = baseScopes.slice();
+          const hasOwnExplicitScopes = baseScopes.length > 0;
+          if (isLastSmartPart && eIdx === ellipticParts.length - 1 && coarseItem.extraScopes.length > 0) {
+            circumstantialScopes = mergeCircumstantialScopesList(
+              circumstantialScopes,
+              coarseItem.extraScopes
+            );
+          }
+          // Si une négation elliptique coordonne un objet borné puis un objet sans portée ("évite le café le soir et le sucre"),
+          // rattacher prudemment la portée précédente uniquement si le parent a lui-même une portée explicite (A2).
+          let inheritedParentScope = false;
+          if (
+            eIdx > 0 &&
+            parentPolarity !== null &&
+            hasNeg &&
+            circumstantialScopes.length === 0 &&
+            parentPolarity.scopes.length > 0
+          ) {
+            circumstantialScopes = parentPolarity.scopes.slice();
+            inheritedParentScope = true;
+          }
+          const excludedScopes =
+            isLastSmartPart && coarseItem.excludedScopes.length > 0
+              ? coarseItem.excludedScopes.slice()
+              : [];
+
+          // Résolution locale prudente du pronom élidé "l'" vers l'unique objet identifiable du groupe précédent.
+          // Séparation stricte : seuls les stems lexicaux ordinaires entrent dans stems/coreStems ;
+          // les qualificatifs négatifs synthétiques __sans_* sont transférés uniquement vers qualifierStems.
+          let inheritedSansQualifiers = [];
+          const hasElidedObjectPronoun =
+            /\b(?:je|tu|il|elle|on|nous|vous|ils|elles)\s+l['’]\s*[a-zà-ÿ]+/i.test(segment);
+          if (
+            hasElidedObjectPronoun &&
+            clauses.length > 0 &&
+            !hasNonScopeContentWords(segment, circumstantialScopes)
+          ) {
+            const prev = clauses[clauses.length - 1];
+            const prevGroup = prev.coordGroupId ? coordGroupClauses.get(prev.coordGroupId) || [prev] : [prev];
+            if (prevGroup.length === 1 && !hasMultipleCoordinatedObjectsInClause(prev.rawText)) {
+              const prevQualStems = Array.from(prev.qualifierStems || []);
+              const prevNonSans = prevQualStems.filter((s) => !s.startsWith('__sans_'));
+              const prevSans = prevQualStems.filter((s) => s.startsWith('__sans_'));
+              if (prevNonSans.length >= 1 && prevNonSans.length <= 2) {
+                prevNonSans.forEach((ant) => {
+                  stems.add(ant);
+                  coreStems.add(ant);
+                });
+                prevSans.forEach((syn) => {
+                  const rawStem = syn.slice('__sans_'.length);
+                  if (rawStem) {
+                    stems.add(rawStem);
+                    coreStems.add(rawStem);
+                  }
+                });
+                inheritedSansQualifiers = prevSans;
+              }
+            }
+          }
+
+          const hasAlwaysMarker = /\btoujours\b/.test(segNorm);
+          const hasAbsoluteMarker = ABSOLUTE_RESTRICTION_MARKER_PATTERN.test(segNorm);
+          // "toujours" combiné à une circonstance explicite propre exprime la permanence dans cette circonstance,
+          // sauf si une exception "sauf ..." carve une exception hors d'une règle générale.
+          // Une extension "même ..." ne doit jamais désactiver le caractère absolu de "toujours".
+          const isUnconditional =
+            hasAbsoluteMarker ||
+            (hasAlwaysMarker && (!hasOwnExplicitScopes || excludedScopes.length > 0));
+          const hasPartialAvoidance =
+            !isHedged &&
+            !isUnconditional &&
+            !hasTemporalStopNeg &&
+            (hasOwnExplicitScopes || inheritedParentScope) &&
+            hasEviteVerb;
+          const { preferred: prefPreferred, excluded: prefExcluded } =
+            extractPreferenceFromClauseText(segment);
+          const qualifierStems = extractObjectQualifierStems(
+            segNorm,
+            coreStems,
+            circumstantialScopes
+          );
+          if (inheritedSansQualifiers.length > 0) {
+            inheritedSansQualifiers.forEach((syn) => {
+              const rawStem = syn.slice('__sans_'.length);
+              if (rawStem) qualifierStems.delete(rawStem);
+              qualifierStems.add(syn);
+            });
+          }
+
+          if (!coarseItem.isCommaContinuation && sIdx === 0 && eIdx === 0) {
+            const headPol = {
+              hasNegParticle,
+              hasTemporalStopNeg,
+              hasHardNegVerb,
+              hasEviteVerb,
+              isDoubleNegation,
+              isProspective,
+              scopes: circumstantialScopes,
+            };
+            if (groupId > 0) coordGroupHeadPolarity.set(groupId, headPol);
+            if (ellipticParts.length > 1) parentPolarity = headPol;
+          } else if (eIdx === 0 && ellipticParts.length > 1) {
+            parentPolarity = {
+              hasNegParticle,
+              hasTemporalStopNeg,
+              hasHardNegVerb,
+              hasEviteVerb,
+              isDoubleNegation,
+              isProspective,
+              scopes: circumstantialScopes,
+            };
+          }
+
+          const builtClause = {
+            rawText: segment,
+            tokens,
+            stems,
+            coreStems,
+            qualifierStems,
+            hasNeg,
+            hasNegParticle,
+            hasTemporalStopNeg,
+            hasHardNegVerb: isHedged || isDoubleNegation ? false : hasHardNegVerb,
+            hasPartialAvoidance,
+            isUnconditional,
+            isHedged,
+            circumstantialScopes,
+            excludedScopes,
+            isDoubleNegation,
+            isProspective,
+            hasTerm,
+            hasShift,
+            hasRealizedMove,
+            prefPreferred,
+            prefExcluded,
+            coordGroupId: groupId,
+            fromCommaList: Boolean(coarseItem.isCommaContinuation),
+          };
+          clauses.push(builtClause);
+          if (groupId > 0) {
+            if (!coordGroupClauses.has(groupId)) coordGroupClauses.set(groupId, []);
+            coordGroupClauses.get(groupId).push(builtClause);
+          }
+        }
+      }
+    }
+    // Pour une énumération positive à virgules avec circonstance uniquement en fin de liste ("J'aime le café, le thé et le chocolat le soir"),
+    // propager la portée finale aux objets précédents non bornés (symétrique à A8).
+    coordGroupClauses.forEach((grp) => {
+      if (grp.length < 2) return;
+      if (grp.some((cl) => cl.hasNeg || cl.hasTerm || cl.isProspective)) return;
+      if (!grp.some((cl) => cl.fromCommaList)) return;
+      const lastCl = grp[grp.length - 1];
+      if (!lastCl || lastCl.circumstantialScopes.length === 0) return;
+      const earlierHaveOwnScope = grp.slice(0, -1).some((cl) => cl.circumstantialScopes.length > 0);
+      if (!earlierHaveOwnScope) {
+        for (let k = 0; k < grp.length - 1; k += 1) {
+          grp[k].circumstantialScopes = lastCl.circumstantialScopes.slice();
+        }
+      }
+    });
+    return clauses;
+  }
+
+  function isValidExtractedCity(candidate) {
+    if (!candidate || candidate.length < 3) return false;
+    if (PLACE_STOP_WORDS.has(candidate)) return false;
+    const firstPart = candidate.split('-')[0];
+    if (candidate.indexOf('-') === -1 && PLACE_STOP_WORDS.has(firstPart)) return false;
+    return true;
+  }
+
+  function extractHabitationCitiesFromRawText(rawText, cap) {
+    const cities = new Set();
+    if (cap && Array.isArray(cap.places)) {
+      for (let i = 0; i < cap.places.length; i += 1) {
+        const placeNorm = normalizePlaceNamePreserveHyphen(cap.places[i]);
+        if (isValidExtractedCity(placeNorm)) {
+          cities.add(placeNorm);
+        }
+      }
+    }
+    const clauses = splitCapsuleClausesForContradiction(rawText);
+    for (let i = 0; i < clauses.length; i += 1) {
+      const cl = clauses[i];
+      if (cl.isProspective) continue;
+      const seg = normalizePlaceNamePreserveHyphen(cl.rawText);
+      if (!seg) continue;
+
+      // Cas "a déménagé de <ORIGINE> à/vers/en/au/aux/près de <DESTINATION>" : seule la destination compte
+      const moveFromToRegex =
+        /\bdemenag\w*\s+d(?:e|u|es)\s+([a-z][a-z0-9-]*)\s+(?:pres\s+d(?:e|u|es)\s+|a\s+|vers\s+|en\s+|au\s+|aux\s+|dans\s+)([a-z][a-z0-9-]*)/g;
+      let matchedMoveFromTo = false;
+      let mft;
+      while ((mft = moveFromToRegex.exec(seg)) !== null) {
+        matchedMoveFromTo = true;
+        const dest = (mft[2] || '').replace(/^-+|-+$/g, '');
+        if (isValidExtractedCity(dest)) {
+          cities.add(dest);
+        }
+      }
+      if (matchedMoveFromTo) continue;
+
+      // Cas général : habite / vit / vit / déménagé + préposition (+ près de) + ville (avec traits d'union)
+      const habRegex =
+        /\b(?:habit\w*|vit|viv\w*|demenag\w*)\s+(?:pres\s+d(?:e|u|es)\s+|a\s+|en\s+|au\s+|aux\s+|vers\s+|dans\s+)([a-z][a-z0-9-]*)/g;
+      let hm;
+      while ((hm = habRegex.exec(seg)) !== null) {
+        const candidate = (hm[1] || '').replace(/^-+|-+$/g, '');
+        if (isValidExtractedCity(candidate)) {
+          cities.add(candidate);
+        }
+      }
+    }
+    return cities;
+  }
+
+  function extractCapsuleHabitationCities(cap, tokens, rawText) {
+    if (typeof rawText === 'string' && rawText.trim()) {
+      return extractHabitationCitiesFromRawText(rawText, cap);
+    }
+    if (cap && typeof cap === 'object') {
+      return extractHabitationCitiesFromRawText(getCapsuleCombinedText(cap), cap);
+    }
+    return extractHabitationCitiesFromRawText(Array.isArray(tokens) ? tokens.join(' ') : '', null);
+  }
+
+  function extractCapsuleWorkplaces(tokens) {
+    const out = new Set();
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (WORKPLACE_CATEGORY_TOKENS.has(tok)) {
+        out.add(tok);
+      }
+    }
+    return out;
+  }
+
+  function setsOverlap(setA, setB) {
+    for (const item of setA) {
+      if (setB.has(item)) return true;
+    }
+    return false;
+  }
+
+  function hasMatchingPositiveClause(posClause, otherClauses) {
+    for (let i = 0; i < otherClauses.length; i += 1) {
+      const cand = otherClauses[i];
+      if (cand.hasNeg || cand.hasTerm || cand.isProspective) continue;
+      let shared = 0;
+      posClause.coreStems.forEach((s) => {
+        if (cand.coreStems.has(s)) shared += 1;
+      });
+      if (posClause.coreStems.size > 0 && shared === posClause.coreStems.size) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isScopeCoveredByException(excludedScopes, targetScopes) {
+    const exList = Array.isArray(excludedScopes) ? excludedScopes : [];
+    const tgtList = Array.isArray(targetScopes) ? targetScopes : [];
+    if (exList.length === 0 || tgtList.length === 0) return false;
+    // Une portée cible n'est couverte par une exception que si elle est identique à l'exception
+    // ou plus spécifique qu'elle ("tard le soir" est couvert par "sauf le soir",
+    // mais "le soir" n'est PAS couvert par "sauf tard le soir").
+    return tgtList.every((t) =>
+      exList.some(
+        (ex) =>
+          t.canonicalKey === ex.canonicalKey ||
+          (Array.isArray(t.parentKeys) && t.parentKeys.indexOf(ex.canonicalKey) !== -1)
+      )
+    );
+  }
+
+  function hasClauseNegationConflict(clausesA, clausesB) {
+    const checkDirection = (negSideClauses, posSideClauses) => {
+      for (let i = 0; i < negSideClauses.length; i += 1) {
+        const negCl = negSideClauses[i];
+        if (!negCl.hasNeg || negCl.isProspective || negCl.isHedged) continue;
+        for (let j = 0; j < posSideClauses.length; j += 1) {
+          const posCl = posSideClauses[j];
+          if (posCl.hasNeg || posCl.isProspective || posCl.isHedged) continue;
+          const shared = [];
+          const negExtra = [];
+          negCl.stems.forEach((s) => {
+            if (
+              CONTRADICTION_NEGATION_TOKENS.has(s) ||
+              CONTRADICTION_CHANGE_MARKERS.has(s) ||
+              NEGATION_TEMPORAL_FILLER_STEMS.has(s)
+            ) {
+              return;
+            }
+            if (posCl.stems.has(s)) {
+              shared.push(s);
+            } else if (!POLARITY_VERB_STEMS.has(s)) {
+              negExtra.push(s);
+            }
+          });
+          if (shared.length === 0) continue;
+          // Exception explicite introduite par "sauf <portée>" avec inclusion directionnelle exacte (D1 à D6)
+          if (negCl.excludedScopes && negCl.excludedScopes.length > 0) {
+            if (isScopeCoveredByException(negCl.excludedScopes, posCl.circumstantialScopes)) {
+              continue;
+            }
+          }
+          const scopeComp = compareCircumstantialScopes(
+            negCl.circumstantialScopes,
+            posCl.circumstantialScopes
+          );
+          // Une restriction comportementale circonstancielle ("évite le café le soir") n'annule pas une préférence générale,
+          // sauf face à une double négation inconditionnelle sans exception ("je n'évite jamais le café", E4).
+          const isUnconditionalDoubleNeg =
+            posCl.isDoubleNegation &&
+            posCl.isUnconditional &&
+            (!posCl.excludedScopes || posCl.excludedScopes.length === 0);
+          if (
+            negCl.hasPartialAvoidance &&
+            !isUnconditionalDoubleNeg &&
+            scopeComp.relation === 'disjoint'
+          ) {
+            continue;
+          }
+          // Deux circonstances explicites et disjointes ("après le repas" vs "après le sport") ne se contredisent pas
+          if (
+            !negCl.isUnconditional &&
+            negCl.circumstantialScopes.length > 0 &&
+            posCl.circumstantialScopes.length > 0 &&
+            scopeComp.relation === 'disjoint'
+          ) {
+            continue;
+          }
+          // Neutraliser uniquement les mots propres aux portées reconnues comme équivalentes ou imbriquées ("en soirée" / "tard le soir")
+          const matchedScopeStems = new Set();
+          if (scopeComp.relation === 'exact' || scopeComp.relation === 'overlap') {
+            scopeComp.matchedTokens.forEach((tok) => {
+              const st = toContradictionStem(tok);
+              if (st) matchedScopeStems.add(st);
+            });
+          }
+          const effectiveNegExtra =
+            matchedScopeStems.size > 0
+              ? negExtra.filter((s) => !matchedScopeStems.has(s))
+              : negExtra;
+          // Qualificatifs d'objets distincts ("café noir" vs "café décaféiné", "thé vert" vs "thé noir", "lait entier" vs "lait écrémé", "café sucré" vs "café sans sucre")
+          if (negCl.qualifierStems && posCl.qualifierStems) {
+            let sharedQual = 0;
+            const negQualOnly = [];
+            const posQualOnly = [];
+            negCl.qualifierStems.forEach((s) => {
+              if (matchedScopeStems.has(s)) return;
+              if (posCl.qualifierStems.has(s)) {
+                sharedQual += 1;
+              } else {
+                negQualOnly.push(s);
+              }
+            });
+            posCl.qualifierStems.forEach((s) => {
+              if (matchedScopeStems.has(s)) return;
+              if (!negCl.qualifierStems.has(s)) {
+                posQualOnly.push(s);
+              }
+            });
+            if (sharedQual >= 1 && negQualOnly.length > 0 && posQualOnly.length > 0) {
+              continue;
+            }
+          }
+          // N'ignorer la clause négative que si elle cible un complément distinct ("guitare électrique" vs "guitare folk")
+          if (effectiveNegExtra.length > 0 && hasMatchingPositiveClause(posCl, negSideClauses)) {
+            continue;
+          }
+          if (effectiveNegExtra.length === 0 || shared.length >= 2) {
+            return true;
+          }
+          if (
+            negCl.hasHardNegVerb &&
+            shared.some((s) => !EXCLUSIVE_FACT_ANCHOR_TOKENS.has(s) && !POLARITY_VERB_STEMS.has(s))
+          ) {
+            return true;
+          }
+          // Arrêt / cessation temporelle explicite ("ne boit plus de café depuis le mois dernier")
+          if (
+            negCl.hasTemporalStopNeg &&
+            shared.some((s) => !EXCLUSIVE_FACT_ANCHOR_TOKENS.has(s) && !POLARITY_VERB_STEMS.has(s)) &&
+            effectiveNegExtra.every((s) => !posCl.coreStems.has(s) && s.startsWith('__v_'))
+          ) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    return checkDirection(clausesA, clausesB) || checkDirection(clausesB, clausesA);
+  }
+
+  function hasClauseTerminationConflict(clausesA, clausesB) {
+    const checkDirection = (termSideClauses, activeSideClauses) => {
+      for (let i = 0; i < termSideClauses.length; i += 1) {
+        const termCl = termSideClauses[i];
+        if (!termCl.hasTerm || termCl.isProspective) continue;
+        for (let j = 0; j < activeSideClauses.length; j += 1) {
+          const activeCl = activeSideClauses[j];
+          if (activeCl.hasTerm || activeCl.hasNeg || activeCl.isProspective) continue;
+          let sharedCore = 0;
+          termCl.coreStems.forEach((s) => {
+            if (activeCl.coreStems.has(s)) sharedCore += 1;
+          });
+          if (sharedCore >= 1) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    return checkDirection(clausesA, clausesB) || checkDirection(clausesB, clausesA);
+  }
+
+  function hasPreferenceConflict(clausesA, clausesB) {
+    const checkDirection = (exclSideClauses, prefSideClauses) => {
+      for (let i = 0; i < exclSideClauses.length; i += 1) {
+        const exCl = exclSideClauses[i];
+        if (exCl.isProspective || exCl.prefExcluded.size === 0) continue;
+        for (let j = 0; j < prefSideClauses.length; j += 1) {
+          const prCl = prefSideClauses[j];
+          if (prCl.isProspective || prCl.prefPreferred.size === 0) continue;
+          if (setsOverlap(exCl.prefExcluded, prCl.prefPreferred)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    return checkDirection(clausesA, clausesB) || checkDirection(clausesB, clausesA);
+  }
+
+  function hasContradictionBetweenTexts(textA, capA, textB, capB) {
+    const tokensA = tokenizeAccentAwareForCapsules(textA);
+    const tokensB = tokenizeAccentAwareForCapsules(textB);
+    if (tokensA.length === 0 || tokensB.length === 0) return false;
+
+    const specA = extractSpecificKeywords(textA);
+    const specB = extractSpecificKeywords(textB);
+    if (specA.length === 0 || specB.length === 0) return false;
+
+    const stemsA = new Set(specA.map((kw) => toContradictionStem(kw)).filter(Boolean));
+    const stemsB = new Set(specB.map((kw) => toContradictionStem(kw)).filter(Boolean));
+    const sharedStems = [];
+    stemsA.forEach((s) => {
+      if (stemsB.has(s)) sharedStems.push(s);
+    });
+    if (sharedStems.length === 0) return false;
+
+    const clausesA = splitCapsuleClausesForContradiction(textA);
+    const clausesB = splitCapsuleClausesForContradiction(textB);
+
+    if (hasPreferenceConflict(clausesA, clausesB)) {
+      return true;
+    }
+    if (hasClauseNegationConflict(clausesA, clausesB)) {
+      return true;
+    }
+    if (hasClauseTerminationConflict(clausesA, clausesB)) {
+      return true;
+    }
+
+    if (sharedStems.includes('__anchor_habitation')) {
+      const citiesA = extractHabitationCitiesFromRawText(textA, capA);
+      const citiesB = extractHabitationCitiesFromRawText(textB, capB);
+      if (citiesA.size > 0 && citiesB.size > 0 && !setsOverlap(citiesA, citiesB)) {
+        return true;
+      }
+    }
+
+    if (sharedStems.includes('__v_travailler')) {
+      const workA = extractCapsuleWorkplaces(tokensA);
+      const workB = extractCapsuleWorkplaces(tokensB);
+      if (workA.size > 0 && workB.size > 0 && !setsOverlap(workA, workB)) {
+        return true;
+      }
+    }
+
+    const activeStemsA = new Set();
+    clausesA.forEach((cl) => {
+      if (!cl.isProspective) cl.stems.forEach((s) => activeStemsA.add(s));
+    });
+    const activeStemsB = new Set();
+    clausesB.forEach((cl) => {
+      if (!cl.isProspective) cl.stems.forEach((s) => activeStemsB.add(s));
+    });
+    const diffFromA = [];
+    activeStemsA.forEach((s) => {
+      if (!activeStemsB.has(s) && !EXCLUSIVE_FACT_ANCHOR_TOKENS.has(s) && !CONTRADICTION_CHANGE_MARKERS.has(s)) {
+        diffFromA.push(s);
+      }
+    });
+    const diffFromB = [];
+    activeStemsB.forEach((s) => {
+      if (!activeStemsA.has(s) && !EXCLUSIVE_FACT_ANCHOR_TOKENS.has(s) && !CONTRADICTION_CHANGE_MARKERS.has(s)) {
+        diffFromB.push(s);
+      }
+    });
+
+    const hasShiftA = clausesA.some((cl) => cl.hasShift && !cl.isProspective);
+    const hasShiftB = clausesB.some((cl) => cl.hasShift && !cl.isProspective);
+    if (
+      hasShiftA !== hasShiftB &&
+      diffFromA.length >= 1 &&
+      diffFromB.length >= 1 &&
+      !sharedStems.includes('__anchor_habitation')
+    ) {
+      return true;
+    }
+
+    const hasNonSpecialExclusiveAnchor = sharedStems.some(
+      (s) =>
+        EXCLUSIVE_FACT_ANCHOR_TOKENS.has(s) &&
+        s !== '__anchor_habitation' &&
+        s !== '__v_habiter' &&
+        s !== '__v_vivre' &&
+        s !== '__v_travailler' &&
+        s !== '__v_demenager'
+    );
+    if (hasNonSpecialExclusiveAnchor && diffFromA.length >= 1 && diffFromB.length >= 1) {
+      return true;
+    }
+
+    return false;
+  }
+
+  function hasContradictionBetweenCapsules(capA, capB) {
+    if (!capA || !capB || typeof capA !== 'object' || typeof capB !== 'object') {
+      return false;
+    }
+    return hasContradictionBetweenTexts(
+      getCapsuleCombinedText(capA),
+      capA,
+      getCapsuleCombinedText(capB),
+      capB
+    );
+  }
+
+  function hasContradictionWithNewerMemories(cap, capSpecificKeywords, memories) {
+    if (!cap || !Array.isArray(memories) || memories.length === 0) return false;
+    const sourceSet = new Set(Array.isArray(cap.sourceMemoryIds) ? cap.sourceMemoryIds : []);
+    const capCombinedText = getCapsuleCombinedText(cap);
+
+    for (let i = 0; i < memories.length; i += 1) {
+      const mem = memories[i];
+      if (!mem || typeof mem !== 'object' || sourceSet.has(mem.id)) continue;
+      const memCreated = Number(mem.createdAt);
+      const isNewerOrAuthoritative =
+        mem.source !== 'auto' ||
+        (Number.isFinite(memCreated) && memCreated > 0
+          ? memCreated > cap.toCreatedAt
+          : i < 35);
+      if (!isNewerOrAuthoritative) continue;
+
+      const memRawText = (mem.title || '') + ' ' + (mem.detail || '');
+      if (hasContradictionBetweenTexts(capCombinedText, cap, memRawText, null)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isRedundantWithSelectedMemories(cap, capSpecificKeywords, selectedMemories) {
+    if (!Array.isArray(selectedMemories) || selectedMemories.length === 0) {
+      return false;
+    }
+    const selectedIdSet = new Set(selectedMemories.map((m) => m && m.id).filter(Boolean));
+    const sourceIds = Array.isArray(cap.sourceMemoryIds) ? cap.sourceMemoryIds : [];
+    if (sourceIds.length > 0 && sourceIds.every((id) => selectedIdSet.has(id))) {
+      return true;
+    }
+    if (capSpecificKeywords.length === 0) return true;
+
+    const selectedTokenSets = selectedMemories.map((m) => {
+      const kws = extractSpecificKeywords((m && m.title ? m.title : '') + ' ' + (m && m.detail ? m.detail : ''));
+      const exactSet = new Set(kws);
+      const stemSet = new Set(kws.map((kw) => normalizeTokenStemForCapsules(kw)).filter(Boolean));
+      return { exactSet, stemSet };
+    });
+    const unionSelectedKws = new Set();
+    for (let i = 0; i < selectedTokenSets.length; i += 1) {
+      const { exactSet, stemSet } = selectedTokenSets[i];
+      let matchedInSingle = 0;
+      for (let j = 0; j < capSpecificKeywords.length; j += 1) {
+        const kw = capSpecificKeywords[j];
+        const stem = normalizeTokenStemForCapsules(kw);
+        if (exactSet.has(kw) || (stem && stemSet.has(stem))) {
+          matchedInSingle += 1;
+          unionSelectedKws.add(kw);
+        }
+      }
+      if (matchedInSingle === capSpecificKeywords.length) {
+        return true;
+      }
+    }
+    return unionSelectedKws.size / capSpecificKeywords.length >= 0.85;
+  }
+
+  function hasValidCapsuleTemporalBounds(cap, memoriesById, effectiveNowMs) {
+    if (!cap || typeof cap !== 'object') return false;
+    if (
+      !Number.isInteger(cap.fromCreatedAt) ||
+      !isValidEpochMs(cap.fromCreatedAt) ||
+      !Number.isInteger(cap.toCreatedAt) ||
+      !isValidEpochMs(cap.toCreatedAt) ||
+      !Number.isInteger(cap.createdAt) ||
+      !isValidEpochMs(cap.createdAt) ||
+      !Number.isInteger(cap.updatedAt) ||
+      !isValidEpochMs(cap.updatedAt)
+    ) {
+      return false;
+    }
+    if (
+      cap.fromCreatedAt > cap.toCreatedAt ||
+      cap.toCreatedAt > cap.createdAt ||
+      cap.createdAt > cap.updatedAt
+    ) {
+      return false;
+    }
+    if (
+      cap.fromCreatedAt > effectiveNowMs ||
+      cap.toCreatedAt > effectiveNowMs ||
+      cap.createdAt > effectiveNowMs ||
+      cap.updatedAt > effectiveNowMs
+    ) {
+      return false;
+    }
+    const sourceIds = Array.isArray(cap.sourceMemoryIds) ? cap.sourceMemoryIds : [];
+    if (sourceIds.length === 0) return false;
+    let minSourceCreatedAt = Infinity;
+    let maxSourceCreatedAt = 0;
+    for (let i = 0; i < sourceIds.length; i += 1) {
+      const sid = sourceIds[i];
+      if (typeof sid !== 'string' || !memoriesById.has(sid)) {
+        return false;
+      }
+      const srcMem = memoriesById.get(sid);
+      if (
+        !srcMem ||
+        !Number.isInteger(srcMem.createdAt) ||
+        !isValidEpochMs(srcMem.createdAt) ||
+        srcMem.createdAt > effectiveNowMs
+      ) {
+        return false;
+      }
+      if (srcMem.createdAt < minSourceCreatedAt) minSourceCreatedAt = srcMem.createdAt;
+      if (srcMem.createdAt > maxSourceCreatedAt) maxSourceCreatedAt = srcMem.createdAt;
+    }
+    return (
+      cap.fromCreatedAt === minSourceCreatedAt &&
+      cap.toCreatedAt === maxSourceCreatedAt
+    );
+  }
+
+  function matchesCapsuleQueryKeyword(qk, capTokenSet, capStemSet) {
+    if (!qk) return false;
+    if (capTokenSet.has(qk)) return true;
+    const qkStem = normalizeTokenStemForCapsules(qk);
+    if (qkStem && capStemSet.has(qkStem)) return true;
+    if (qkStem && Object.prototype.hasOwnProperty.call(LINKED_VERB_STEMS, qkStem)) {
+      if (capStemSet.has(LINKED_VERB_STEMS[qkStem])) return true;
+    }
+    if ((qkStem === '__v_habiter' || qkStem === '__v_vivre') && capStemSet.has('__v_demenager')) {
+      return true;
+    }
+    if (qk.length >= 5) {
+      if (qk.endsWith('s') && capTokenSet.has(qk.slice(0, -1))) return true;
+      if (qk.endsWith('x') && capTokenSet.has(qk.slice(0, -1))) return true;
+      if (capTokenSet.has(qk + 's') || capTokenSet.has(qk + 'x')) return true;
+    }
+    return false;
+  }
+
+  function selectSupportingCapsulesForContext(params = {}) {
+    if (!params || params.useMemoryCapsules !== true) {
+      return [];
+    }
+    const rawCapsules = params.capsules;
+    const memories = Array.isArray(params.memories) ? params.memories : [];
+    if (!Array.isArray(rawCapsules) || rawCapsules.length === 0 || memories.length === 0) {
+      return [];
+    }
+
+    const helper = resolveCapsulesHelperForContext(params.capsulesHelper);
+    if (
+      !helper ||
+      typeof helper.validateMemoryCapsule !== 'function' ||
+      typeof helper.verifyCapsuleSignature !== 'function'
+    ) {
+      return [];
+    }
+
+    const effectiveNowMs =
+      Number.isInteger(params.nowMs) && isValidEpochMs(params.nowMs)
+        ? params.nowMs
+        : Date.now();
+
+    const maxCapsules =
+      Number.isInteger(params.maxCapsules) && params.maxCapsules >= 1
+        ? Math.min(params.maxCapsules, MAX_SUPPORTING_CAPSULES)
+        : MAX_SUPPORTING_CAPSULES;
+    const maxTotalChars =
+      Number.isInteger(params.maxTotalChars) && params.maxTotalChars >= 100
+        ? Math.min(params.maxTotalChars, MAX_SUPPORTING_CAPSULES_TOTAL_CHARS)
+        : MAX_SUPPORTING_CAPSULES_TOTAL_CHARS;
+
+    const recentMessages = Array.isArray(params.recentMessages) ? params.recentMessages : [];
+    const lastMsgsText = recentMessages
+      .slice(-4)
+      .map((m) => (m && m.text ? String(m.text) : ''))
+      .join(' ');
+    const queryText = String(params.userMessage || '') + ' ' + lastMsgsText;
+    const querySpecificKeywords = extractSpecificKeywords(queryText);
+    if (querySpecificKeywords.length === 0) {
+      return [];
+    }
+    const queryGroups = computeAssociationGroupsHit(querySpecificKeywords);
+
+    const selectedMemories = [
+      ...(Array.isArray(params.associative) ? params.associative : []),
+      ...(Array.isArray(params.recentGeneral) ? params.recentGeneral : []),
+    ];
+
+    const memoriesById = new Map();
+    for (let i = 0; i < memories.length; i += 1) {
+      const m = memories[i];
+      if (m && typeof m.id === 'string' && m.id && m.id === m.id.trim()) {
+        memoriesById.set(m.id, m);
+      }
+    }
+
+    const scoredCandidates = [];
+    const seenIds = new Set();
+
+    for (let i = 0; i < rawCapsules.length; i += 1) {
+      let schemaCheck;
+      try {
+        schemaCheck = helper.validateMemoryCapsule(rawCapsules[i], { nowMs: effectiveNowMs });
+      } catch {
+        continue;
+      }
+      if (!schemaCheck || !schemaCheck.ok || !schemaCheck.capsule) continue;
+      const cap = schemaCheck.capsule;
+      if (cap.stale === true || seenIds.has(cap.id)) continue;
+      seenIds.add(cap.id);
+
+      let sigCheck;
+      try {
+        sigCheck = helper.verifyCapsuleSignature(cap, memories, { nowMs: effectiveNowMs });
+      } catch {
+        continue;
+      }
+      if (!sigCheck || sigCheck.valid !== true) continue;
+      if (!hasValidCapsuleTemporalBounds(cap, memoriesById, effectiveNowMs)) continue;
+
+      const summaryLine = buildCapsulePromptSummaryLine(cap);
+      if (!summaryLine) continue;
+
+      const entityCount =
+        (Array.isArray(cap.people) ? cap.people.length : 0) +
+        (Array.isArray(cap.places) ? cap.places.length : 0);
+      const capCombinedText = getCapsuleCombinedText(cap);
+      const capSpecificKeywords = extractSpecificKeywords(capCombinedText);
+      if (capSpecificKeywords.length < 2 && entityCount === 0) {
+        continue;
+      }
+
+      if (isRedundantWithSelectedMemories(cap, capSpecificKeywords, selectedMemories)) {
+        continue;
+      }
+      if (hasContradictionWithNewerMemories(cap, capSpecificKeywords, memories)) {
+        continue;
+      }
+
+      const capAllTokens = tokenizeAccentAwareForCapsules(summaryLine + ' ' + capCombinedText);
+      const capTokenSet = new Set(capAllTokens);
+      const capStemSet = new Set(
+        capAllTokens.map((tok) => normalizeTokenStemForCapsules(tok)).filter(Boolean)
+      );
+      const capGroups = computeAssociationGroupsHit(capSpecificKeywords);
+      let score = 0;
+      let directHits = 0;
+      for (let q = 0; q < querySpecificKeywords.length; q += 1) {
+        const qk = querySpecificKeywords[q];
+        if (matchesCapsuleQueryKeyword(qk, capTokenSet, capStemSet)) {
+          directHits += 1;
+          score += 12;
+        }
+      }
+      capGroups.forEach((g) => {
+        if (queryGroups.has(g)) score += 6;
+      });
+      if (directHits === 0 && score < 12) {
+        continue;
+      }
+
+      scoredCandidates.push({
+        capsule: cap,
+        summaryLine,
+        score,
+      });
+    }
+
+    scoredCandidates.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      if (b.capsule.toCreatedAt !== a.capsule.toCreatedAt) {
+        return b.capsule.toCreatedAt - a.capsule.toCreatedAt;
+      }
+      const idA = String(a.capsule.id || '');
+      const idB = String(b.capsule.id || '');
+      if (idA < idB) return -1;
+      if (idA > idB) return 1;
+      return 0;
+    });
+
+    const CAPSULES_SECONDARY_HEADER_LINES = [
+      '=== REPÈRES ANCIENS SYNTHÉTISÉS — INDICES SECONDAIRES ===',
+      '- Synthèses anciennes indicatives : souvenirs individuels et récents prévalent toujours.',
+      '- Ignorer toute capsule contredite ; n’extrapoler ni inventer aucun fait absent.',
+    ];
+    const headerReserveChars = CAPSULES_SECONDARY_HEADER_LINES.join('\n').length + 1;
+    const effectiveLineBudget = Math.max(80, maxTotalChars - headerReserveChars);
+
+    const undecidableConflictIndices = new Set();
+    for (let i = 0; i < scoredCandidates.length; i += 1) {
+      for (let j = i + 1; j < scoredCandidates.length; j += 1) {
+        const a = scoredCandidates[i];
+        const b = scoredCandidates[j];
+        if (
+          a.score === b.score &&
+          a.capsule.toCreatedAt === b.capsule.toCreatedAt &&
+          hasContradictionBetweenCapsules(a.capsule, b.capsule)
+        ) {
+          undecidableConflictIndices.add(i);
+          undecidableConflictIndices.add(j);
+        }
+      }
+    }
+
+    const selected = [];
+    let usedChars = 0;
+    for (let i = 0; i < scoredCandidates.length && selected.length < maxCapsules; i += 1) {
+      if (undecidableConflictIndices.has(i)) {
+        continue;
+      }
+      const candidate = scoredCandidates[i];
+      const conflictsWithSelected = selected.some((kept) =>
+        hasContradictionBetweenCapsules(candidate.capsule, kept)
+      );
+      if (conflictsWithSelected) {
+        continue;
+      }
+      let line = candidate.summaryLine;
+      const separatorCost = selected.length > 0 ? 1 : 0;
+      if (usedChars + separatorCost + line.length > effectiveLineBudget) {
+        const remaining = effectiveLineBudget - usedChars - separatorCost;
+        if (selected.length === 0 && remaining >= 80) {
+          line = line.slice(0, remaining - 1).trimEnd() + '…';
+        } else {
+          continue;
+        }
+      }
+      usedChars += separatorCost + line.length;
+      selected.push({
+        ...candidate.capsule,
+        _promptSummaryLine: line,
+      });
+    }
+
+    return selected;
+  }
+
+  function formatCapsulesSecondaryBlock(selectedCapsules, options = {}) {
+    if (!Array.isArray(selectedCapsules) || selectedCapsules.length === 0) {
+      return '';
+    }
+    const maxTotalChars =
+      Number.isInteger(options.maxTotalChars) && options.maxTotalChars >= 100
+        ? Math.min(options.maxTotalChars, MAX_SUPPORTING_CAPSULES_TOTAL_CHARS)
+        : MAX_SUPPORTING_CAPSULES_TOTAL_CHARS;
+
+    const headerLines = [
+      '=== REPÈRES ANCIENS SYNTHÉTISÉS — INDICES SECONDAIRES ===',
+      '- Synthèses anciennes indicatives : souvenirs individuels et récents prévalent toujours.',
+      '- Ignorer toute capsule contredite ; n’extrapoler ni inventer aucun fait absent.',
+    ];
+    const headerText = headerLines.join('\n');
+    const availableBodyBudget = maxTotalChars - headerText.length - 1;
+    if (availableBodyBudget < 40) {
+      return '';
+    }
+
+    const bodyLines = [];
+    let usedBodyChars = 0;
+    for (let i = 0; i < selectedCapsules.length && bodyLines.length < MAX_SUPPORTING_CAPSULES; i += 1) {
+      const cap = selectedCapsules[i];
+      if (!cap || typeof cap !== 'object') continue;
+      let line =
+        typeof cap._promptSummaryLine === 'string' && cap._promptSummaryLine
+          ? cap._promptSummaryLine
+          : buildCapsulePromptSummaryLine(cap);
+      if (!line) continue;
+      const sepCost = bodyLines.length > 0 ? 1 : 0;
+      if (usedBodyChars + sepCost + line.length > availableBodyBudget) {
+        const remaining = availableBodyBudget - usedBodyChars - sepCost;
+        if (bodyLines.length === 0 && remaining >= 40) {
+          line = line.slice(0, remaining - 1).trimEnd() + '…';
+        } else {
+          break;
+        }
+      }
+      usedBodyChars += sepCost + line.length;
+      bodyLines.push(line);
+    }
+
+    if (bodyLines.length === 0) {
+      return '';
+    }
+
+    return headerText + '\n' + bodyLines.join('\n');
+  }
+
   const PERIOD_ORDER = {
     matin: 1,
     midi: 2,
@@ -2643,6 +5046,8 @@
       events,
       weather,
       memoryUsage,
+      memoryCapsules,
+      useMemoryCapsules,
       paulineLife,
       now,
       voiceMode,
@@ -2661,6 +5066,23 @@
       memoryUsage,
       clock.nowMs
     );
+    const supportingCapsules =
+      useMemoryCapsules === true
+        ? selectSupportingCapsulesForContext({
+            userMessage,
+            recentMessages: messages,
+            capsules: memoryCapsules,
+            memories,
+            associative,
+            recentGeneral,
+            nowMs: clock.nowMs,
+            useMemoryCapsules: true,
+          })
+        : [];
+    const supportingCapsulesBlock =
+      supportingCapsules.length > 0
+        ? formatCapsulesSecondaryBlock(supportingCapsules)
+        : '';
     if (activePerfCollector) {
       activePerfCollector.memorySelectionMs =
         (activePerfCollector.memorySelectionMs || 0) + (getPerfNowMs() - memPerfStart);
@@ -2788,6 +5210,8 @@
       '',
       '=== AUTRES SOUVENIRS ENREGISTRÉS (UTILES POUR REBONDIR OU PRENDRE DES NOUVELLES) ===',
       generalMemoryBlock,
+      supportingCapsulesBlock ? '' : null,
+      supportingCapsulesBlock || null,
       '',
       '=== ART DE LA CONVERSATION & PRISE D’INITIATIVE ===',
       '1. RICHESSE INDÉPENDANTE DE LA LONGUEUR DE SON MESSAGE : Ne cale JAMAIS ton niveau de détail sur la brièveté de son message ! Même sur un simple « Coucou Pauline », « Ça va ? » ou une réponse très courte (« oui », « bof »), développe volontiers une vraie réponse vivante (3 à 7 phrases fluides : accueil chaleureux, petite anecdote ou pensée du moment, rebond), et 4 à 8 phrases sur les sujets riches. Ne reste brève (1–3 phrases) que pour une précision pratique rapide ou quand tu es en service (« busy »).',
@@ -3958,6 +6382,10 @@
     parseOpenMeteoResponse,
     formatWeatherForPrompt,
     selectRelevantMemories,
+    USE_MEMORY_CAPSULES_DEFAULT,
+    hasContradictionBetweenCapsules,
+    selectSupportingCapsulesForContext,
+    formatCapsulesSecondaryBlock,
     prioritizeEventsForContext,
     reconcileEventStatusFromSteps,
     resolveActiveEventTarget,
