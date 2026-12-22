@@ -578,6 +578,7 @@ function mapPhonemesArrayToIds(phonemes, phonemeIdMap, modelConfig = null) {
 
 function parsePhonemeLines(lines, modelConfig, diagnosticsOut = null) {
   const parsedIdsList = [];
+  const parsedPhonemesList = [];
   const hasModelMap = Boolean(
     modelConfig && modelConfig.phoneme_id_map && typeof modelConfig.phoneme_id_map === 'object'
   );
@@ -594,6 +595,9 @@ function parsePhonemeLines(lines, modelConfig, diagnosticsOut = null) {
     if (!line || !line.startsWith('{')) continue;
     const parsed = JSON.parse(line);
     let ids = [];
+    const linePhonemes = Array.isArray(parsed.phonemes)
+      ? parsed.phonemes.filter((p) => typeof p === 'string')
+      : [];
 
     if (Array.isArray(parsed.phonemes) && hasModelMap) {
       usedModelMapCount += 1;
@@ -650,6 +654,7 @@ function parsePhonemeLines(lines, modelConfig, diagnosticsOut = null) {
 
     if (ids.length > 0) {
       parsedIdsList.push(ids);
+      parsedPhonemesList.push(linePhonemes);
     }
   }
 
@@ -676,6 +681,7 @@ function parsePhonemeLines(lines, modelConfig, diagnosticsOut = null) {
     diagnosticsOut.usedFallbackIdsCount = usedFallbackIdsCount;
     diagnosticsOut.unmappedPhonemes = unmappedEntries;
     diagnosticsOut.unmappedCounts = aggUnmapped;
+    diagnosticsOut.parsedPhonemesPerLine = parsedPhonemesList;
   }
 
   return parsedIdsList;
@@ -697,6 +703,9 @@ function invokePhonemizerCallMain(slot, textArray, espeakVoice, modelConfig) {
   const perLineIds = parsePhonemeLines(slot.collector.lines, modelConfig, mappingDiag);
   return {
     perLineIds,
+    perLinePhonemes: Array.isArray(mappingDiag.parsedPhonemesPerLine)
+      ? mappingDiag.parsedPhonemesPerLine
+      : [],
     mappingDiag,
     errors: slot.collector.errors.slice(),
   };
@@ -753,6 +762,7 @@ async function phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId) {
   if (cleanChunks.length === 0) {
     return {
       phonemeIdsPerChunk: [],
+      phonemesPerChunk: [],
       phonemizeStats: [],
       phonemizeBatchTotalMs: 0,
     };
@@ -765,6 +775,7 @@ async function phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId) {
     try {
       const batchStartMs = performance.now();
       const phonemeIdsPerChunk = [];
+      const phonemesPerChunk = [];
       const phonemizeStats = [];
 
       for (let i = 0; i < cleanChunks.length; i += 1) {
@@ -774,6 +785,7 @@ async function phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId) {
         const chunkStartMs = performance.now();
         const {
           perLineIds,
+          perLinePhonemes,
           mappingDiag,
           errors,
           phonemizerCold,
@@ -784,14 +796,22 @@ async function phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId) {
           throw createCancelledError(runId);
         }
         const merged = [];
+        const mergedPhonemes = [];
         for (let j = 0; j < perLineIds.length; j += 1) {
           merged.push(...perLineIds[j]);
+          if (Array.isArray(perLinePhonemes) && Array.isArray(perLinePhonemes[j])) {
+            if (mergedPhonemes.length > 0 && perLinePhonemes[j].length > 0) {
+              mergedPhonemes.push(' ');
+            }
+            mergedPhonemes.push(...perLinePhonemes[j]);
+          }
         }
         if (merged.length === 0) {
           throw new Error(errors.join(' | ') || 'Aucun phoneme_id généré.');
         }
         const phonemizeMs = performance.now() - chunkStartMs;
         phonemeIdsPerChunk.push(merged);
+        phonemesPerChunk.push(mergedPhonemes);
         phonemizeStats.push({
           idx: i,
           phonemizeMs: Number(phonemizeMs.toFixed(2)),
@@ -808,6 +828,7 @@ async function phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId) {
 
       return {
         phonemeIdsPerChunk,
+        phonemesPerChunk,
         phonemizeStats,
         phonemizeBatchTotalMs: Number((performance.now() - batchStartMs).toFixed(2)),
       };
@@ -1159,7 +1180,7 @@ self.addEventListener('message', async (event) => {
       const ensureStartMs = performance.now();
       const { modelConfig } = await ensureOnnxSessionReady();
       const ensureSessionBeforePhonemizeMs = Number((performance.now() - ensureStartMs).toFixed(2));
-      const { phonemeIdsPerChunk, phonemizeStats, phonemizeBatchTotalMs } =
+      const { phonemeIdsPerChunk, phonemesPerChunk, phonemizeStats, phonemizeBatchTotalMs } =
         await phonemizeChunksBatchWithMetrics(chunks, modelConfig, runId);
       const sampleRate = Number(modelConfig?.audio?.sample_rate || 22050);
       self.postMessage({
@@ -1167,6 +1188,7 @@ self.addEventListener('message', async (event) => {
         ok: true,
         result: {
           phonemeIdsPerChunk,
+          phonemesPerChunk,
           sampleRate,
           phonemizeStats,
           phonemizeBatchTotalMs,

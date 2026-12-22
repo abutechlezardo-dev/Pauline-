@@ -14,6 +14,43 @@
     'mouth-open',
   ]);
 
+  const OPTIONAL_VISEME_LAYER_IDS = Object.freeze([
+    'mouth-mbp',
+    'mouth-fv',
+    'mouth-ee',
+    'mouth-oo',
+    'mouth-ldtn',
+  ]);
+
+  const ALL_MOUTH_LAYER_IDS = Object.freeze([
+    'mouth-closed',
+    'mouth-half',
+    'mouth-open',
+    ...OPTIONAL_VISEME_LAYER_IDS,
+  ]);
+
+  const VISEME_TO_LAYER_ID = Object.freeze({
+    rest: 'mouth-closed',
+    closed: 'mouth-mbp',
+    fv: 'mouth-fv',
+    open: 'mouth-open',
+    ee: 'mouth-ee',
+    oo: 'mouth-oo',
+    mid: 'mouth-half',
+    ldtn: 'mouth-ldtn',
+  });
+
+  const VISEME_CORE_FALLBACK = Object.freeze({
+    rest: 'mouth-closed',
+    closed: 'mouth-closed',
+    fv: 'mouth-half',
+    open: 'mouth-open',
+    ee: 'mouth-half',
+    oo: 'mouth-open',
+    mid: 'mouth-half',
+    ldtn: 'mouth-half',
+  });
+
   const MANUAL_EYE_MODES = Object.freeze(['auto', 'open', 'half', 'closed']);
   const MANUAL_MOUTH_MODES = Object.freeze(['auto', 'closed', 'half', 'open']);
 
@@ -136,8 +173,98 @@
         anchor: Object.freeze({ x: 94, y: 57 }),
         bytes: 37332,
       }),
+      Object.freeze({
+        id: 'mouth-mbp',
+        file: 'mouth-mbp.png',
+        format: 'png',
+        hasAlpha: true,
+        width: 188,
+        height: 114,
+        x: 426,
+        y: 468,
+        percentRect: Object.freeze({
+          left: 41.6016,
+          top: 45.7031,
+          width: 18.3594,
+          height: 11.1328,
+        }),
+        anchor: Object.freeze({ x: 94, y: 57 }),
+        bytes: 31126,
+      }),
+      Object.freeze({
+        id: 'mouth-fv',
+        file: 'mouth-fv.png',
+        format: 'png',
+        hasAlpha: true,
+        width: 188,
+        height: 114,
+        x: 426,
+        y: 468,
+        percentRect: Object.freeze({
+          left: 41.6016,
+          top: 45.7031,
+          width: 18.3594,
+          height: 11.1328,
+        }),
+        anchor: Object.freeze({ x: 94, y: 57 }),
+        bytes: 31882,
+      }),
+      Object.freeze({
+        id: 'mouth-ee',
+        file: 'mouth-ee.png',
+        format: 'png',
+        hasAlpha: true,
+        width: 188,
+        height: 114,
+        x: 426,
+        y: 468,
+        percentRect: Object.freeze({
+          left: 41.6016,
+          top: 45.7031,
+          width: 18.3594,
+          height: 11.1328,
+        }),
+        anchor: Object.freeze({ x: 94, y: 57 }),
+        bytes: 31698,
+      }),
+      Object.freeze({
+        id: 'mouth-oo',
+        file: 'mouth-oo.png',
+        format: 'png',
+        hasAlpha: true,
+        width: 188,
+        height: 114,
+        x: 426,
+        y: 468,
+        percentRect: Object.freeze({
+          left: 41.6016,
+          top: 45.7031,
+          width: 18.3594,
+          height: 11.1328,
+        }),
+        anchor: Object.freeze({ x: 94, y: 57 }),
+        bytes: 32198,
+      }),
+      Object.freeze({
+        id: 'mouth-ldtn',
+        file: 'mouth-ldtn.png',
+        format: 'png',
+        hasAlpha: true,
+        width: 188,
+        height: 114,
+        x: 426,
+        y: 468,
+        percentRect: Object.freeze({
+          left: 41.6016,
+          top: 45.7031,
+          width: 18.3594,
+          height: 11.1328,
+        }),
+        anchor: Object.freeze({ x: 94, y: 57 }),
+        bytes: 34855,
+      }),
     ]),
-    runtimeTotalBytes: 334088,
+    runtimeTotalBytes: 495847,
   });
 
   const DEFAULT_VIEW_OPTIONS = Object.freeze({
@@ -216,6 +343,26 @@
 .pav-mouth-open {
   opacity: 0;
   z-index: 6;
+}
+.pav-mouth-mbp {
+  opacity: 0;
+  z-index: 7;
+}
+.pav-mouth-fv {
+  opacity: 0;
+  z-index: 8;
+}
+.pav-mouth-ee {
+  opacity: 0;
+  z-index: 9;
+}
+.pav-mouth-oo {
+  opacity: 0;
+  z-index: 10;
+}
+.pav-mouth-ldtn {
+  opacity: 0;
+  z-index: 11;
 }
 .pav-root[data-reduced-motion="false"] .pav-mouth-layer {
   transition: opacity var(--pav-mouth-ms, 75ms) ease-out;
@@ -366,6 +513,15 @@
     return { closed: 1, half: 0, open: 0 };
   }
 
+  function resolveVisemeLayerId(visemeId, availableMap) {
+    const key = typeof visemeId === 'string' ? visemeId.trim().toLowerCase() : 'rest';
+    const preferred = VISEME_TO_LAYER_ID[key] || 'mouth-closed';
+    if (availableMap && availableMap[preferred]) {
+      return preferred;
+    }
+    return VISEME_CORE_FALLBACK[key] || 'mouth-closed';
+  }
+
   function computeStageTransforms(snapshot, canvas, viewOpts) {
     const cw = canvas && canvas.width > 0 ? canvas.width : 1024;
     const ch = canvas && canvas.height > 0 ? canvas.height : 1024;
@@ -497,10 +653,12 @@
     let destroyed = false;
     let manualEyes = 'auto';
     let manualMouth = 'auto';
+    let activeViseme = 'auto';
     let pausedByVisibility = false;
     let lastRenderKey = '';
     let unsubscribeFrame = null;
     let visibilityListener = null;
+    const optionalFailed = Object.create(null);
 
     const loadState = {
       total: REQUIRED_LAYER_IDS.length,
@@ -521,6 +679,7 @@
     rootEl.setAttribute('data-phase', 'inactive');
     rootEl.setAttribute('data-emotion', 'neutre');
     rootEl.setAttribute('data-mouth-state', 'closed');
+    rootEl.setAttribute('data-viseme', 'none');
     rootEl.setAttribute('data-eye-state', 'open');
     rootEl.setAttribute('role', 'img');
     rootEl.setAttribute('aria-label', 'Avatar 2D de Pauline');
@@ -561,7 +720,7 @@
       }
     }
 
-    function createLayerImg(layerId) {
+    function createLayerImg(layerId, isOptional = false) {
       const meta = validated.byId[layerId];
       const rect = computeLayerPercentRect(meta, validated.canvas);
       const img = doc.createElement('img');
@@ -594,11 +753,20 @@
 
       const handleLoad = () => {
         if (destroyed) return;
+        if (isOptional) {
+          delete optionalFailed[layerId];
+          return;
+        }
         loadState.loaded += 1;
         emitLoadProgress();
       };
       const handleError = () => {
         if (destroyed) return;
+        if (isOptional) {
+          // Un visème optionnel manquant se replie sur les 3 bouches de base sans bloquer l'avatar.
+          optionalFailed[layerId] = true;
+          return;
+        }
         loadState.failed += 1;
         loadState.errors.push(`${layerId}:${meta.file}`);
         emitLoadProgress();
@@ -619,7 +787,13 @@
     }
 
     for (let i = 0; i < REQUIRED_LAYER_IDS.length; i += 1) {
-      headGroupEl.appendChild(createLayerImg(REQUIRED_LAYER_IDS[i]));
+      headGroupEl.appendChild(createLayerImg(REQUIRED_LAYER_IDS[i], false));
+    }
+    for (let i = 0; i < OPTIONAL_VISEME_LAYER_IDS.length; i += 1) {
+      const optId = OPTIONAL_VISEME_LAYER_IDS[i];
+      if (validated.byId[optId]) {
+        headGroupEl.appendChild(createLayerImg(optId, true));
+      }
     }
     stageEl.appendChild(headGroupEl);
     rootEl.appendChild(stageEl);
@@ -644,13 +818,37 @@
       return 'closed';
     }
 
+    function resolveActiveMouthLayerId(mouthState) {
+      if (manualMouth !== 'auto') {
+        if (manualMouth === 'open') return 'mouth-open';
+        if (manualMouth === 'half') return 'mouth-half';
+        return 'mouth-closed';
+      }
+      if (activeViseme !== 'auto') {
+        const available = {};
+        for (let i = 0; i < ALL_MOUTH_LAYER_IDS.length; i += 1) {
+          const id = ALL_MOUTH_LAYER_IDS[i];
+          if (layerEls[id] && !optionalFailed[id]) {
+            available[id] = true;
+          }
+        }
+        return resolveVisemeLayerId(activeViseme, available);
+      }
+      if (mouthState === 'open') return 'mouth-open';
+      if (mouthState === 'half') return 'mouth-half';
+      return 'mouth-closed';
+    }
+
     function applySnapshot(rawSnapshot) {
       if (destroyed) return null;
       const snapshot = rawSnapshot || controller.getState();
 
       const eyeOp = resolveEffectiveEyeOpacities(snapshot);
       const mouthState = resolveEffectiveMouthState(snapshot);
-      const mouthOp = computeMouthOpacities(mouthState);
+      const activeMouthLayerId = resolveActiveMouthLayerId(mouthState);
+      const visemeAttr = manualMouth === 'auto' && activeViseme !== 'auto' ? activeViseme : 'none';
+      const displayedMouthState =
+        visemeAttr !== 'none' ? visemeAttr : mouthState;
       const transforms = computeStageTransforms(snapshot, validated.canvas, viewOpts);
 
       const runningStr = snapshot.running ? 'true' : 'false';
@@ -658,20 +856,24 @@
 
       setStyleProp(layerEls['eyes-half'], 'opacity', String(eyeOp.half));
       setStyleProp(layerEls['eyes-closed'], 'opacity', String(eyeOp.closed));
-      setStyleProp(layerEls['mouth-closed'], 'opacity', String(mouthOp.closed));
-      setStyleProp(layerEls['mouth-half'], 'opacity', String(mouthOp.half));
-      setStyleProp(layerEls['mouth-open'], 'opacity', String(mouthOp.open));
+      for (let i = 0; i < ALL_MOUTH_LAYER_IDS.length; i += 1) {
+        const mouthId = ALL_MOUTH_LAYER_IDS[i];
+        if (layerEls[mouthId]) {
+          setStyleProp(layerEls[mouthId], 'opacity', mouthId === activeMouthLayerId ? '1' : '0');
+        }
+      }
       setStyleProp(stageEl, 'transform', transforms.stageTransform);
       setStyleProp(headGroupEl, 'transform', transforms.headTransform);
 
-      const key = `${runningStr}|${reducedStr}|${snapshot.phase}|${snapshot.emotion}|${mouthState}|${eyeOp.label}`;
+      const key = `${runningStr}|${reducedStr}|${snapshot.phase}|${snapshot.emotion}|${displayedMouthState}|${visemeAttr}|${eyeOp.label}`;
       if (key !== lastRenderKey) {
         lastRenderKey = key;
         rootEl.setAttribute('data-running', runningStr);
         rootEl.setAttribute('data-reduced-motion', reducedStr);
         rootEl.setAttribute('data-phase', snapshot.phase);
         rootEl.setAttribute('data-emotion', snapshot.emotion);
-        rootEl.setAttribute('data-mouth-state', mouthState);
+        rootEl.setAttribute('data-mouth-state', displayedMouthState);
+        rootEl.setAttribute('data-viseme', visemeAttr);
         rootEl.setAttribute('data-eye-state', eyeOp.label);
       }
 
@@ -679,7 +881,8 @@
         try {
           onStateChange({
             snapshot,
-            effectiveMouth: mouthState,
+            effectiveMouth: displayedMouthState,
+            effectiveViseme: visemeAttr,
             effectiveEye: eyeOp.label,
             manualEyes,
             manualMouth,
@@ -776,6 +979,22 @@
       return manualMouth;
     }
 
+    function setViseme(visemeId) {
+      if (destroyed) return activeViseme;
+      const normalized =
+        typeof visemeId === 'string' && visemeId.trim()
+          ? visemeId.trim().toLowerCase()
+          : 'auto';
+      const next =
+        normalized === 'auto' || Object.prototype.hasOwnProperty.call(VISEME_TO_LAYER_ID, normalized)
+          ? normalized
+          : 'auto';
+      if (next === activeViseme) return activeViseme;
+      activeViseme = next;
+      applySnapshot(controller.getState());
+      return activeViseme;
+    }
+
     function step(nowMs) {
       if (destroyed) return null;
       return controller.step(nowMs);
@@ -833,8 +1052,10 @@
       setReducedMotion,
       setManualEyes,
       setManualMouth,
+      setViseme,
       getManualEyes: () => manualEyes,
       getManualMouth: () => manualMouth,
+      getActiveViseme: () => activeViseme,
       step,
       render: () => applySnapshot(controller.getState()),
       getState: () => controller.getState(),
@@ -851,6 +1072,8 @@
   const exported = {
     VIEW_BUILD_ID,
     REQUIRED_LAYER_IDS,
+    OPTIONAL_VISEME_LAYER_IDS,
+    VISEME_TO_LAYER_ID,
     MANUAL_EYE_MODES,
     MANUAL_MOUTH_MODES,
     DEFAULT_MANIFEST,
@@ -859,6 +1082,7 @@
     computeLayerPercentRect,
     computeEyeOpacities,
     computeMouthOpacities,
+    resolveVisemeLayerId,
     computeStageTransforms,
     createAvatarView,
   };

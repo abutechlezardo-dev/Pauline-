@@ -284,7 +284,90 @@
       }
     }
 
+    const avatarMouthShaper = {
+      peak: 0.52,
+      slowAvg: 0.35,
+      lastNowMs: null,
+    };
+
+    const AVATAR_VIEW_CONFIG = Object.freeze({
+      motionScale: 1.0,
+      tiltScale: 0,
+      maxTiltDeg: 0,
+      mouthTransitionMs: 45,
+    });
+
+    const AVATAR_CONTROLLER_CONFIG = Object.freeze({
+      // Posture stable : zéro balancement latéral, zéro inclinaison du buste
+      headSwayXMaxPx: 0,
+      headSwayYMaxPx: 0,
+      headTiltMaxDeg: 0,
+      speakingHeadPulseDeg: 0,
+      // Respiration verticale très légère et régulière
+      breathCycleMs: 4800,
+      breathAmpPx: 2.8,
+      breathScaleAmp: 0.008,
+      // Articulation buccale calibrée pour le signal amplifié rms * 3.4 de app.js
+      attackMs: 32,
+      releaseMs: 65,
+      energyNoiseFloor: 0.04,
+      halfCloseThreshold: 0.24,
+      halfOpenThreshold: 0.34,
+      openToHalfThreshold: 0.60,
+      openThreshold: 0.72,
+      minMouthHoldMs: 42,
+    });
+
+    function getAvatarClockMs() {
+      if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+        const t = performance.now();
+        if (Number.isFinite(t)) return t;
+      }
+      return Date.now();
+    }
+
+    function resetAvatarMouthShaper() {
+      avatarMouthShaper.peak = 0.52;
+      avatarMouthShaper.slowAvg = 0.35;
+      avatarMouthShaper.lastNowMs = null;
+    }
+
+    function shapeAvatarMouthEnergy(rawEnergy, nowMsOverride) {
+      const clamped = Number.isFinite(rawEnergy) ? Math.max(0, Math.min(1, rawEnergy)) : 0;
+      const nowMs = Number.isFinite(nowMsOverride) ? nowMsOverride : getAvatarClockMs();
+      const dtMs =
+        avatarMouthShaper.lastNowMs === null
+          ? 16
+          : Math.max(0, Math.min(120, nowMs - avatarMouthShaper.lastNowMs));
+      avatarMouthShaper.lastNowMs = nowMs;
+
+      if (clamped < 0.06) {
+        avatarMouthShaper.peak = Math.max(0.45, avatarMouthShaper.peak * Math.exp(-dtMs / 1200));
+        avatarMouthShaper.slowAvg *= Math.exp(-dtMs / 180);
+        return 0;
+      }
+
+      if (clamped > avatarMouthShaper.peak) {
+        avatarMouthShaper.peak = clamped;
+      } else {
+        const targetPeak = Math.max(clamped, 0.45);
+        avatarMouthShaper.peak = Math.max(
+          0.45,
+          avatarMouthShaper.peak + (targetPeak - avatarMouthShaper.peak) * (1 - Math.exp(-dtMs / 1600))
+        );
+      }
+
+      const avgAlpha = 1 - Math.exp(-dtMs / 320);
+      avatarMouthShaper.slowAvg += (clamped - avatarMouthShaper.slowAvg) * avgAlpha;
+
+      const norm = Math.max(0, Math.min(1, clamped / Math.max(0.45, avatarMouthShaper.peak)));
+      const rel = avatarMouthShaper.slowAvg > 0.08 ? clamped / avatarMouthShaper.slowAvg : 1;
+      const dipFactor = rel < 0.82 ? Math.max(0.28, Math.pow(rel / 0.82, 1.85)) : 1.0;
+      return Math.max(0, Math.min(1, norm * dipFactor));
+    }
+
     function destroyAvatarView() {
+      resetAvatarMouthShaper();
       const view = avatarView;
       avatarView = null;
       if (!view) return;
@@ -315,24 +398,47 @@
       applyPortrait(voiceState.currentEmotion || 'neutre');
     }
 
+    function applyAvatarViseme(visemeId) {
+      if (!avatarView || typeof avatarView.setViseme !== 'function') return;
+      if (typeof avatarView.isDestroyed === 'function' && avatarView.isDestroyed()) return;
+      try {
+        avatarView.setViseme(visemeId || 'auto');
+      } catch {
+        // Ignore viseme update errors and preserve RMS fallback
+      }
+    }
+
     function getAvatarAudioSample() {
       if (!voiceState.isOpen || voiceState.phase !== 'speaking' || !bridge) {
+        resetAvatarMouthShaper();
+        applyAvatarViseme('auto');
         return { active: false, rms: 0 };
       }
       try {
+        const visemeState =
+          typeof bridge.getVoiceVisemeState === 'function' ? bridge.getVoiceVisemeState() : null;
+        if (visemeState && visemeState.active && visemeState.source !== 'none') {
+          applyAvatarViseme(visemeState.viseme || 'rest');
+        } else {
+          applyAvatarViseme('auto');
+        }
+
         const analyserActive =
           typeof bridge.isAudioAnalyserActive === 'function' &&
           Boolean(bridge.isAudioAnalyserActive());
         if (!analyserActive) {
+          resetAvatarMouthShaper();
           return { active: false, rms: 0 };
         }
         const rawEnergy =
           typeof bridge.getVoiceEnergyLevel === 'function'
             ? Number(bridge.getVoiceEnergyLevel())
             : 0;
-        const clamped = Number.isFinite(rawEnergy) ? Math.max(0, Math.min(1, rawEnergy)) : 0;
-        return { active: true, rms: clamped };
+        const shaped = shapeAvatarMouthEnergy(rawEnergy);
+        return { active: true, rms: shaped };
       } catch {
+        resetAvatarMouthShaper();
+        applyAvatarViseme('auto');
         return { active: false, rms: 0 };
       }
     }
@@ -355,8 +461,12 @@
         return;
       }
       try {
-        if (voiceState.phase !== 'speaking' && typeof avatarView.setAudioState === 'function') {
-          avatarView.setAudioState({ active: false, rms: 0 });
+        if (voiceState.phase !== 'speaking') {
+          resetAvatarMouthShaper();
+          applyAvatarViseme('auto');
+          if (typeof avatarView.setAudioState === 'function') {
+            avatarView.setAudioState({ active: false, rms: 0 });
+          }
         }
         if (typeof avatarView.setPhase === 'function') {
           avatarView.setPhase(voiceState.phase);
@@ -399,14 +509,20 @@
         return null;
       }
       try {
+        resetAvatarMouthShaper();
         avatarView = viewApi.createAvatarView({
           container: dom.avatarMount,
           avatarApi: coreApi,
           basePath: './assets/avatar/',
+          motionScale: AVATAR_VIEW_CONFIG.motionScale,
+          tiltScale: AVATAR_VIEW_CONFIG.tiltScale,
+          maxTiltDeg: AVATAR_VIEW_CONFIG.maxTiltDeg,
+          mouthTransitionMs: AVATAR_VIEW_CONFIG.mouthTransitionMs,
           controllerOptions: {
             initialPhase: voiceState.phase,
             initialEmotion: voiceState.currentEmotion || 'neutre',
             getAudioSample: getAvatarAudioSample,
+            config: AVATAR_CONTROLLER_CONFIG,
           },
           onLoadProgress: (progress) => {
             if (progress && progress.failed > 0 && !voiceState.avatarFailed) {

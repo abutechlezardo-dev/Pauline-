@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pauline-pwa-v48';
+const CACHE_NAME = 'pauline-pwa-v50';
 const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';
 const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';
 const NAVIGATION_TIMEOUT_MS = 2500;
@@ -11,6 +11,7 @@ const APP_SHELL_ASSETS = [
   './pauline-life.js',
   './pauline-speech.js',
   './pauline-avatar.js',
+  './pauline-avatar-visemes.js',
   './pauline-avatar-view.js',
   './pauline-voice-mode.js',
   './pauline-gemini-stream.js',
@@ -26,6 +27,11 @@ const APP_SHELL_ASSETS = [
   './assets/avatar/mouth-closed.png',
   './assets/avatar/mouth-half.png',
   './assets/avatar/mouth-open.png',
+  './assets/avatar/mouth-mbp.png',
+  './assets/avatar/mouth-fv.png',
+  './assets/avatar/mouth-ee.png',
+  './assets/avatar/mouth-oo.png',
+  './assets/avatar/mouth-ldtn.png',
   './assets/avatar/layers.json',
   './assets/emotions/neutre.jpg',
   './assets/emotions/tristesse.jpg',

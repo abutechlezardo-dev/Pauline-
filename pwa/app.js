@@ -2455,6 +2455,47 @@
     }
   }
 
+  function ensureVoiceVisemeQueue() {
+    if (state.voiceVisemeQueue) return state.voiceVisemeQueue;
+    if (
+      typeof window !== 'undefined' &&
+      window.PaulineAvatarVisemes &&
+      typeof window.PaulineAvatarVisemes.createVisemeQueue === 'function'
+    ) {
+      state.voiceVisemeQueue = window.PaulineAvatarVisemes.createVisemeQueue();
+      return state.voiceVisemeQueue;
+    }
+    return null;
+  }
+
+  function clearVoiceVisemeQueue(onlyRunId = null) {
+    if (state.voiceVisemeQueue && typeof state.voiceVisemeQueue.clear === 'function') {
+      state.voiceVisemeQueue.clear(onlyRunId);
+    }
+  }
+
+  function scheduleVoiceVisemeChunk(runId, phonemes, startAtCtx, endAtCtx) {
+    if (!Array.isArray(phonemes) || phonemes.length === 0) return null;
+    const queue = ensureVoiceVisemeQueue();
+    if (!queue) return null;
+    return queue.scheduleChunk(phonemes, startAtCtx, endAtCtx, runId);
+  }
+
+  function getVoiceVisemeState() {
+    if (!state.isSpeaking || !state.piperAudioActive || !state.audioCtx) {
+      return { active: false, viseme: 'rest', layerId: 'mouth-closed', phoneme: '', source: 'none' };
+    }
+    const queue = state.voiceVisemeQueue;
+    if (!queue || typeof queue.sample !== 'function') {
+      return { active: false, viseme: 'rest', layerId: 'mouth-closed', phoneme: '', source: 'none' };
+    }
+    const nowCtx = Number(state.audioCtx.currentTime);
+    if (!Number.isFinite(nowCtx)) {
+      return { active: false, viseme: 'rest', layerId: 'mouth-closed', phoneme: '', source: 'none' };
+    }
+    return queue.sample(nowCtx);
+  }
+
   function trimPcmSilence(samples, sampleRate) {
     if (!samples || samples.length === 0) return samples;
     const threshold = 0.003;
@@ -2861,6 +2902,7 @@
     const cancelledRunId = state.speechRunId;
     state.speechRunId += 1;
     state.piperAudioActive = false;
+    clearVoiceVisemeQueue();
     cancelPiperWorkerRun(cancelledRunId);
     if (typeof state.activePauseCancel === 'function') {
       const cancelPause = state.activePauseCancel;
@@ -4763,6 +4805,10 @@
           phonemizerCold: Boolean(pStat.phonemizerCold),
         };
         ticket.phonemeIds = phonemeIds;
+        ticket.phonemes =
+          batchRes && Array.isArray(batchRes.phonemesPerChunk) && Array.isArray(batchRes.phonemesPerChunk[0])
+            ? batchRes.phonemesPerChunk[0]
+            : null;
         if (!ticket.consumed) {
           ticket.status = 'synthesizing';
         }
@@ -5396,6 +5442,7 @@
       let batch = null;
       let phonemeStats = [];
       let phonemeIdsPerChunk = [];
+      let phonemesPerChunk = [];
       let t5BatchEndPerfMs = Math.max(t5aPerfMs, getHighResNowMs());
 
       if (claimedSpeculative) {
@@ -5426,6 +5473,9 @@
           const tailIds = Array.isArray(batch.phonemeIdsPerChunk)
             ? batch.phonemeIdsPerChunk
             : [];
+          const tailPhonemes = Array.isArray(batch.phonemesPerChunk)
+            ? batch.phonemesPerChunk
+            : [];
           phonemeStats = [
             claimedSpeculative.phonemeStat || {
               phonemizeMs: Number(claimedSpeculative.phonemizeMs || 0),
@@ -5435,6 +5485,10 @@
             ...tailStats,
           ];
           phonemeIdsPerChunk = [claimedSpeculative.phonemeIds, ...tailIds];
+          phonemesPerChunk = [
+            Array.isArray(claimedSpeculative.phonemes) ? claimedSpeculative.phonemes : [],
+            ...tailPhonemes,
+          ];
         } else {
           phonemeStats = [
             claimedSpeculative.phonemeStat || {
@@ -5444,6 +5498,9 @@
             },
           ];
           phonemeIdsPerChunk = [claimedSpeculative.phonemeIds];
+          phonemesPerChunk = [
+            Array.isArray(claimedSpeculative.phonemes) ? claimedSpeculative.phonemes : [],
+          ];
         }
       } else {
         batch = await runPiperPhonemizeWithRecovery(chunksText, runId);
@@ -5470,6 +5527,9 @@
         phonemeStats = Array.isArray(batch.phonemizeStats) ? batch.phonemizeStats : [];
         phonemeIdsPerChunk = Array.isArray(batch.phonemeIdsPerChunk)
           ? batch.phonemeIdsPerChunk
+          : [];
+        phonemesPerChunk = Array.isArray(batch.phonemesPerChunk)
+          ? batch.phonemesPerChunk
           : [];
       }
 
@@ -5693,6 +5753,12 @@
               },
               (schedInfo) => {
                 segEntry._scheduledInfo = schedInfo;
+                scheduleVoiceVisemeChunk(
+                  runId,
+                  phonemesPerChunk[idx],
+                  schedInfo.startAtCtx,
+                  schedInfo.endAtCtx
+                );
                 segEntry.rawPcmMs = schedInfo.rawPcmMs;
                 segEntry.trimmedPcmMs = schedInfo.trimmedPcmMs;
                 segEntry.scheduledAudioMs = schedInfo.scheduledAudioMs;
@@ -6173,6 +6239,7 @@
       }
 
       state.piperAudioActive = false;
+      clearVoiceVisemeQueue(runId);
 
       if (diagRun.segments.length > 0 && !diagRecorded) {
         diagRecorded = true;
@@ -6215,6 +6282,7 @@
         }
         if (runId === state.speechRunId) {
           state.piperAudioActive = false;
+          clearVoiceVisemeQueue(runId);
           state.isSpeaking = false;
           updateStatusLine();
           updatePiperUI();
@@ -6243,6 +6311,7 @@
       updatePiperUI();
 
       state.piperAudioActive = false;
+      clearVoiceVisemeQueue(runId);
       if (!playedAnyChunk) {
         if (!options.isTest) {
           showError('Voix Piper indisponible (' + errMsg + '). Voix navigateur utilisée.');
@@ -10767,6 +10836,7 @@
         },
         isAudioAnalyserActive: () => Boolean(state.voiceAnalyser && state.piperAudioActive),
         getVoiceEnergyLevel: () => getVoiceAudioEnergyLevel(),
+        getVoiceVisemeState: () => getVoiceVisemeState(),
         getSpeechRecognitionCtor: () => getInstrumentedSpeechRecognitionCtor(),
         registerVoiceTelemetryProvider: (providerFn) => {
           state.voiceTelemetryProvider = typeof providerFn === 'function' ? providerFn : null;

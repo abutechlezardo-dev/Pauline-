@@ -174,9 +174,124 @@
       },
       "bytes": 37332,
       "source": "Édition ciblée verrouillée sur officialReference (décalage 0,0 px vérifié sur le nez)"
+    },
+    {
+      "id": "mouth-mbp",
+      "file": "mouth-mbp.png",
+      "role": "Visème bilabial M, B, P (lèvres doucement pressées)",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 188,
+      "height": 114,
+      "x": 426,
+      "y": 468,
+      "percentRect": {
+        "left": 41.6016,
+        "top": 45.7031,
+        "width": 18.3594,
+        "height": 11.1328
+      },
+      "anchor": {
+        "x": 94,
+        "y": 57
+      },
+      "bytes": 31126,
+      "source": "Calque visème aligné et masqué sur mouth-closed.png (Phase AVATAR 3)"
+    },
+    {
+      "id": "mouth-fv",
+      "file": "mouth-fv.png",
+      "role": "Visème labiodental F, V (dents supérieures effleurant la lèvre inférieure)",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 188,
+      "height": 114,
+      "x": 426,
+      "y": 468,
+      "percentRect": {
+        "left": 41.6016,
+        "top": 45.7031,
+        "width": 18.3594,
+        "height": 11.1328
+      },
+      "anchor": {
+        "x": 94,
+        "y": 57
+      },
+      "bytes": 31882,
+      "source": "Calque visème aligné et masqué sur mouth-closed.png (Phase AVATAR 3)"
+    },
+    {
+      "id": "mouth-ee",
+      "file": "mouth-ee.png",
+      "role": "Visème étiré horizontalement I, É (et sifflantes)",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 188,
+      "height": 114,
+      "x": 426,
+      "y": 468,
+      "percentRect": {
+        "left": 41.6016,
+        "top": 45.7031,
+        "width": 18.3594,
+        "height": 11.1328
+      },
+      "anchor": {
+        "x": 94,
+        "y": 57
+      },
+      "bytes": 31698,
+      "source": "Calque visème aligné et masqué sur mouth-closed.png (Phase AVATAR 3)"
+    },
+    {
+      "id": "mouth-oo",
+      "file": "mouth-oo.png",
+      "role": "Visème arrondi O, OU, U, ON",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 188,
+      "height": 114,
+      "x": 426,
+      "y": 468,
+      "percentRect": {
+        "left": 41.6016,
+        "top": 45.7031,
+        "width": 18.3594,
+        "height": 11.1328
+      },
+      "anchor": {
+        "x": 94,
+        "y": 57
+      },
+      "bytes": 32198,
+      "source": "Calque visème aligné et masqué sur mouth-closed.png (Phase AVATAR 3)"
+    },
+    {
+      "id": "mouth-ldtn",
+      "file": "mouth-ldtn.png",
+      "role": "Visème alvéolaire L, D, T, N (pointe de langue derrière les dents supérieures)",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 188,
+      "height": 114,
+      "x": 426,
+      "y": 468,
+      "percentRect": {
+        "left": 41.6016,
+        "top": 45.7031,
+        "width": 18.3594,
+        "height": 11.1328
+      },
+      "anchor": {
+        "x": 94,
+        "y": 57
+      },
+      "bytes": 34855,
+      "source": "Calque visème aligné et masqué sur mouth-closed.png (Phase AVATAR 3)"
     }
   ],
-  "runtimeTotalBytes": 334088,
+  "runtimeTotalBytes": 495847,
   "controlSheets": [
     "control-sheet.jpg",
     "control-zoom.png"
