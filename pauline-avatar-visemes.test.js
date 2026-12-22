@@ -179,7 +179,7 @@ test('mapping IPA français complet vers les 8 visèmes (y compris nasales déco
   assert.equal(tokens[1].lengthBoost, 1.45);
 });
 
-test('timeline calée exactement sur [startAtCtx, endAtCtx], sans trou, avec fusion des visèmes consécutifs', () => {
+test('timeline calée exactement sur [startAtCtx, endAtCtx], sans trou, avec fusion et durée minimale', () => {
   // "Bonjour maman" en IPA eSpeak-ng approximatif : [b, ɔ̃, ʒ, u, ʁ, ' ', m, a, m, ɑ̃]
   const timeline = Visemes.buildChunkVisemeTimeline(
     [' ', 'b', 'ɔ̃', 'ʒ', 'u', 'ʁ', ' ', 'm', 'a', 'm', 'ɑ̃', '!'],
@@ -192,17 +192,19 @@ test('timeline calée exactement sur [startAtCtx, endAtCtx], sans trou, avec fus
   assert.equal(timeline.entries[0].startAtCtx, 10.0);
   assert.equal(timeline.entries[timeline.entries.length - 1].endAtCtx, 12.0);
 
-  // Continuité stricte et absence de doublons adjacents
-  for (let i = 1; i < timeline.entries.length; i += 1) {
-    assert.ok(Math.abs(timeline.entries[i].startAtCtx - timeline.entries[i - 1].endAtCtx) < 1e-9);
-    assert.notEqual(timeline.entries[i].viseme, timeline.entries[i - 1].viseme);
+  // Continuité stricte, absence de doublons adjacents et durée minimale respectée
+  for (let i = 0; i < timeline.entries.length; i += 1) {
+    const dur = timeline.entries[i].endAtCtx - timeline.entries[i].startAtCtx;
+    assert.ok(dur >= 0.084, `Visème trop bref (${timeline.entries[i].viseme}: ${(dur * 1000).toFixed(1)} ms)`);
+    if (i > 0) {
+      assert.ok(Math.abs(timeline.entries[i].startAtCtx - timeline.entries[i - 1].endAtCtx) < 1e-9);
+      assert.notEqual(timeline.entries[i].viseme, timeline.entries[i - 1].viseme);
+    }
   }
   const seen = new Set(timeline.entries.map((e) => e.viseme));
-  assert.ok(seen.has('closed'));
-  assert.ok(seen.has('oo'));
-  assert.ok(seen.has('open'));
-  assert.ok(seen.has('ee'));
-  assert.ok(seen.has('mid'));
+  assert.ok(seen.has('closed'), 'M/B/P doit rester identifiable');
+  assert.ok(seen.has('oo'), 'O/OU doit rester identifiable');
+  assert.ok(seen.has('open'), 'A/ɑ̃ doit rester identifiable');
 });
 
 test('file visemes : pré-planification multi-chunks, pause inter-chunks, purge et annulation par runId', () => {
@@ -354,4 +356,61 @@ test('pauline-voice-mode.js pilote les 8 visèmes via getVoiceVisemeState(), se 
   vm.createContext(sandbox);
   vm.runInContext(voiceSrc, sandbox, { filename: 'pauline-voice-mode.js' });
   assert.ok(sandbox.window.PaulineVoiceMode);
+});
+
+test('Phase 3B : suppression des micro-fermetures sur espaces, cadence apaisée et anti-rebond A->B->A', () => {
+  // Phrase française rapide de 2,2 s : "Bonjour, comment vas-tu aujourd'hui ?"
+  const rapidFrench = [
+    'b', 'ɔ̃', 'ʒ', 'u', 'ʁ', ',', ' ',
+    'k', 'ɔ', 'm', 'ɑ̃', ' ',
+    'v', 'a', 't', 'y', ' ',
+    'o', 'ʒ', 'u', 'ʁ', 'd', 'ɥ', 'i',
+  ];
+  const tl = Visemes.buildChunkVisemeTimeline(rapidFrench, 0, 2.2);
+  assert.ok(tl);
+
+  // Cadence lisible : pas plus de ~8,5 changements/s
+  const rate = tl.entries.length / 2.2;
+  assert.ok(rate <= 8.6, `Cadence trop agitée : ${rate.toFixed(2)} visèmes/s`);
+
+  // Aucune fermeture 'rest' parasite causée par les espaces inter-mots
+  const restEntries = tl.entries.filter((e) => e.viseme === 'rest');
+  for (const r of restEntries) {
+    assert.ok(
+      r.endAtCtx - r.startAtCtx >= Visemes.VISEME_TIMING_CONFIG.minPauseRestDurationSec - 0.005,
+      'Une pause rest conservée doit durer au moins minPauseRestDurationSec'
+    );
+  }
+
+  // Les formes saillantes M/B/P et F/V restent présentes sur cette phrase
+  const distinct = new Set(tl.entries.map((e) => e.viseme));
+  assert.ok(distinct.has('closed'), 'M/B/P doit rester présent');
+  assert.ok(distinct.has('fv'), 'F/V doit rester présent');
+  assert.ok(distinct.has('oo'), 'O/OU/U doit rester présent');
+  assert.ok(distinct.has('open'), 'A/ɔ doit rester présent');
+
+  // Test direct d'anti-rebond A -> B court -> A : doit fusionner en A continu
+  const bounced = Visemes.stabilizeVisemeSegments(
+    [
+      { viseme: 'open', phoneme: 'a', weight: 1.4, dur: 0.25, isPunctRest: false },
+      { viseme: 'ldtn', phoneme: 't', weight: 0.7, dur: 0.09, isPunctRest: false },
+      { viseme: 'open', phoneme: 'a', weight: 1.4, dur: 0.25, isPunctRest: false },
+    ],
+    0.59
+  );
+  assert.equal(bounced.length, 1);
+  assert.equal(bounced[0].viseme, 'open');
+  assert.ok(Math.abs(bounced[0].dur - 0.59) < 1e-6);
+
+  // Vérifie la présence de la temporisation, anti-rebond et crossfade 85ms dans pauline-voice-mode.js
+  const voiceSrc = fs.readFileSync(path.join(PWA_DIR, 'pauline-voice-mode.js'), 'utf8');
+  assert.ok(voiceSrc.includes('AVATAR_VISEME_TIMING'));
+  assert.ok(voiceSrc.includes('minHoldMs: 95'));
+  assert.ok(voiceSrc.includes('switchDebounceMs: 32'));
+  assert.ok(voiceSrc.includes('antiBounceMs: 170'));
+  assert.ok(voiceSrc.includes('mouthTransitionMs: 85'));
+  assert.ok(voiceSrc.includes('stabilizeAvatarViseme('));
+
+  const viewSrc = fs.readFileSync(path.join(PWA_DIR, 'pauline-avatar-view.js'), 'utf8');
+  assert.ok(viewSrc.includes('transition: opacity var(--pav-mouth-ms, 85ms) ease-in-out;'));
 });

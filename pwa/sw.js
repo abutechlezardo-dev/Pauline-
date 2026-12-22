@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pauline-pwa-v50';
+const CACHE_NAME = 'pauline-pwa-v51';
 const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';
 const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';
 const NAVIGATION_TIMEOUT_MS = 2500;

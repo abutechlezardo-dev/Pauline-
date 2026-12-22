@@ -294,8 +294,22 @@
       motionScale: 1.0,
       tiltScale: 0,
       maxTiltDeg: 0,
-      mouthTransitionMs: 45,
+      mouthTransitionMs: 85,
     });
+
+    const AVATAR_VISEME_TIMING = Object.freeze({
+      minHoldMs: 95,
+      switchDebounceMs: 32,
+      antiBounceMs: 170,
+    });
+
+    const avatarVisemeStabilizer = {
+      current: 'auto',
+      previous: 'auto',
+      changedAtMs: 0,
+      pending: null,
+      pendingSinceMs: 0,
+    };
 
     const AVATAR_CONTROLLER_CONFIG = Object.freeze({
       // Posture stable : zéro balancement latéral, zéro inclinaison du buste
@@ -368,6 +382,7 @@
 
     function destroyAvatarView() {
       resetAvatarMouthShaper();
+      resetAvatarVisemeStabilizer();
       const view = avatarView;
       avatarView = null;
       if (!view) return;
@@ -398,11 +413,88 @@
       applyPortrait(voiceState.currentEmotion || 'neutre');
     }
 
-    function applyAvatarViseme(visemeId) {
+    function resetAvatarVisemeStabilizer() {
+      avatarVisemeStabilizer.current = 'auto';
+      avatarVisemeStabilizer.previous = 'auto';
+      avatarVisemeStabilizer.changedAtMs = 0;
+      avatarVisemeStabilizer.pending = null;
+      avatarVisemeStabilizer.pendingSinceMs = 0;
+    }
+
+    function stabilizeAvatarViseme(targetViseme, source, nowMsOverride) {
+      const normalized =
+        typeof targetViseme === 'string' && targetViseme.trim()
+          ? targetViseme.trim().toLowerCase()
+          : 'auto';
+
+      if (normalized === 'auto') {
+        resetAvatarVisemeStabilizer();
+        return 'auto';
+      }
+
+      const nowMs = Number.isFinite(nowMsOverride) ? nowMsOverride : getAvatarClockMs();
+      const st = avatarVisemeStabilizer;
+
+      if (st.current === 'auto') {
+        st.previous = 'auto';
+        st.current = normalized;
+        st.changedAtMs = nowMs;
+        st.pending = null;
+        return st.current;
+      }
+
+      if (normalized === st.current) {
+        st.pending = null;
+        return st.current;
+      }
+
+      // Pause réelle entre segments : fermeture immédiate et naturelle sans délai parasite
+      if (source === 'pause' && normalized === 'rest') {
+        st.previous = st.current;
+        st.current = 'rest';
+        st.changedAtMs = nowMs;
+        st.pending = null;
+        return 'rest';
+      }
+
+      const elapsedMs = nowMs - st.changedAtMs;
+      // Durée minimale d'affichage avant d'autoriser une nouvelle forme
+      if (elapsedMs < AVATAR_VISEME_TIMING.minHoldMs) {
+        if (st.pending !== normalized) {
+          st.pending = normalized;
+          st.pendingSinceMs = nowMs;
+        }
+        return st.current;
+      }
+
+      // Anti-rebond A -> B -> A : bloque le retour immédiat vers la forme précédente
+      if (normalized === st.previous && elapsedMs < AVATAR_VISEME_TIMING.antiBounceMs) {
+        return st.current;
+      }
+
+      // Légère temporisation / debounce : le candidat doit persister quelques ms
+      if (st.pending !== normalized) {
+        st.pending = normalized;
+        st.pendingSinceMs = nowMs;
+        return st.current;
+      }
+      if (nowMs - st.pendingSinceMs < AVATAR_VISEME_TIMING.switchDebounceMs) {
+        return st.current;
+      }
+
+      st.previous = st.current;
+      st.current = normalized;
+      st.changedAtMs = nowMs;
+      st.pending = null;
+      return st.current;
+    }
+
+    function applyAvatarViseme(visemeId, source = 'phoneme') {
       if (!avatarView || typeof avatarView.setViseme !== 'function') return;
       if (typeof avatarView.isDestroyed === 'function' && avatarView.isDestroyed()) return;
       try {
-        avatarView.setViseme(visemeId || 'auto');
+        const stable = stabilizeAvatarViseme(visemeId || 'auto', source);
+        avatarView.setViseme(stable);
       } catch {
         // Ignore viseme update errors and preserve RMS fallback
       }
@@ -411,16 +503,16 @@
     function getAvatarAudioSample() {
       if (!voiceState.isOpen || voiceState.phase !== 'speaking' || !bridge) {
         resetAvatarMouthShaper();
-        applyAvatarViseme('auto');
+        applyAvatarViseme('auto', 'none');
         return { active: false, rms: 0 };
       }
       try {
         const visemeState =
           typeof bridge.getVoiceVisemeState === 'function' ? bridge.getVoiceVisemeState() : null;
         if (visemeState && visemeState.active && visemeState.source !== 'none') {
-          applyAvatarViseme(visemeState.viseme || 'rest');
+          applyAvatarViseme(visemeState.viseme || 'rest', visemeState.source || 'phoneme');
         } else {
-          applyAvatarViseme('auto');
+          applyAvatarViseme('auto', 'none');
         }
 
         const analyserActive =
@@ -438,7 +530,7 @@
         return { active: true, rms: shaped };
       } catch {
         resetAvatarMouthShaper();
-        applyAvatarViseme('auto');
+        applyAvatarViseme('auto', 'none');
         return { active: false, rms: 0 };
       }
     }
@@ -463,7 +555,7 @@
       try {
         if (voiceState.phase !== 'speaking') {
           resetAvatarMouthShaper();
-          applyAvatarViseme('auto');
+          applyAvatarViseme('auto', 'none');
           if (typeof avatarView.setAudioState === 'function') {
             avatarView.setAudioState({ active: false, rms: 0 });
           }

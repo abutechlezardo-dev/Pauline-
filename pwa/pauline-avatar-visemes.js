@@ -1,7 +1,33 @@
 (() => {
   'use strict';
 
-  const VISEME_BUILD_ID = 'p3-avatar-visemes-20261222';
+  const VISEME_BUILD_ID = 'p3b-avatar-visemes-20261222';
+
+  const VISEME_TIMING_CONFIG = Object.freeze({
+    // Durée minimale d'affichage pour un visème standard (~105 ms = articulation lisible et calme)
+    minVisemeDurationSec: 0.105,
+    // Durée minimale légèrement plus courte pour préserver les consonnes saillantes (M/B/P, F/V)
+    minSalientVisemeDurationSec: 0.085,
+    // Durée minimale pour conserver une vraie fermeture de ponctuation (sinon absorbée)
+    minPauseRestDurationSec: 0.140,
+    // Seuil anti-rebond A -> B -> A dans la timeline
+    bounceWindowSec: 0.140,
+    // Cadence douce maximale (visèmes distincts par seconde)
+    maxVisemesPerSec: 8.5,
+  });
+
+  const SALIENT_CONSONANTS = new Set(['closed', 'fv']);
+
+  const VISEME_SALIENCE = Object.freeze({
+    open: 4.0,
+    oo: 4.0,
+    ee: 3.5,
+    closed: 3.2,
+    fv: 3.0,
+    mid: 2.2,
+    ldtn: 1.8,
+    rest: 1.0,
+  });
 
   const VISEME_IDS = Object.freeze([
     'rest',
@@ -257,14 +283,209 @@
     return { viseme: 'mid', weight: 0.65 };
   }
 
+  function resolveSegmentMinDurationSec(seg, cfg) {
+    if (!seg) return cfg.minVisemeDurationSec;
+    if (seg.viseme === 'rest') return cfg.minPauseRestDurationSec;
+    if (SALIENT_CONSONANTS.has(seg.viseme)) return cfg.minSalientVisemeDurationSec;
+    return cfg.minVisemeDurationSec;
+  }
+
+  function mergeIdenticalNeighbors(list) {
+    const out = [];
+    for (let i = 0; i < list.length; i += 1) {
+      const item = list[i];
+      const last = out.length > 0 ? out[out.length - 1] : null;
+      if (last && last.viseme === item.viseme) {
+        last.weight += item.weight;
+        last.phoneme += item.phoneme === ' ' ? '' : item.phoneme;
+        last.dur += item.dur;
+        last.isPunctRest = Boolean(last.isPunctRest || item.isPunctRest);
+      } else {
+        out.push({
+          viseme: item.viseme,
+          phoneme: item.phoneme,
+          weight: item.weight,
+          dur: item.dur,
+          isPunctRest: Boolean(item.isPunctRest),
+        });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Stabilise les segments d'une timeline pour éviter toute agitation ou effet saccadé :
+   * 1) préserve les consonnes saillantes (M/B/P, F/V) en empruntant un peu aux voyelles longues ;
+   * 2) absorbe les segments ultra-courts et micro-pauses dans le voisin le plus saillant ;
+   * 3) supprime les oscillations rapides A -> B -> A ;
+   * 4) respecte la cadence douce maximale (maxVisemesPerSec).
+   */
+  function stabilizeVisemeSegments(rawSegments, durationSec, timingOverrides) {
+    const cfg = {
+      ...VISEME_TIMING_CONFIG,
+      ...(timingOverrides && typeof timingOverrides === 'object' ? timingOverrides : {}),
+    };
+
+    if (!Array.isArray(rawSegments) || rawSegments.length === 0 || durationSec <= 0) {
+      return [];
+    }
+
+    let list = mergeIdenticalNeighbors(rawSegments);
+    if (list.length === 1) return list;
+
+    // Passe 1 : les consonnes saillantes (M/B/P, F/V) trop brèves empruntent un peu à un voisin long
+    for (let i = 0; i < list.length; i += 1) {
+      const seg = list[i];
+      if (!SALIENT_CONSONANTS.has(seg.viseme)) continue;
+      const needed = cfg.minSalientVisemeDurationSec - seg.dur;
+      if (needed <= 0) continue;
+
+      const prev = i > 0 ? list[i - 1] : null;
+      const next = i < list.length - 1 ? list[i + 1] : null;
+      const donor =
+        prev && next
+          ? prev.dur >= next.dur
+            ? prev
+            : next
+          : prev || next;
+      if (!donor) continue;
+
+      const donorFloor = resolveSegmentMinDurationSec(donor, cfg);
+      const transferable = Math.max(0, donor.dur - donorFloor);
+      if (transferable > 0) {
+        const take = Math.min(needed, transferable);
+        donor.dur -= take;
+        seg.dur += take;
+      }
+    }
+
+    // Passe 2 : absorption itérative des segments trop courts (les plus courts d'abord)
+    let guard = 0;
+    while (list.length > 1 && guard < 128) {
+      guard += 1;
+      let candidateIdx = -1;
+      let candidateShortfall = 0;
+
+      for (let i = 0; i < list.length; i += 1) {
+        const seg = list[i];
+        const minDur = resolveSegmentMinDurationSec(seg, cfg);
+        const shortfall = minDur - seg.dur;
+        if (shortfall > 0.0005 && (candidateIdx === -1 || shortfall > candidateShortfall)) {
+          candidateIdx = i;
+          candidateShortfall = shortfall;
+        }
+      }
+
+      if (candidateIdx === -1) break;
+
+      const seg = list[candidateIdx];
+      const prev = candidateIdx > 0 ? list[candidateIdx - 1] : null;
+      const next = candidateIdx < list.length - 1 ? list[candidateIdx + 1] : null;
+
+      let target;
+      if (prev && next && prev.viseme === next.viseme) {
+        // Cas A -> tiny B -> A : fusionne proprement en un seul A
+        target = prev;
+        target.dur += seg.dur;
+        target.weight += seg.weight;
+        target.phoneme += seg.phoneme;
+        list.splice(candidateIdx, 1);
+        list = mergeIdenticalNeighbors(list);
+        continue;
+      } else if (prev && next) {
+        const pScore = (VISEME_SALIENCE[prev.viseme] || 1) + (prev.dur >= cfg.minVisemeDurationSec ? 0.4 : 0);
+        const nScore = (VISEME_SALIENCE[next.viseme] || 1) + (next.dur >= cfg.minVisemeDurationSec ? 0.4 : 0);
+        target = nScore > pScore ? next : prev;
+      } else {
+        target = prev || next;
+      }
+
+      if (!target) break;
+      target.dur += seg.dur;
+      target.weight += seg.weight;
+      target.phoneme += seg.phoneme;
+      list.splice(candidateIdx, 1);
+      list = mergeIdenticalNeighbors(list);
+    }
+
+    // Passe 3 : anti-rebond A -> B -> A lorsque B reste bref et non saillant
+    let bounced = true;
+    guard = 0;
+    while (bounced && list.length >= 3 && guard < 32) {
+      bounced = false;
+      guard += 1;
+      for (let i = 1; i < list.length - 1; i += 1) {
+        const prev = list[i - 1];
+        const mid = list[i];
+        const next = list[i + 1];
+        const isKeepable =
+          (SALIENT_CONSONANTS.has(mid.viseme) && mid.dur >= cfg.minSalientVisemeDurationSec) ||
+          (mid.viseme === 'rest' && mid.dur >= cfg.minPauseRestDurationSec);
+        if (prev.viseme === next.viseme && !isKeepable && mid.dur < cfg.bounceWindowSec) {
+          prev.dur += mid.dur + next.dur;
+          prev.weight += mid.weight + next.weight;
+          prev.phoneme += mid.phoneme + next.phoneme;
+          list.splice(i, 2);
+          bounced = true;
+          break;
+        }
+      }
+    }
+
+    // Passe 4 : limite souple de cadence (maxVisemesPerSec) sur les phrases très rapides
+    const maxCount = Math.max(1, Math.round(durationSec * cfg.maxVisemesPerSec));
+    while (list.length > maxCount && list.length > 1) {
+      let weakIdx = -1;
+      let weakScore = Infinity;
+      for (let i = 0; i < list.length; i += 1) {
+        const s = list[i];
+        // Préserve les longues pauses et privilégie l'absorption des consonnes neutres les plus courtes
+        const sal = VISEME_SALIENCE[s.viseme] || 1;
+        const score = s.dur * (sal + (s.isPunctRest ? 2.5 : 0));
+        if (score < weakScore) {
+          weakScore = score;
+          weakIdx = i;
+        }
+      }
+      if (weakIdx === -1) break;
+      const seg = list[weakIdx];
+      const prev = weakIdx > 0 ? list[weakIdx - 1] : null;
+      const next = weakIdx < list.length - 1 ? list[weakIdx + 1] : null;
+      const target =
+        prev && next
+          ? (VISEME_SALIENCE[next.viseme] || 1) > (VISEME_SALIENCE[prev.viseme] || 1)
+            ? next
+            : prev
+          : prev || next;
+      if (!target) break;
+      target.dur += seg.dur;
+      target.weight += seg.weight;
+      target.phoneme += seg.phoneme;
+      list.splice(weakIdx, 1);
+      list = mergeIdenticalNeighbors(list);
+    }
+
+    // Renormalise la somme exacte des durées sur durationSec
+    let sumDur = 0;
+    for (let i = 0; i < list.length; i += 1) sumDur += Math.max(0.001, list[i].dur);
+    if (sumDur > 0) {
+      const scale = durationSec / sumDur;
+      for (let i = 0; i < list.length; i += 1) {
+        list[i].dur *= scale;
+      }
+    }
+
+    return list;
+  }
+
   /**
    * Construit une timeline synchronisée sur la fenêtre Web Audio exacte [startAtCtx, endAtCtx]
-   * d'un chunk Piper déjà trimmé.
+   * d'un chunk Piper déjà trimmé, puis lissée (durée minimale, fusion, anti-rebond).
    * Note honnête : le modèle .onnx de Piper Siwis n'expose pas de tenseur de durées par phonème ;
    * la fenêtre globale du chunk est donc exacte (AudioContext) et la répartition interne repose
    * sur des poids phonétiques français réalistes.
    */
-  function buildChunkVisemeTimeline(rawPhonemes, startAtCtx, endAtCtx) {
+  function buildChunkVisemeTimeline(rawPhonemes, startAtCtx, endAtCtx, timingOverrides = null) {
     if (
       !isFiniteNumber(startAtCtx) ||
       !isFiniteNumber(endAtCtx) ||
@@ -281,57 +502,49 @@
 
     for (let i = 0; i < tokens.length; i += 1) {
       const token = tokens[i];
+      if (token.kind === 'space') {
+        // Les espaces inter-mots en parole continue ne ferment plus la bouche (anti-agitation).
+        continue;
+      }
       const mapped = mapPhonemeToViseme(token.symbol);
       let weight = mapped.weight * (token.lengthBoost || 1);
+      let isPunctRest = false;
 
-      if (token.kind === 'space') {
-        // Évite les fermetures artificielles entre deux mots enchaînés rapidement
-        const prev = weighted.length > 0 ? weighted[weighted.length - 1] : null;
-        if (prev && prev.kind === 'space') continue;
-        weight = 0.14;
-      } else if (token.kind === 'short_punct') {
-        weight = 1.1;
+      if (token.kind === 'short_punct') {
+        weight = 1.25;
+        isPunctRest = true;
       } else if (token.kind === 'long_punct') {
-        weight = 1.55;
+        weight = 1.75;
+        isPunctRest = true;
       }
 
       if (weight <= 0) continue;
       weighted.push({
-        kind: token.kind,
         viseme: mapped.viseme,
         phoneme: token.symbol,
         weight,
+        dur: 0,
+        isPunctRest,
       });
       totalWeight += weight;
     }
 
     if (weighted.length === 0 || totalWeight <= 0) return null;
 
-    // Regroupe les visèmes consécutifs identiques pour éviter tout clignotement
-    const merged = [];
+    const durationSec = endAtCtx - startAtCtx;
     for (let i = 0; i < weighted.length; i += 1) {
-      const item = weighted[i];
-      const last = merged.length > 0 ? merged[merged.length - 1] : null;
-      if (last && last.viseme === item.viseme) {
-        last.weight += item.weight;
-        last.phoneme += item.phoneme === ' ' ? '' : item.phoneme;
-      } else {
-        merged.push({
-          viseme: item.viseme,
-          phoneme: item.phoneme,
-          weight: item.weight,
-        });
-      }
+      weighted[i].dur = (weighted[i].weight / totalWeight) * durationSec;
     }
 
-    const durationSec = endAtCtx - startAtCtx;
+    const stabilized = stabilizeVisemeSegments(weighted, durationSec, timingOverrides);
+    if (stabilized.length === 0) return null;
+
     const entries = [];
     let cursor = startAtCtx;
 
-    for (let i = 0; i < merged.length; i += 1) {
-      const seg = merged[i];
-      const segDur = (seg.weight / totalWeight) * durationSec;
-      const segEnd = i === merged.length - 1 ? endAtCtx : cursor + segDur;
+    for (let i = 0; i < stabilized.length; i += 1) {
+      const seg = stabilized[i];
+      const segEnd = i === stabilized.length - 1 ? endAtCtx : cursor + seg.dur;
       entries.push({
         viseme: seg.viseme,
         layerId: VISEME_TO_LAYER_ID[seg.viseme] || 'mouth-closed',
@@ -454,9 +667,12 @@
     VISEME_IDS,
     VISEME_TO_LAYER_ID,
     VISEME_CORE_FALLBACK,
+    VISEME_TIMING_CONFIG,
+    VISEME_SALIENCE,
     PHONEME_MAP,
     normalizePhonemeTokens,
     mapPhonemeToViseme,
+    stabilizeVisemeSegments,
     buildChunkVisemeTimeline,
     createVisemeQueue,
   };

@@ -365,7 +365,7 @@
   z-index: 11;
 }
 .pav-root[data-reduced-motion="false"] .pav-mouth-layer {
-  transition: opacity var(--pav-mouth-ms, 75ms) ease-out;
+  transition: opacity var(--pav-mouth-ms, 85ms) ease-in-out;
 }
 .pav-root[data-reduced-motion="true"] .pav-mouth-layer {
   transition: none;
