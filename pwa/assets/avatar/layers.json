@@ -1,0 +1,184 @@
+{
+  "version": 2,
+  "buildId": "p5a-avatar-20261221",
+  "officialReference": {
+    "path": "public/assets/aistudio/1797779895519_4eacb20c.jpg",
+    "width": 1024,
+    "height": 1024,
+    "bytes": 257413,
+    "sha256": "4eacb20c3e0c5e45e62c974ea293bf2e647c7d236625f0b9874f9322b1d9f85b"
+  },
+  "canvas": {
+    "width": 1024,
+    "height": 1024
+  },
+  "pivots": {
+    "rootBreath": {
+      "x": 512,
+      "y": 1024,
+      "cssOrigin": "50% 100%"
+    },
+    "headGroup": {
+      "x": 512,
+      "y": 650,
+      "cssOrigin": "50% 63.5%"
+    },
+    "eyeCenterLeft": {
+      "x": 461,
+      "y": 358
+    },
+    "eyeCenterRight": {
+      "x": 601,
+      "y": 365
+    },
+    "mouthCenter": {
+      "x": 520,
+      "y": 520
+    }
+  },
+  "layers": [
+    {
+      "id": "base",
+      "file": "base-pauline.webp",
+      "role": "Base fixe détourée RGBA (visage, yeux ouverts, bouche fermée, cheveux, bijoux, haut bordeaux)",
+      "format": "webp",
+      "hasAlpha": true,
+      "width": 1024,
+      "height": 1024,
+      "x": 0,
+      "y": 0,
+      "percentRect": {
+        "left": 0,
+        "top": 0,
+        "width": 100,
+        "height": 100
+      },
+      "anchor": {
+        "x": 512,
+        "y": 512
+      },
+      "bytes": 139334,
+      "source": "Détourage BFS + suppression poches neutres + décontamination bordure depuis officialReference"
+    },
+    {
+      "id": "eyes-half",
+      "file": "eyes-half.png",
+      "role": "Paupières mi-fermées (~50%) pour transition de clignement",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 266,
+      "height": 88,
+      "x": 390,
+      "y": 318,
+      "percentRect": {
+        "left": 38.0859,
+        "top": 31.0547,
+        "width": 25.9766,
+        "height": 8.5938
+      },
+      "anchor": {
+        "x": 133,
+        "y": 44
+      },
+      "bytes": 47507,
+      "source": "Édition ciblée verrouillée sur officialReference (décalage 0,0 px vérifié sur le nez)"
+    },
+    {
+      "id": "eyes-closed",
+      "file": "eyes-closed.png",
+      "role": "Paupières fermées (clignement complet)",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 266,
+      "height": 88,
+      "x": 390,
+      "y": 318,
+      "percentRect": {
+        "left": 38.0859,
+        "top": 31.0547,
+        "width": 25.9766,
+        "height": 8.5938
+      },
+      "anchor": {
+        "x": 133,
+        "y": 44
+      },
+      "bytes": 44369,
+      "source": "Édition ciblée verrouillée sur officialReference (décalage 0,0 px vérifié sur le nez)"
+    },
+    {
+      "id": "mouth-closed",
+      "file": "mouth-closed.png",
+      "role": "Bouche fermée (silence / repos)",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 188,
+      "height": 114,
+      "x": 426,
+      "y": 468,
+      "percentRect": {
+        "left": 41.6016,
+        "top": 45.7031,
+        "width": 18.3594,
+        "height": 11.1328
+      },
+      "anchor": {
+        "x": 94,
+        "y": 57
+      },
+      "bytes": 29115,
+      "source": "Extraction directe 100% pixels originaux depuis officialReference"
+    },
+    {
+      "id": "mouth-half",
+      "file": "mouth-half.png",
+      "role": "Bouche légèrement entrouverte (parole douce / syllabe)",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 188,
+      "height": 114,
+      "x": 426,
+      "y": 468,
+      "percentRect": {
+        "left": 41.6016,
+        "top": 45.7031,
+        "width": 18.3594,
+        "height": 11.1328
+      },
+      "anchor": {
+        "x": 94,
+        "y": 57
+      },
+      "bytes": 36431,
+      "source": "Édition ciblée verrouillée sur officialReference (décalage 0,0 px vérifié sur le nez)"
+    },
+    {
+      "id": "mouth-open",
+      "file": "mouth-open.png",
+      "role": "Bouche ouverte calme (voyelle parlée a/o, sans grimace ni sourire artificiel)",
+      "format": "png",
+      "hasAlpha": true,
+      "width": 188,
+      "height": 114,
+      "x": 426,
+      "y": 468,
+      "percentRect": {
+        "left": 41.6016,
+        "top": 45.7031,
+        "width": 18.3594,
+        "height": 11.1328
+      },
+      "anchor": {
+        "x": 94,
+        "y": 57
+      },
+      "bytes": 37332,
+      "source": "Édition ciblée verrouillée sur officialReference (décalage 0,0 px vérifié sur le nez)"
+    }
+  ],
+  "runtimeTotalBytes": 334088,
+  "controlSheets": [
+    "control-sheet.jpg",
+    "control-zoom.png"
+  ]
+}

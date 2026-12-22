@@ -17,3 +17,16 @@ local.properties
 .env
 debug.keystore
 *-debug.log
+
+# Exclusions Push sélectif — Pauline Avatar 2 (sauvegardes, prototypes, brouillons, contrôle)
+/sauvegarde-pauline-2026-12-22/
+/*.zip
+/Pauline-Avatar-Test/
+/pwa/assets/avatar-work/
+/temp-avatar-preview/
+/pwa/assets/avatar/control-sheet.jpg
+/pwa/assets/avatar/control-zoom.png
+/pwa/avatar-preview.html
+/pwa/pauline-avatar-view.test.js
+/pauline-avatar.test.js
+/pauline-avatar-integration.test.js

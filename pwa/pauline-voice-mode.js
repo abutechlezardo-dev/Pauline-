@@ -188,10 +188,27 @@
     };
   }
 
+  function isAvatarFeatureEnabled(searchOverride) {
+    try {
+      const search =
+        searchOverride !== undefined
+          ? String(searchOverride || '')
+          : typeof window !== 'undefined' && window.location
+            ? String(window.location.search || '')
+            : '';
+      if (!search) return false;
+      const params = new URLSearchParams(search);
+      return params.get('avatar') === '1';
+    } catch {
+      return false;
+    }
+  }
+
   function createController() {
     let bridge = null;
     let dom = {};
     let preloadedEmotions = false;
+    let avatarView = null;
 
     const voiceState = {
       isOpen: false,
@@ -232,6 +249,10 @@
       isMicMuted: false,
       currentEmotion: 'neutre',
       activeLayer: 'a',
+      avatarEnabled: false,
+      avatarMode: 'disabled', // 'disabled' | 'active' | 'fallback'
+      avatarFailed: false,
+      avatarErrorReason: null,
     };
 
     function cacheDom() {
@@ -240,6 +261,7 @@
         overlay: document.getElementById('voice-mode-overlay'),
         portraitA: document.getElementById('voice-portrait-a'),
         portraitB: document.getElementById('voice-portrait-b'),
+        avatarMount: document.getElementById('voice-avatar-mount'),
         stateLabel: document.getElementById('voice-state-label'),
         micToggleBtn: document.getElementById('voice-mic-toggle-btn'),
         micIconOn: document.getElementById('voice-mic-icon-on'),
@@ -251,6 +273,154 @@
         errorExitBtn: document.getElementById('voice-error-exit-btn'),
         hangupBtn: document.getElementById('voice-hangup-btn'),
       };
+    }
+
+    function syncOverlayAvatarMode() {
+      if (dom.overlay && dom.overlay.dataset) {
+        dom.overlay.dataset.avatarMode = voiceState.avatarMode;
+      }
+      if (dom.avatarMount && dom.avatarMount.classList) {
+        dom.avatarMount.classList.toggle('hidden', voiceState.avatarMode !== 'active');
+      }
+    }
+
+    function destroyAvatarView() {
+      const view = avatarView;
+      avatarView = null;
+      if (!view) return;
+      try {
+        if (typeof view.setAudioState === 'function') {
+          view.setAudioState({ active: false, rms: 0 });
+        }
+        if (typeof view.setPhase === 'function') {
+          view.setPhase('inactive');
+        }
+        if (typeof view.stop === 'function') {
+          view.stop();
+        }
+        if (typeof view.destroy === 'function') {
+          view.destroy();
+        }
+      } catch {
+        // Ignore cleanup errors during avatar teardown
+      }
+    }
+
+    function fallbackToPortraits(reason) {
+      destroyAvatarView();
+      voiceState.avatarFailed = true;
+      voiceState.avatarErrorReason = String(reason || 'avatar_error');
+      voiceState.avatarMode = voiceState.avatarEnabled ? 'fallback' : 'disabled';
+      syncOverlayAvatarMode();
+      applyPortrait(voiceState.currentEmotion || 'neutre');
+    }
+
+    function getAvatarAudioSample() {
+      if (!voiceState.isOpen || voiceState.phase !== 'speaking' || !bridge) {
+        return { active: false, rms: 0 };
+      }
+      try {
+        const analyserActive =
+          typeof bridge.isAudioAnalyserActive === 'function' &&
+          Boolean(bridge.isAudioAnalyserActive());
+        if (!analyserActive) {
+          return { active: false, rms: 0 };
+        }
+        const rawEnergy =
+          typeof bridge.getVoiceEnergyLevel === 'function'
+            ? Number(bridge.getVoiceEnergyLevel())
+            : 0;
+        const clamped = Number.isFinite(rawEnergy) ? Math.max(0, Math.min(1, rawEnergy)) : 0;
+        return { active: true, rms: clamped };
+      } catch {
+        return { active: false, rms: 0 };
+      }
+    }
+
+    function syncAvatarEmotion(emotion) {
+      if (!avatarView || (typeof avatarView.isDestroyed === 'function' && avatarView.isDestroyed())) {
+        return;
+      }
+      try {
+        if (typeof avatarView.setEmotion === 'function') {
+          avatarView.setEmotion(emotion || 'neutre');
+        }
+      } catch (err) {
+        fallbackToPortraits((err && err.message) || 'avatar_emotion_error');
+      }
+    }
+
+    function syncAvatarPhase() {
+      if (!avatarView || (typeof avatarView.isDestroyed === 'function' && avatarView.isDestroyed())) {
+        return;
+      }
+      try {
+        if (voiceState.phase !== 'speaking' && typeof avatarView.setAudioState === 'function') {
+          avatarView.setAudioState({ active: false, rms: 0 });
+        }
+        if (typeof avatarView.setPhase === 'function') {
+          avatarView.setPhase(voiceState.phase);
+        }
+      } catch (err) {
+        fallbackToPortraits((err && err.message) || 'avatar_phase_error');
+      }
+    }
+
+    function ensureAvatarView() {
+      voiceState.avatarEnabled = isAvatarFeatureEnabled();
+      if (!voiceState.avatarEnabled) {
+        destroyAvatarView();
+        voiceState.avatarMode = 'disabled';
+        syncOverlayAvatarMode();
+        return null;
+      }
+      if (voiceState.avatarFailed) {
+        destroyAvatarView();
+        voiceState.avatarMode = 'fallback';
+        syncOverlayAvatarMode();
+        return null;
+      }
+      if (avatarView && (typeof avatarView.isDestroyed !== 'function' || !avatarView.isDestroyed())) {
+        voiceState.avatarMode = 'active';
+        syncOverlayAvatarMode();
+        return avatarView;
+      }
+      const viewApi =
+        typeof window !== 'undefined' && window.PaulineAvatarView ? window.PaulineAvatarView : null;
+      const coreApi =
+        typeof window !== 'undefined' && window.PaulineAvatar ? window.PaulineAvatar : null;
+      if (
+        !dom.avatarMount ||
+        !coreApi ||
+        !viewApi ||
+        typeof viewApi.createAvatarView !== 'function'
+      ) {
+        fallbackToPortraits('avatar_module_missing');
+        return null;
+      }
+      try {
+        avatarView = viewApi.createAvatarView({
+          container: dom.avatarMount,
+          avatarApi: coreApi,
+          basePath: './assets/avatar/',
+          controllerOptions: {
+            initialPhase: voiceState.phase,
+            initialEmotion: voiceState.currentEmotion || 'neutre',
+            getAudioSample: getAvatarAudioSample,
+          },
+          onLoadProgress: (progress) => {
+            if (progress && progress.failed > 0 && !voiceState.avatarFailed) {
+              fallbackToPortraits('avatar_layer_load_failed');
+            }
+          },
+        });
+        voiceState.avatarMode = 'active';
+        syncOverlayAvatarMode();
+        return avatarView;
+      } catch (err) {
+        fallbackToPortraits((err && err.message) || 'avatar_init_error');
+        return null;
+      }
     }
 
     function preloadEmotionPortraits() {
@@ -266,6 +436,7 @@
     function applyPortrait(rawEmotion) {
       const visual = resolveEmotionVisual(rawEmotion, bridge);
       voiceState.currentEmotion = visual.emotion;
+      syncAvatarEmotion(visual.emotion);
       if (!dom.portraitA || !dom.portraitB) return;
 
       const currentImg = voiceState.activeLayer === 'a' ? dom.portraitA : dom.portraitB;
@@ -403,6 +574,8 @@
       if (!dom.overlay) return;
       dom.overlay.dataset.phase = voiceState.phase;
       dom.overlay.dataset.muted = voiceState.isMicMuted ? 'true' : 'false';
+      syncOverlayAvatarMode();
+      syncAvatarPhase();
 
       let label = '';
       if (voiceState.phase === 'connecting') {
@@ -1367,7 +1540,29 @@
       preloadEmotionPortraits();
       const startEmotion =
         typeof bridge.getCurrentEmotion === 'function' ? bridge.getCurrentEmotion() : 'neutre';
+      voiceState.avatarFailed = false;
+      voiceState.avatarErrorReason = null;
+      voiceState.avatarEnabled = isAvatarFeatureEnabled();
       applyPortrait(startEmotion);
+
+      const activeAvatar = ensureAvatarView();
+      if (activeAvatar) {
+        try {
+          if (typeof activeAvatar.setEmotion === 'function') {
+            activeAvatar.setEmotion(startEmotion);
+          }
+          if (typeof activeAvatar.setPhase === 'function') {
+            activeAvatar.setPhase('connecting');
+          }
+          if (typeof activeAvatar.start === 'function') {
+            activeAvatar.start();
+          }
+        } catch (err) {
+          fallbackToPortraits((err && err.message) || 'avatar_start_error');
+        }
+      } else {
+        syncOverlayAvatarMode();
+      }
 
       dom.overlay.classList.remove('hidden');
       dom.overlay.setAttribute('aria-hidden', 'false');
@@ -1427,6 +1622,11 @@
 
       clearTimers();
       abortPendingTurnRequest();
+      destroyAvatarView();
+      voiceState.avatarFailed = false;
+      voiceState.avatarErrorReason = null;
+      voiceState.avatarEnabled = isAvatarFeatureEnabled();
+      voiceState.avatarMode = 'disabled';
       if (bridge && typeof bridge.onVoiceRecognitionReset === 'function') {
         bridge.onVoiceRecognitionReset('call_closed');
       }
@@ -1442,6 +1642,10 @@
         dom.overlay.setAttribute('aria-hidden', 'true');
         dom.overlay.dataset.phase = 'inactive';
         dom.overlay.dataset.muted = 'false';
+        dom.overlay.dataset.avatarMode = 'disabled';
+      }
+      if (dom.avatarMount && dom.avatarMount.classList) {
+        dom.avatarMount.classList.add('hidden');
       }
       if (typeof document !== 'undefined' && document.body) {
         document.body.classList.remove('voice-mode-open');
@@ -1592,6 +1796,9 @@
         lastScheduledSilenceDelayMs: voiceState.lastScheduledSilenceDelayMs,
         lastScheduledResolvedIsFinal: voiceState.lastScheduledResolvedIsFinal,
         lastScheduledSilenceCategory: voiceState.lastScheduledSilenceCategory,
+        avatarEnabled: voiceState.avatarEnabled,
+        avatarMode: voiceState.avatarMode,
+        avatarErrorReason: voiceState.avatarErrorReason,
       }),
       __testHooks: {
         splitNormalizedWords,
@@ -1604,6 +1811,9 @@
         handleBargeInSpeech,
         startInitialCallGreeting,
         toggleMicMute,
+        isAvatarFeatureEnabled,
+        getAvatarAudioSample,
+        fallbackToPortraits,
       },
     };
   }
