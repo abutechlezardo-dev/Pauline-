@@ -294,7 +294,7 @@
       motionScale: 1.0,
       tiltScale: 0,
       maxTiltDeg: 0,
-      mouthTransitionMs: 110,
+      mouthTransitionMs: 130,
     });
 
     const AVATAR_VISEME_TIMING = Object.freeze({

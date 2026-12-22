@@ -402,17 +402,20 @@ test('Phase 3B : suppression des micro-fermetures sur espaces, cadence apaisée 
   assert.equal(bounced[0].viseme, 'open');
   assert.ok(Math.abs(bounced[0].dur - 0.62) < 1e-6);
 
-  // Vérifie la temporisation calmée, le repli RMS apaisé et le crossfade 110ms dans pauline-voice-mode.js
+  // Vérifie la temporisation calmée, le repli RMS apaisé et le crossfade dynamique 130ms
   const voiceSrc = fs.readFileSync(path.join(PWA_DIR, 'pauline-voice-mode.js'), 'utf8');
   assert.ok(voiceSrc.includes('AVATAR_VISEME_TIMING'));
   assert.ok(voiceSrc.includes('minHoldMs: 135'));
   assert.ok(voiceSrc.includes('switchDebounceMs: 40'));
   assert.ok(voiceSrc.includes('antiBounceMs: 240'));
-  assert.ok(voiceSrc.includes('mouthTransitionMs: 110'));
+  assert.ok(voiceSrc.includes('mouthTransitionMs: 130'));
   assert.ok(voiceSrc.includes('minMouthHoldMs: 135'));
   assert.ok(voiceSrc.includes('stabilizeAvatarViseme('));
 
   const viewSrc = fs.readFileSync(path.join(PWA_DIR, 'pauline-avatar-view.js'), 'utf8');
-  assert.ok(viewSrc.includes('transition: opacity var(--pav-mouth-ms, 110ms) ease-in-out;'));
+  assert.ok(viewSrc.includes('mouthTransitionMs: 130'));
+  assert.ok(viewSrc.includes('function computeCrossfadeEase('));
+  assert.ok(viewSrc.includes('function updateMouthCrossfade('));
   assert.ok(viewSrc.includes("rootEl.setAttribute('data-mouth-driver', driver);"));
+  assert.ok(viewSrc.includes("rootEl.setAttribute('data-mouth-fading', fadingStr);"));
 });

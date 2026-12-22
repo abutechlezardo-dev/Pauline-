@@ -272,9 +272,12 @@
     motionScale: 1.0,
     tiltScale: 0.65,
     maxTiltDeg: 2.2,
-    mouthTransitionMs: 75,
+    mouthTransitionMs: 130,
     pauseWhenHidden: true,
   });
+
+  const MOUTH_FADE_Z_FROM = '12';
+  const MOUTH_FADE_Z_TO = '13';
 
   const BASE_CSS = `
 .pav-root {
@@ -365,7 +368,8 @@
   z-index: 11;
 }
 .pav-root[data-reduced-motion="false"] .pav-mouth-layer {
-  transition: opacity var(--pav-mouth-ms, 110ms) ease-in-out;
+  /* Fondu croisé piloté par JS à ordre Z dynamique (aucune double transition CSS ni empilement) */
+  transition: none;
 }
 .pav-root[data-reduced-motion="true"] .pav-mouth-layer {
   transition: none;
@@ -511,6 +515,14 @@
       return { closed: 0, half: 1, open: 0 };
     }
     return { closed: 1, half: 0, open: 0 };
+  }
+
+  /**
+   * Courbe smoothstep douce pour un fondu croisé organique entre deux formes de bouche.
+   */
+  function computeCrossfadeEase(rawProgress) {
+    const t = clamp(rawProgress, 0, 1);
+    return t * t * (3 - 2 * t);
   }
 
   function resolveVisemeLayerId(visemeId, availableMap) {
@@ -659,6 +671,17 @@
     let unsubscribeFrame = null;
     let visibilityListener = null;
     const optionalFailed = Object.create(null);
+    const mouthFade = {
+      active: false,
+      fromId: null,
+      toId: 'mouth-closed',
+      toStartOp: 1,
+      currentToOp: 1,
+      startTimeMs: 0,
+      durationMs: viewOpts.mouthTransitionMs,
+      displayedId: 'mouth-closed',
+      lastWrittenKey: '',
+    };
 
     const loadState = {
       total: REQUIRED_LAYER_IDS.length,
@@ -680,6 +703,8 @@
     rootEl.setAttribute('data-emotion', 'neutre');
     rootEl.setAttribute('data-mouth-state', 'closed');
     rootEl.setAttribute('data-viseme', 'none');
+    rootEl.setAttribute('data-mouth-fading', 'false');
+    rootEl.setAttribute('data-mouth-fade-mode', viewOpts.mouthTransitionMs > 0 ? 'crossfade' : 'instant');
     rootEl.setAttribute('data-eye-state', 'open');
     rootEl.setAttribute('role', 'img');
     rootEl.setAttribute('aria-label', 'Avatar 2D de Pauline');
@@ -839,6 +864,150 @@
       return 'mouth-closed';
     }
 
+    function getFadeNowMs(snapshot) {
+      if (snapshot && isFiniteNumber(snapshot.nowMs)) {
+        return snapshot.nowMs;
+      }
+      if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+        const t = performance.now();
+        if (isFiniteNumber(t)) return t;
+      }
+      return Date.now();
+    }
+
+    function writeMouthLayerStyles(fromId, toId, toOp) {
+      const safeToOp = fromId ? round4(clamp(toOp, 0, 1)) : 1;
+      const writeKey = `${fromId || ''}|${toId}|${safeToOp}`;
+      if (writeKey === mouthFade.lastWrittenKey) return;
+      mouthFade.lastWrittenKey = writeKey;
+
+      for (let i = 0; i < ALL_MOUTH_LAYER_IDS.length; i += 1) {
+        const mouthId = ALL_MOUTH_LAYER_IDS[i];
+        const el = layerEls[mouthId];
+        if (!el) continue;
+        if (fromId && mouthId === fromId) {
+          // L'ancien calque reste pleinement opaque juste dessous pour éviter tout fantôme de base-pauline.webp
+          setStyleProp(el, 'opacity', '1');
+          setStyleProp(el, 'zIndex', MOUTH_FADE_Z_FROM);
+          setStyleProp(el, 'willChange', 'opacity');
+        } else if (mouthId === toId) {
+          setStyleProp(el, 'opacity', String(safeToOp));
+          setStyleProp(el, 'zIndex', fromId ? MOUTH_FADE_Z_TO : '');
+          setStyleProp(el, 'willChange', fromId ? 'opacity' : '');
+        } else {
+          setStyleProp(el, 'opacity', '0');
+          setStyleProp(el, 'zIndex', '');
+          setStyleProp(el, 'willChange', '');
+        }
+      }
+    }
+
+    function updateMouthCrossfade(targetId, nowMs, allowFade) {
+      const safeTargetId = layerEls[targetId] && !optionalFailed[targetId] ? targetId : 'mouth-closed';
+
+      if (!allowFade || viewOpts.mouthTransitionMs <= 0) {
+        mouthFade.active = false;
+        mouthFade.fromId = null;
+        mouthFade.toId = safeTargetId;
+        mouthFade.toStartOp = 1;
+        mouthFade.currentToOp = 1;
+        mouthFade.displayedId = safeTargetId;
+        writeMouthLayerStyles(null, safeTargetId, 1);
+        return false;
+      }
+
+      if (safeTargetId !== mouthFade.toId) {
+        const canInterruptActive =
+          mouthFade.active &&
+          mouthFade.fromId &&
+          layerEls[mouthFade.fromId] &&
+          !optionalFailed[mouthFade.fromId] &&
+          layerEls[mouthFade.toId] &&
+          !optionalFailed[mouthFade.toId];
+
+        if (canInterruptActive) {
+          if (safeTargetId === mouthFade.fromId) {
+            // Inversion propre (ex. A -> B -> A en plein fondu) : zéro saut visuel
+            const resumeOp = clamp(1 - mouthFade.currentToOp, 0, 1);
+            mouthFade.fromId = mouthFade.toId;
+            mouthFade.toId = safeTargetId;
+            mouthFade.toStartOp = resumeOp;
+            mouthFade.currentToOp = resumeOp;
+            mouthFade.startTimeMs = nowMs;
+            mouthFade.durationMs = Math.max(32, Math.round(viewOpts.mouthTransitionMs * (1 - resumeOp)));
+          } else {
+            // Changement vers une 3e forme : repart du calque visuellement dominant (max 2 calques actifs)
+            const dominantId = mouthFade.currentToOp >= 0.5 ? mouthFade.toId : mouthFade.fromId;
+            mouthFade.fromId = dominantId;
+            mouthFade.toId = safeTargetId;
+            mouthFade.toStartOp = 0;
+            mouthFade.currentToOp = 0;
+            mouthFade.startTimeMs = nowMs;
+            mouthFade.durationMs = viewOpts.mouthTransitionMs;
+          }
+          mouthFade.active = true;
+          mouthFade.displayedId = safeTargetId;
+        } else if (
+          mouthFade.displayedId &&
+          mouthFade.displayedId !== safeTargetId &&
+          layerEls[mouthFade.displayedId] &&
+          !optionalFailed[mouthFade.displayedId]
+        ) {
+          mouthFade.fromId = mouthFade.displayedId;
+          mouthFade.toId = safeTargetId;
+          mouthFade.toStartOp = 0;
+          mouthFade.currentToOp = 0;
+          mouthFade.startTimeMs = nowMs;
+          mouthFade.durationMs = viewOpts.mouthTransitionMs;
+          mouthFade.active = true;
+          mouthFade.displayedId = safeTargetId;
+        } else {
+          mouthFade.active = false;
+          mouthFade.fromId = null;
+          mouthFade.toId = safeTargetId;
+          mouthFade.toStartOp = 1;
+          mouthFade.currentToOp = 1;
+          mouthFade.displayedId = safeTargetId;
+          writeMouthLayerStyles(null, safeTargetId, 1);
+          return false;
+        }
+      }
+
+      if (mouthFade.active) {
+        if (!mouthFade.fromId || !layerEls[mouthFade.fromId] || optionalFailed[mouthFade.fromId]) {
+          mouthFade.active = false;
+          mouthFade.fromId = null;
+          mouthFade.toStartOp = 1;
+          mouthFade.currentToOp = 1;
+          mouthFade.displayedId = mouthFade.toId;
+          writeMouthLayerStyles(null, mouthFade.toId, 1);
+          return false;
+        }
+
+        const elapsed = nowMs > mouthFade.startTimeMs ? nowMs - mouthFade.startTimeMs : 0;
+        const rawProgress = mouthFade.durationMs > 0 ? clamp(elapsed / mouthFade.durationMs, 0, 1) : 1;
+        if (rawProgress >= 1) {
+          // Fin de transition : calque unique parfaitement net, z-index et will-change restaurés
+          mouthFade.active = false;
+          mouthFade.fromId = null;
+          mouthFade.toStartOp = 1;
+          mouthFade.currentToOp = 1;
+          mouthFade.displayedId = mouthFade.toId;
+          writeMouthLayerStyles(null, mouthFade.toId, 1);
+          return false;
+        }
+
+        const eased = computeCrossfadeEase(rawProgress);
+        const op = clamp(mouthFade.toStartOp + (1 - mouthFade.toStartOp) * eased, 0, 1);
+        mouthFade.currentToOp = op;
+        writeMouthLayerStyles(mouthFade.fromId, mouthFade.toId, op);
+        return true;
+      }
+
+      writeMouthLayerStyles(null, mouthFade.toId, 1);
+      return false;
+    }
+
     function applySnapshot(rawSnapshot) {
       if (destroyed) return null;
       const snapshot = rawSnapshot || controller.getState();
@@ -853,20 +1022,22 @@
 
       const runningStr = snapshot.running ? 'true' : 'false';
       const reducedStr = snapshot.reducedMotion ? 'true' : 'false';
+      const allowMouthFade =
+        Boolean(snapshot.running) &&
+        !snapshot.reducedMotion &&
+        manualMouth === 'auto' &&
+        viewOpts.mouthTransitionMs > 0;
+      const isFading = updateMouthCrossfade(activeMouthLayerId, getFadeNowMs(snapshot), allowMouthFade);
+      const fadingStr = isFading ? 'true' : 'false';
+      const fadeModeStr = allowMouthFade ? 'crossfade' : 'instant';
 
       setStyleProp(layerEls['eyes-half'], 'opacity', String(eyeOp.half));
       setStyleProp(layerEls['eyes-closed'], 'opacity', String(eyeOp.closed));
-      for (let i = 0; i < ALL_MOUTH_LAYER_IDS.length; i += 1) {
-        const mouthId = ALL_MOUTH_LAYER_IDS[i];
-        if (layerEls[mouthId]) {
-          setStyleProp(layerEls[mouthId], 'opacity', mouthId === activeMouthLayerId ? '1' : '0');
-        }
-      }
       setStyleProp(stageEl, 'transform', transforms.stageTransform);
       setStyleProp(headGroupEl, 'transform', transforms.headTransform);
 
       const driver = visemeAttr !== 'none' ? 'viseme' : 'rms';
-      const key = `${runningStr}|${reducedStr}|${snapshot.phase}|${snapshot.emotion}|${displayedMouthState}|${visemeAttr}|${driver}|${eyeOp.label}`;
+      const key = `${runningStr}|${reducedStr}|${snapshot.phase}|${snapshot.emotion}|${displayedMouthState}|${visemeAttr}|${driver}|${fadingStr}|${fadeModeStr}|${eyeOp.label}`;
       if (key !== lastRenderKey) {
         lastRenderKey = key;
         rootEl.setAttribute('data-running', runningStr);
@@ -876,6 +1047,8 @@
         rootEl.setAttribute('data-mouth-state', displayedMouthState);
         rootEl.setAttribute('data-viseme', visemeAttr);
         rootEl.setAttribute('data-mouth-driver', driver);
+        rootEl.setAttribute('data-mouth-fading', fadingStr);
+        rootEl.setAttribute('data-mouth-fade-mode', fadeModeStr);
         rootEl.setAttribute('data-eye-state', eyeOp.label);
       }
 
@@ -1058,6 +1231,14 @@
       getManualEyes: () => manualEyes,
       getManualMouth: () => manualMouth,
       getActiveViseme: () => activeViseme,
+      getMouthTransitionState: () => ({
+        active: mouthFade.active,
+        fromId: mouthFade.fromId,
+        toId: mouthFade.toId,
+        toOpacity: round4(mouthFade.currentToOp),
+        durationMs: mouthFade.durationMs,
+        defaultDurationMs: viewOpts.mouthTransitionMs,
+      }),
       step,
       render: () => applySnapshot(controller.getState()),
       getState: () => controller.getState(),
@@ -1084,6 +1265,7 @@
     computeLayerPercentRect,
     computeEyeOpacities,
     computeMouthOpacities,
+    computeCrossfadeEase,
     resolveVisemeLayerId,
     computeStageTransforms,
     createAvatarView,
