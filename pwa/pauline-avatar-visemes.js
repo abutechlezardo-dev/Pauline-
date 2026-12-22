@@ -1,19 +1,19 @@
 (() => {
   'use strict';
 
-  const VISEME_BUILD_ID = 'p3b-avatar-visemes-20261222';
+  const VISEME_BUILD_ID = 'p3c-avatar-visemes-20261222';
 
   const VISEME_TIMING_CONFIG = Object.freeze({
-    // Durée minimale d'affichage pour un visème standard (~105 ms = articulation lisible et calme)
-    minVisemeDurationSec: 0.105,
+    // Durée minimale d'affichage pour un visème standard (~145 ms = articulation calme et naturelle)
+    minVisemeDurationSec: 0.145,
     // Durée minimale légèrement plus courte pour préserver les consonnes saillantes (M/B/P, F/V)
-    minSalientVisemeDurationSec: 0.085,
+    minSalientVisemeDurationSec: 0.115,
     // Durée minimale pour conserver une vraie fermeture de ponctuation (sinon absorbée)
-    minPauseRestDurationSec: 0.140,
+    minPauseRestDurationSec: 0.165,
     // Seuil anti-rebond A -> B -> A dans la timeline
-    bounceWindowSec: 0.140,
-    // Cadence douce maximale (visèmes distincts par seconde)
-    maxVisemesPerSec: 8.5,
+    bounceWindowSec: 0.200,
+    // Cadence douce maximale (visèmes distincts par seconde) — rythme posé et réaliste en 2D
+    maxVisemesPerSec: 4.5,
   });
 
   const SALIENT_CONSONANTS = new Set(['closed', 'fv']);
@@ -333,84 +333,94 @@
     let list = mergeIdenticalNeighbors(rawSegments);
     if (list.length === 1) return list;
 
-    // Passe 1 : les consonnes saillantes (M/B/P, F/V) trop brèves empruntent un peu à un voisin long
-    for (let i = 0; i < list.length; i += 1) {
-      const seg = list[i];
-      if (!SALIENT_CONSONANTS.has(seg.viseme)) continue;
-      const needed = cfg.minSalientVisemeDurationSec - seg.dur;
-      if (needed <= 0) continue;
+    // Passe 1 : absorption itérative des segments non saillants trop courts (les voyelles voisines s'allongent ainsi naturellement)
+    function borrowForSalientConsonants() {
+      for (let i = 0; i < list.length; i += 1) {
+        const seg = list[i];
+        if (!SALIENT_CONSONANTS.has(seg.viseme)) continue;
+        const needed = cfg.minSalientVisemeDurationSec - seg.dur;
+        if (needed <= 0) continue;
 
-      const prev = i > 0 ? list[i - 1] : null;
-      const next = i < list.length - 1 ? list[i + 1] : null;
-      const donor =
-        prev && next
-          ? prev.dur >= next.dur
-            ? prev
-            : next
-          : prev || next;
-      if (!donor) continue;
+        const prev = i > 0 ? list[i - 1] : null;
+        const next = i < list.length - 1 ? list[i + 1] : null;
+        const donor =
+          prev && next
+            ? prev.dur >= next.dur
+              ? prev
+              : next
+            : prev || next;
+        if (!donor) continue;
 
-      const donorFloor = resolveSegmentMinDurationSec(donor, cfg);
-      const transferable = Math.max(0, donor.dur - donorFloor);
-      if (transferable > 0) {
-        const take = Math.min(needed, transferable);
-        donor.dur -= take;
-        seg.dur += take;
+        const donorFloor = resolveSegmentMinDurationSec(donor, cfg);
+        const transferable = Math.max(0, donor.dur - donorFloor);
+        if (transferable > 0) {
+          const take = Math.min(needed, transferable);
+          donor.dur -= take;
+          seg.dur += take;
+        }
       }
     }
 
-    // Passe 2 : absorption itérative des segments trop courts (les plus courts d'abord)
-    let guard = 0;
-    while (list.length > 1 && guard < 128) {
-      guard += 1;
-      let candidateIdx = -1;
-      let candidateShortfall = 0;
+    function absorbShortSegments(onlyNonSalient) {
+      let guard = 0;
+      while (list.length > 1 && guard < 128) {
+        guard += 1;
+        let candidateIdx = -1;
+        let candidateShortfall = 0;
 
-      for (let i = 0; i < list.length; i += 1) {
-        const seg = list[i];
-        const minDur = resolveSegmentMinDurationSec(seg, cfg);
-        const shortfall = minDur - seg.dur;
-        if (shortfall > 0.0005 && (candidateIdx === -1 || shortfall > candidateShortfall)) {
-          candidateIdx = i;
-          candidateShortfall = shortfall;
+        for (let i = 0; i < list.length; i += 1) {
+          const seg = list[i];
+          if (onlyNonSalient && SALIENT_CONSONANTS.has(seg.viseme)) continue;
+          const minDur = resolveSegmentMinDurationSec(seg, cfg);
+          const shortfall = minDur - seg.dur;
+          if (shortfall > 0.0005 && (candidateIdx === -1 || shortfall > candidateShortfall)) {
+            candidateIdx = i;
+            candidateShortfall = shortfall;
+          }
         }
-      }
 
-      if (candidateIdx === -1) break;
+        if (candidateIdx === -1) break;
 
-      const seg = list[candidateIdx];
-      const prev = candidateIdx > 0 ? list[candidateIdx - 1] : null;
-      const next = candidateIdx < list.length - 1 ? list[candidateIdx + 1] : null;
+        const seg = list[candidateIdx];
+        const prev = candidateIdx > 0 ? list[candidateIdx - 1] : null;
+        const next = candidateIdx < list.length - 1 ? list[candidateIdx + 1] : null;
 
-      let target;
-      if (prev && next && prev.viseme === next.viseme) {
-        // Cas A -> tiny B -> A : fusionne proprement en un seul A
-        target = prev;
+        let target;
+        if (prev && next && prev.viseme === next.viseme) {
+          // Cas A -> tiny B -> A : fusionne proprement en un seul A
+          target = prev;
+          target.dur += seg.dur;
+          target.weight += seg.weight;
+          target.phoneme += seg.phoneme;
+          list.splice(candidateIdx, 1);
+          list = mergeIdenticalNeighbors(list);
+          continue;
+        } else if (prev && next) {
+          const pScore = (VISEME_SALIENCE[prev.viseme] || 1) + (prev.dur >= cfg.minVisemeDurationSec ? 0.4 : 0);
+          const nScore = (VISEME_SALIENCE[next.viseme] || 1) + (next.dur >= cfg.minVisemeDurationSec ? 0.4 : 0);
+          target = nScore > pScore ? next : prev;
+        } else {
+          target = prev || next;
+        }
+
+        if (!target) break;
         target.dur += seg.dur;
         target.weight += seg.weight;
         target.phoneme += seg.phoneme;
         list.splice(candidateIdx, 1);
         list = mergeIdenticalNeighbors(list);
-        continue;
-      } else if (prev && next) {
-        const pScore = (VISEME_SALIENCE[prev.viseme] || 1) + (prev.dur >= cfg.minVisemeDurationSec ? 0.4 : 0);
-        const nScore = (VISEME_SALIENCE[next.viseme] || 1) + (next.dur >= cfg.minVisemeDurationSec ? 0.4 : 0);
-        target = nScore > pScore ? next : prev;
-      } else {
-        target = prev || next;
       }
-
-      if (!target) break;
-      target.dur += seg.dur;
-      target.weight += seg.weight;
-      target.phoneme += seg.phoneme;
-      list.splice(candidateIdx, 1);
-      list = mergeIdenticalNeighbors(list);
     }
+
+    absorbShortSegments(true);
+    // Passe 2 : les consonnes saillantes (M/B/P, F/V) empruntent aux voyelles désormais consolidées
+    borrowForSalientConsonants();
+    // Nettoyage final si un segment reste encore sous sa durée minimale
+    absorbShortSegments(false);
 
     // Passe 3 : anti-rebond A -> B -> A lorsque B reste bref et non saillant
     let bounced = true;
-    guard = 0;
+    let guard = 0;
     while (bounced && list.length >= 3 && guard < 32) {
       bounced = false;
       guard += 1;
@@ -439,9 +449,10 @@
       let weakScore = Infinity;
       for (let i = 0; i < list.length; i += 1) {
         const s = list[i];
-        // Préserve les longues pauses et privilégie l'absorption des consonnes neutres les plus courtes
+        // Préserve en priorité les longues pauses et les consonnes labiales saillantes (M/B/P, F/V)
         const sal = VISEME_SALIENCE[s.viseme] || 1;
-        const score = s.dur * (sal + (s.isPunctRest ? 2.5 : 0));
+        const bonus = (s.isPunctRest ? 2.5 : 0) + (SALIENT_CONSONANTS.has(s.viseme) ? 2.8 : 0);
+        const score = s.dur * (sal + bonus);
         if (score < weakScore) {
           weakScore = score;
           weakIdx = i;

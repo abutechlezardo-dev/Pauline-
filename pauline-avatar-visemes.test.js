@@ -195,7 +195,7 @@ test('timeline calée exactement sur [startAtCtx, endAtCtx], sans trou, avec fus
   // Continuité stricte, absence de doublons adjacents et durée minimale respectée
   for (let i = 0; i < timeline.entries.length; i += 1) {
     const dur = timeline.entries[i].endAtCtx - timeline.entries[i].startAtCtx;
-    assert.ok(dur >= 0.084, `Visème trop bref (${timeline.entries[i].viseme}: ${(dur * 1000).toFixed(1)} ms)`);
+    assert.ok(dur >= 0.130, `Visème trop bref (${timeline.entries[i].viseme}: ${(dur * 1000).toFixed(1)} ms)`);
     if (i > 0) {
       assert.ok(Math.abs(timeline.entries[i].startAtCtx - timeline.entries[i - 1].endAtCtx) < 1e-9);
       assert.notEqual(timeline.entries[i].viseme, timeline.entries[i - 1].viseme);
@@ -369,9 +369,9 @@ test('Phase 3B : suppression des micro-fermetures sur espaces, cadence apaisée 
   const tl = Visemes.buildChunkVisemeTimeline(rapidFrench, 0, 2.2);
   assert.ok(tl);
 
-  // Cadence lisible : pas plus de ~8,5 changements/s
+  // Cadence apaisée : au plus ~4.5 changements/s
   const rate = tl.entries.length / 2.2;
-  assert.ok(rate <= 8.6, `Cadence trop agitée : ${rate.toFixed(2)} visèmes/s`);
+  assert.ok(rate <= 4.6, `Cadence trop agitée : ${rate.toFixed(2)} visèmes/s`);
 
   // Aucune fermeture 'rest' parasite causée par les espaces inter-mots
   const restEntries = tl.entries.filter((e) => e.viseme === 'rest');
@@ -393,24 +393,26 @@ test('Phase 3B : suppression des micro-fermetures sur espaces, cadence apaisée 
   const bounced = Visemes.stabilizeVisemeSegments(
     [
       { viseme: 'open', phoneme: 'a', weight: 1.4, dur: 0.25, isPunctRest: false },
-      { viseme: 'ldtn', phoneme: 't', weight: 0.7, dur: 0.09, isPunctRest: false },
+      { viseme: 'ldtn', phoneme: 't', weight: 0.7, dur: 0.12, isPunctRest: false },
       { viseme: 'open', phoneme: 'a', weight: 1.4, dur: 0.25, isPunctRest: false },
     ],
-    0.59
+    0.62
   );
   assert.equal(bounced.length, 1);
   assert.equal(bounced[0].viseme, 'open');
-  assert.ok(Math.abs(bounced[0].dur - 0.59) < 1e-6);
+  assert.ok(Math.abs(bounced[0].dur - 0.62) < 1e-6);
 
-  // Vérifie la présence de la temporisation, anti-rebond et crossfade 85ms dans pauline-voice-mode.js
+  // Vérifie la temporisation calmée, le repli RMS apaisé et le crossfade 110ms dans pauline-voice-mode.js
   const voiceSrc = fs.readFileSync(path.join(PWA_DIR, 'pauline-voice-mode.js'), 'utf8');
   assert.ok(voiceSrc.includes('AVATAR_VISEME_TIMING'));
-  assert.ok(voiceSrc.includes('minHoldMs: 95'));
-  assert.ok(voiceSrc.includes('switchDebounceMs: 32'));
-  assert.ok(voiceSrc.includes('antiBounceMs: 170'));
-  assert.ok(voiceSrc.includes('mouthTransitionMs: 85'));
+  assert.ok(voiceSrc.includes('minHoldMs: 135'));
+  assert.ok(voiceSrc.includes('switchDebounceMs: 40'));
+  assert.ok(voiceSrc.includes('antiBounceMs: 240'));
+  assert.ok(voiceSrc.includes('mouthTransitionMs: 110'));
+  assert.ok(voiceSrc.includes('minMouthHoldMs: 135'));
   assert.ok(voiceSrc.includes('stabilizeAvatarViseme('));
 
   const viewSrc = fs.readFileSync(path.join(PWA_DIR, 'pauline-avatar-view.js'), 'utf8');
-  assert.ok(viewSrc.includes('transition: opacity var(--pav-mouth-ms, 85ms) ease-in-out;'));
+  assert.ok(viewSrc.includes('transition: opacity var(--pav-mouth-ms, 110ms) ease-in-out;'));
+  assert.ok(viewSrc.includes("rootEl.setAttribute('data-mouth-driver', driver);"));
 });

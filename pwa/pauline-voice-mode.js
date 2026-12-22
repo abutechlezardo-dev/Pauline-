@@ -294,13 +294,13 @@
       motionScale: 1.0,
       tiltScale: 0,
       maxTiltDeg: 0,
-      mouthTransitionMs: 85,
+      mouthTransitionMs: 110,
     });
 
     const AVATAR_VISEME_TIMING = Object.freeze({
-      minHoldMs: 95,
-      switchDebounceMs: 32,
-      antiBounceMs: 170,
+      minHoldMs: 135,
+      switchDebounceMs: 40,
+      antiBounceMs: 240,
     });
 
     const avatarVisemeStabilizer = {
@@ -321,15 +321,15 @@
       breathCycleMs: 4800,
       breathAmpPx: 2.8,
       breathScaleAmp: 0.008,
-      // Articulation buccale calibrée pour le signal amplifié rms * 3.4 de app.js
-      attackMs: 32,
-      releaseMs: 65,
-      energyNoiseFloor: 0.04,
-      halfCloseThreshold: 0.24,
-      halfOpenThreshold: 0.34,
-      openToHalfThreshold: 0.60,
-      openThreshold: 0.72,
-      minMouthHoldMs: 42,
+      // Articulation buccale de repli RMS apaisée (évite toute saccade si le mode visème est indisponible)
+      attackMs: 55,
+      releaseMs: 115,
+      energyNoiseFloor: 0.05,
+      halfCloseThreshold: 0.27,
+      halfOpenThreshold: 0.38,
+      openToHalfThreshold: 0.62,
+      openThreshold: 0.74,
+      minMouthHoldMs: 135,
     });
 
     function getAvatarClockMs() {
@@ -371,12 +371,13 @@
         );
       }
 
-      const avgAlpha = 1 - Math.exp(-dtMs / 320);
+      const avgAlpha = 1 - Math.exp(-dtMs / 360);
       avatarMouthShaper.slowAvg += (clamped - avatarMouthShaper.slowAvg) * avgAlpha;
 
       const norm = Math.max(0, Math.min(1, clamped / Math.max(0.45, avatarMouthShaper.peak)));
       const rel = avatarMouthShaper.slowAvg > 0.08 ? clamped / avatarMouthShaper.slowAvg : 1;
-      const dipFactor = rel < 0.82 ? Math.max(0.28, Math.pow(rel / 0.82, 1.85)) : 1.0;
+      // Atténue les creux brusques inter-syllabes pour supprimer tout claquement de mâchoire en repli RMS
+      const dipFactor = rel < 0.80 ? Math.max(0.32, Math.pow(rel / 0.80, 1.5)) : 1.0;
       return Math.max(0, Math.min(1, norm * dipFactor));
     }
 
@@ -511,9 +512,11 @@
           typeof bridge.getVoiceVisemeState === 'function' ? bridge.getVoiceVisemeState() : null;
         if (visemeState && visemeState.active && visemeState.source !== 'none') {
           applyAvatarViseme(visemeState.viseme || 'rest', visemeState.source || 'phoneme');
-        } else {
-          applyAvatarViseme('auto', 'none');
+          // Ne pas faire osciller le moteur RMS caché pendant qu'un visème phonétique est actif
+          resetAvatarMouthShaper();
+          return { active: false, rms: 0 };
         }
+        applyAvatarViseme('auto', 'none');
 
         const analyserActive =
           typeof bridge.isAudioAnalyserActive === 'function' &&

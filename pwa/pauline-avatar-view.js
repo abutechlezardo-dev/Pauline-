@@ -365,7 +365,7 @@
   z-index: 11;
 }
 .pav-root[data-reduced-motion="false"] .pav-mouth-layer {
-  transition: opacity var(--pav-mouth-ms, 85ms) ease-in-out;
+  transition: opacity var(--pav-mouth-ms, 110ms) ease-in-out;
 }
 .pav-root[data-reduced-motion="true"] .pav-mouth-layer {
   transition: none;
@@ -865,7 +865,8 @@
       setStyleProp(stageEl, 'transform', transforms.stageTransform);
       setStyleProp(headGroupEl, 'transform', transforms.headTransform);
 
-      const key = `${runningStr}|${reducedStr}|${snapshot.phase}|${snapshot.emotion}|${displayedMouthState}|${visemeAttr}|${eyeOp.label}`;
+      const driver = visemeAttr !== 'none' ? 'viseme' : 'rms';
+      const key = `${runningStr}|${reducedStr}|${snapshot.phase}|${snapshot.emotion}|${displayedMouthState}|${visemeAttr}|${driver}|${eyeOp.label}`;
       if (key !== lastRenderKey) {
         lastRenderKey = key;
         rootEl.setAttribute('data-running', runningStr);
@@ -874,6 +875,7 @@
         rootEl.setAttribute('data-emotion', snapshot.emotion);
         rootEl.setAttribute('data-mouth-state', displayedMouthState);
         rootEl.setAttribute('data-viseme', visemeAttr);
+        rootEl.setAttribute('data-mouth-driver', driver);
         rootEl.setAttribute('data-eye-state', eyeOp.label);
       }
 
