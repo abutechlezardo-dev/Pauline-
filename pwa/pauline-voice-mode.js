@@ -204,11 +204,41 @@
     }
   }
 
+  function isVideoFeatureEnabled(searchOverride) {
+    try {
+      const search =
+        searchOverride !== undefined
+          ? String(searchOverride || '')
+          : typeof window !== 'undefined' && window.location
+            ? String(window.location.search || '')
+            : '';
+      if (!search) return false;
+      const params = new URLSearchParams(search);
+      return params.get('video') === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function isReducedMotionPreferred() {
+    try {
+      if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+        const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+        return Boolean(mq && mq.matches);
+      }
+    } catch {
+      // Ignore matchMedia errors
+    }
+    return false;
+  }
+
   function createController() {
     let bridge = null;
     let dom = {};
     let preloadedEmotions = false;
     let avatarView = null;
+    let emotionVideoPlayer = null;
+    let videoVisibilityListener = null;
 
     const voiceState = {
       isOpen: false,
@@ -253,6 +283,10 @@
       avatarMode: 'disabled', // 'disabled' | 'active' | 'fallback'
       avatarFailed: false,
       avatarErrorReason: null,
+      videoEnabled: false,
+      videoMode: 'disabled', // 'disabled' | 'active' | 'fallback'
+      videoFailed: false,
+      videoErrorReason: null,
     };
 
     function cacheDom() {
@@ -261,6 +295,9 @@
         overlay: document.getElementById('voice-mode-overlay'),
         portraitA: document.getElementById('voice-portrait-a'),
         portraitB: document.getElementById('voice-portrait-b'),
+        videoLayer: document.getElementById('voice-video-layer'),
+        videoA: document.getElementById('voice-video-a'),
+        videoB: document.getElementById('voice-video-b'),
         avatarMount: document.getElementById('voice-avatar-mount'),
         stateLabel: document.getElementById('voice-state-label'),
         micToggleBtn: document.getElementById('voice-mic-toggle-btn'),
@@ -278,9 +315,13 @@
     function syncOverlayAvatarMode() {
       if (dom.overlay && dom.overlay.dataset) {
         dom.overlay.dataset.avatarMode = voiceState.avatarMode;
+        dom.overlay.dataset.videoMode = voiceState.videoMode;
       }
       if (dom.avatarMount && dom.avatarMount.classList) {
         dom.avatarMount.classList.toggle('hidden', voiceState.avatarMode !== 'active');
+      }
+      if (dom.videoLayer && dom.videoLayer.classList) {
+        dom.videoLayer.classList.toggle('hidden', voiceState.videoMode !== 'active');
       }
     }
 
@@ -571,8 +612,142 @@
       }
     }
 
+    function unbindVideoVisibilityListener() {
+      if (videoVisibilityListener && typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+        document.removeEventListener('visibilitychange', videoVisibilityListener);
+      }
+      videoVisibilityListener = null;
+    }
+
+    function destroyEmotionVideoPlayer() {
+      unbindVideoVisibilityListener();
+      const player = emotionVideoPlayer;
+      emotionVideoPlayer = null;
+      if (player) {
+        try {
+          if (typeof player.destroy === 'function') {
+            player.destroy();
+          } else if (typeof player.stop === 'function') {
+            player.stop();
+          }
+        } catch {
+          // Ignore cleanup errors during video teardown
+        }
+      }
+      if (dom.videoLayer && dom.videoLayer.classList) {
+        dom.videoLayer.classList.add('hidden');
+      }
+    }
+
+    function fallbackFromVideoToPortraits(reason) {
+      destroyEmotionVideoPlayer();
+      voiceState.videoFailed = true;
+      voiceState.videoErrorReason = String(reason || 'video_error');
+      voiceState.videoMode = voiceState.videoEnabled ? 'fallback' : 'disabled';
+      syncOverlayAvatarMode();
+    }
+
+    function syncEmotionVideo(phaseOverride, emotionOverride) {
+      if (!emotionVideoPlayer || voiceState.videoMode !== 'active') return;
+      if (typeof emotionVideoPlayer.isDestroyed === 'function' && emotionVideoPlayer.isDestroyed()) {
+        return;
+      }
+      try {
+        emotionVideoPlayer.show(
+          phaseOverride || voiceState.phase,
+          emotionOverride !== undefined ? emotionOverride : voiceState.currentEmotion
+        );
+      } catch (err) {
+        fallbackFromVideoToPortraits((err && err.message) || 'video_show_error');
+      }
+    }
+
+    function ensureEmotionVideoPlayer() {
+      voiceState.videoEnabled = isVideoFeatureEnabled();
+      if (!voiceState.videoEnabled) {
+        destroyEmotionVideoPlayer();
+        voiceState.videoMode = 'disabled';
+        syncOverlayAvatarMode();
+        return null;
+      }
+      if (voiceState.videoFailed) {
+        destroyEmotionVideoPlayer();
+        voiceState.videoMode = 'fallback';
+        syncOverlayAvatarMode();
+        return null;
+      }
+      if (isReducedMotionPreferred()) {
+        destroyEmotionVideoPlayer();
+        voiceState.videoErrorReason = 'reduced_motion';
+        voiceState.videoMode = 'fallback';
+        syncOverlayAvatarMode();
+        return null;
+      }
+      if (emotionVideoPlayer && (typeof emotionVideoPlayer.isDestroyed !== 'function' || !emotionVideoPlayer.isDestroyed())) {
+        voiceState.videoMode = 'active';
+        syncOverlayAvatarMode();
+        return emotionVideoPlayer;
+      }
+      const videoApi =
+        typeof window !== 'undefined' && window.PaulineEmotionVideos
+          ? window.PaulineEmotionVideos
+          : null;
+      if (
+        !dom.videoA ||
+        !dom.videoB ||
+        !videoApi ||
+        typeof videoApi.createEmotionVideoPlayer !== 'function'
+      ) {
+        fallbackFromVideoToPortraits('video_module_missing');
+        return null;
+      }
+
+      try {
+        const mySessionId = voiceState.sessionId;
+        emotionVideoPlayer = videoApi.createEmotionVideoPlayer({
+          videoA: dom.videoA,
+          videoB: dom.videoB,
+          basePath: './assets/emotion-videos/',
+          transitionMs: 380,
+          onFallback: (reason) => {
+            if (voiceState.sessionId !== mySessionId) return;
+            fallbackFromVideoToPortraits(reason);
+          },
+        });
+        voiceState.videoMode = 'active';
+        syncOverlayAvatarMode();
+
+        if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+          unbindVideoVisibilityListener();
+          videoVisibilityListener = () => {
+            if (!emotionVideoPlayer) return;
+            emotionVideoPlayer.setHidden(Boolean(document.hidden));
+          };
+          document.addEventListener('visibilitychange', videoVisibilityListener);
+          if (document.hidden) {
+            emotionVideoPlayer.setHidden(true);
+          }
+        }
+
+        if (typeof videoApi.loadVideoManifest === 'function') {
+          videoApi
+            .loadVideoManifest('./assets/emotion-videos/manifest.json')
+            .then((loadedManifest) => {
+              if (!emotionVideoPlayer || voiceState.sessionId !== mySessionId) return;
+              emotionVideoPlayer.setManifest(loadedManifest);
+            })
+            .catch(() => undefined);
+        }
+
+        return emotionVideoPlayer;
+      } catch (err) {
+        fallbackFromVideoToPortraits((err && err.message) || 'video_init_error');
+        return null;
+      }
+    }
+
     function ensureAvatarView() {
-      voiceState.avatarEnabled = isAvatarFeatureEnabled();
+      voiceState.avatarEnabled = !voiceState.videoEnabled && isAvatarFeatureEnabled();
       if (!voiceState.avatarEnabled) {
         destroyAvatarView();
         voiceState.avatarMode = 'disabled';
@@ -647,7 +822,11 @@
     function applyPortrait(rawEmotion) {
       const visual = resolveEmotionVisual(rawEmotion, bridge);
       voiceState.currentEmotion = visual.emotion;
-      syncAvatarEmotion(visual.emotion);
+      if (voiceState.videoEnabled) {
+        syncEmotionVideo(voiceState.phase, visual.emotion);
+      } else {
+        syncAvatarEmotion(visual.emotion);
+      }
       if (!dom.portraitA || !dom.portraitB) return;
 
       const currentImg = voiceState.activeLayer === 'a' ? dom.portraitA : dom.portraitB;
@@ -786,7 +965,11 @@
       dom.overlay.dataset.phase = voiceState.phase;
       dom.overlay.dataset.muted = voiceState.isMicMuted ? 'true' : 'false';
       syncOverlayAvatarMode();
-      syncAvatarPhase();
+      if (voiceState.videoEnabled) {
+        syncEmotionVideo(voiceState.phase, voiceState.currentEmotion);
+      } else {
+        syncAvatarPhase();
+      }
 
       let label = '';
       if (voiceState.phase === 'connecting') {
@@ -1753,26 +1936,40 @@
         typeof bridge.getCurrentEmotion === 'function' ? bridge.getCurrentEmotion() : 'neutre';
       voiceState.avatarFailed = false;
       voiceState.avatarErrorReason = null;
-      voiceState.avatarEnabled = isAvatarFeatureEnabled();
+      voiceState.videoFailed = false;
+      voiceState.videoErrorReason = null;
+      voiceState.videoEnabled = isVideoFeatureEnabled();
+      voiceState.avatarEnabled = !voiceState.videoEnabled && isAvatarFeatureEnabled();
       applyPortrait(startEmotion);
 
-      const activeAvatar = ensureAvatarView();
-      if (activeAvatar) {
-        try {
-          if (typeof activeAvatar.setEmotion === 'function') {
-            activeAvatar.setEmotion(startEmotion);
-          }
-          if (typeof activeAvatar.setPhase === 'function') {
-            activeAvatar.setPhase('connecting');
-          }
-          if (typeof activeAvatar.start === 'function') {
-            activeAvatar.start();
-          }
-        } catch (err) {
-          fallbackToPortraits((err && err.message) || 'avatar_start_error');
+      if (voiceState.videoEnabled) {
+        destroyAvatarView();
+        voiceState.avatarMode = 'disabled';
+        const activeVideo = ensureEmotionVideoPlayer();
+        if (activeVideo) {
+          syncEmotionVideo('connecting', startEmotion);
         }
       } else {
-        syncOverlayAvatarMode();
+        destroyEmotionVideoPlayer();
+        voiceState.videoMode = 'disabled';
+        const activeAvatar = ensureAvatarView();
+        if (activeAvatar) {
+          try {
+            if (typeof activeAvatar.setEmotion === 'function') {
+              activeAvatar.setEmotion(startEmotion);
+            }
+            if (typeof activeAvatar.setPhase === 'function') {
+              activeAvatar.setPhase('connecting');
+            }
+            if (typeof activeAvatar.start === 'function') {
+              activeAvatar.start();
+            }
+          } catch (err) {
+            fallbackToPortraits((err && err.message) || 'avatar_start_error');
+          }
+        } else {
+          syncOverlayAvatarMode();
+        }
       }
 
       dom.overlay.classList.remove('hidden');
@@ -1833,10 +2030,15 @@
 
       clearTimers();
       abortPendingTurnRequest();
+      destroyEmotionVideoPlayer();
+      voiceState.videoFailed = false;
+      voiceState.videoErrorReason = null;
+      voiceState.videoEnabled = isVideoFeatureEnabled();
+      voiceState.videoMode = 'disabled';
       destroyAvatarView();
       voiceState.avatarFailed = false;
       voiceState.avatarErrorReason = null;
-      voiceState.avatarEnabled = isAvatarFeatureEnabled();
+      voiceState.avatarEnabled = !voiceState.videoEnabled && isAvatarFeatureEnabled();
       voiceState.avatarMode = 'disabled';
       if (bridge && typeof bridge.onVoiceRecognitionReset === 'function') {
         bridge.onVoiceRecognitionReset('call_closed');
@@ -1854,6 +2056,10 @@
         dom.overlay.dataset.phase = 'inactive';
         dom.overlay.dataset.muted = 'false';
         dom.overlay.dataset.avatarMode = 'disabled';
+        dom.overlay.dataset.videoMode = 'disabled';
+      }
+      if (dom.videoLayer && dom.videoLayer.classList) {
+        dom.videoLayer.classList.add('hidden');
       }
       if (dom.avatarMount && dom.avatarMount.classList) {
         dom.avatarMount.classList.add('hidden');
@@ -2010,6 +2216,9 @@
         avatarEnabled: voiceState.avatarEnabled,
         avatarMode: voiceState.avatarMode,
         avatarErrorReason: voiceState.avatarErrorReason,
+        videoEnabled: voiceState.videoEnabled,
+        videoMode: voiceState.videoMode,
+        videoErrorReason: voiceState.videoErrorReason,
       }),
       __testHooks: {
         splitNormalizedWords,
@@ -2023,8 +2232,11 @@
         startInitialCallGreeting,
         toggleMicMute,
         isAvatarFeatureEnabled,
+        isVideoFeatureEnabled,
         getAvatarAudioSample,
+        getEmotionVideoState: () => (emotionVideoPlayer ? emotionVideoPlayer.getState() : null),
         fallbackToPortraits,
+        fallbackFromVideoToPortraits,
       },
     };
   }

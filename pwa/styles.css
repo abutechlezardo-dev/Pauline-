@@ -1330,15 +1330,53 @@ body.voice-mode-open {
   flex-shrink: 0;
 }
 
+.voice-video-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  z-index: 2;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.voice-portrait-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: 50% 22%;
+  opacity: 0;
+  z-index: 1;
+  transition: opacity 0.38s ease;
+  will-change: opacity;
+  pointer-events: none;
+  background: transparent;
+}
+
+.voice-portrait-video.active {
+  opacity: 1;
+}
+
+.voice-mode-overlay[data-video-mode='active'] .voice-avatar-mount {
+  display: none !important;
+}
+
 .voice-mode-overlay[data-avatar-mode='active'] .voice-portrait-img {
   opacity: 0;
   visibility: hidden;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .voice-portrait-img {
+  .voice-portrait-img,
+  .voice-portrait-video {
     transition: none;
     will-change: auto;
+  }
+  .voice-video-layer {
+    display: none !important;
   }
   .voice-avatar-mount .pav-stage,
   .voice-avatar-mount .pav-head-group {

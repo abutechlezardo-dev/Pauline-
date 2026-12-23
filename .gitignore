@@ -30,3 +30,6 @@ debug.keystore
 /pwa/pauline-avatar-view.test.js
 /pauline-avatar.test.js
 /pauline-avatar-integration.test.js
+
+# Exclusions Push sélectif — Phase Vidéo 3 (vidéos originales conservées localement)
+/public/assets/aistudio/*.mp4

@@ -1,7 +1,9 @@
-const CACHE_NAME = 'pauline-pwa-v53';
+const CACHE_NAME = 'pauline-pwa-v54';
 const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';
 const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';
+const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v1';
 const NAVIGATION_TIMEOUT_MS = 2500;
+const inFlightVideoCaches = new Set();
 
 const APP_SHELL_ASSETS = [
   './',
@@ -13,6 +15,8 @@ const APP_SHELL_ASSETS = [
   './pauline-avatar.js',
   './pauline-avatar-visemes.js',
   './pauline-avatar-view.js',
+  './pauline-emotion-videos.js',
+  './assets/emotion-videos/manifest.json',
   './pauline-voice-mode.js',
   './pauline-gemini-stream.js',
   './pauline-capsules.js',
@@ -168,8 +172,133 @@ self.addEventListener('install', (event) => {
   );
 });
 
+function isEmotionVideoAssetPath(pathname) {
+  const lower = String(pathname || '').toLowerCase();
+  return lower.includes('/assets/emotion-videos/') && lower.endsWith('.mp4');
+}
+
+function parseByteRangeHeader(rangeHeader, totalSize) {
+  if (!rangeHeader || !Number.isFinite(totalSize) || totalSize <= 0) return null;
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+  if (!match) return null;
+  const rawStart = match[1];
+  const rawEnd = match[2];
+  if (rawStart === '' && rawEnd === '') return null;
+
+  let start;
+  let end;
+  if (rawStart === '') {
+    const suffixLength = parseInt(rawEnd, 10);
+    if (!Number.isFinite(suffixLength) || suffixLength <= 0) return null;
+    start = Math.max(0, totalSize - suffixLength);
+    end = totalSize - 1;
+  } else {
+    start = parseInt(rawStart, 10);
+    if (!Number.isFinite(start) || start < 0 || start >= totalSize) return null;
+    if (rawEnd === '') {
+      end = totalSize - 1;
+    } else {
+      end = parseInt(rawEnd, 10);
+      if (!Number.isFinite(end) || end < start) return null;
+      end = Math.min(end, totalSize - 1);
+    }
+  }
+  return { start, end };
+}
+
+async function buildRangeVideoResponse(fullResponse, rangeHeader) {
+  const contentType = fullResponse.headers.get('content-type') || 'video/mp4';
+  const blob = await fullResponse.blob();
+  const totalSize = blob.size;
+
+  if (!rangeHeader) {
+    return new Response(blob, {
+      status: 200,
+      statusText: 'OK',
+      headers: {
+        'Content-Type': contentType,
+        'Content-Length': String(totalSize),
+        'Accept-Ranges': 'bytes',
+      },
+    });
+  }
+
+  const parsed = parseByteRangeHeader(rangeHeader, totalSize);
+  if (!parsed) {
+    return new Response(null, {
+      status: 416,
+      statusText: 'Range Not Satisfiable',
+      headers: {
+        'Content-Range': `bytes */${totalSize}`,
+        'Accept-Ranges': 'bytes',
+      },
+    });
+  }
+
+  const slice = blob.slice(parsed.start, parsed.end + 1, contentType);
+  return new Response(slice, {
+    status: 206,
+    statusText: 'Partial Content',
+    headers: {
+      'Content-Type': contentType,
+      'Content-Range': `bytes ${parsed.start}-${parsed.end}/${totalSize}`,
+      'Content-Length': String(parsed.end - parsed.start + 1),
+      'Accept-Ranges': 'bytes',
+    },
+  });
+}
+
+async function cacheFullVideoLazily(videoCache, cleanUrl) {
+  if (inFlightVideoCaches.has(cleanUrl)) return;
+  inFlightVideoCaches.add(cleanUrl);
+  try {
+    const existing = await videoCache.match(cleanUrl, { ignoreSearch: true });
+    if (existing) return;
+    const netRes = await fetch(cleanUrl, { credentials: 'same-origin' });
+    if (netRes && netRes.status === 200) {
+      await videoCache.put(cleanUrl, netRes);
+    }
+  } catch {
+    // Mise en cache opportuniste : ignorer silencieusement en mode dégradé/hors-ligne
+  } finally {
+    inFlightVideoCaches.delete(cleanUrl);
+  }
+}
+
+async function handleEmotionVideoRequest(event, request) {
+  const cleanUrl = request.url.split('?')[0];
+  const rangeHeader = request.headers.get('range');
+  const videoCache = await caches.open(VIDEO_CACHE_NAME);
+  const cached = await videoCache.match(cleanUrl, { ignoreSearch: true });
+
+  if (cached) {
+    return buildRangeVideoResponse(cached.clone(), rangeHeader);
+  }
+
+  // Première lecture : laisser passer la requête Range en direct pour démarrer la 1re image aussitôt,
+  // puis mettre en cache la copie complète 200 OK en arrière-plan pour les lectures suivantes / hors-ligne.
+  if (rangeHeader) {
+    event.waitUntil(cacheFullVideoLazily(videoCache, cleanUrl));
+    try {
+      return await fetch(request, { credentials: 'same-origin' });
+    } catch {
+      return Response.error();
+    }
+  }
+
+  try {
+    const netRes = await fetch(request, { credentials: 'same-origin' });
+    if (netRes && netRes.status === 200) {
+      event.waitUntil(videoCache.put(cleanUrl, netRes.clone()).catch(() => undefined));
+    }
+    return netRes;
+  } catch {
+    return Response.error();
+  }
+}
+
 self.addEventListener('activate', (event) => {
-  const activeCaches = new Set([CACHE_NAME, VENDOR_CACHE_NAME, POCKET_CACHE_NAME]);
+  const activeCaches = new Set([CACHE_NAME, VENDOR_CACHE_NAME, POCKET_CACHE_NAME, VIDEO_CACHE_NAME]);
   event.waitUntil(
     caches
       .keys()
@@ -277,6 +406,11 @@ self.addEventListener('fetch', (event) => {
         })
       )
     );
+    return;
+  }
+
+  if (isEmotionVideoAssetPath(url.pathname)) {
+    event.respondWith(handleEmotionVideoRequest(event, request));
     return;
   }
 

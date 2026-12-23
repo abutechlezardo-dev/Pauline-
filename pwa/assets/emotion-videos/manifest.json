@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "buildId": "p3-emotion-videos-20261223",
+  "defaultCategory": "attente",
+  "emotionToCategory": {
+    "amour": "amour",
+    "tendresse": "amour",
+    "rire": "rire"
+  },
+  "categories": {
+    "attente": [
+      "attente/attente-01.mp4",
+      "attente/attente-02.mp4",
+      "attente/attente-03.mp4"
+    ],
+    "amour": [
+      "amour/amour-01.mp4",
+      "amour/amour-02.mp4",
+      "amour/amour-03.mp4",
+      "amour/amour-04.mp4"
+    ],
+    "rire": [
+      "rire/rire-01.mp4",
+      "rire/rire-02.mp4",
+      "rire/rire-03.mp4"
+    ]
+  }
+}

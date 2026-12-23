@@ -599,6 +599,28 @@
           class="voice-portrait-img"
           data-emotion="neutre"
         />
+        <div id="voice-video-layer" class="voice-video-layer hidden" aria-hidden="true">
+          <video
+            id="voice-video-a"
+            class="voice-portrait-video"
+            muted
+            playsinline
+            webkit-playsinline
+            preload="none"
+            disableRemotePlayback
+            aria-hidden="true"
+          ></video>
+          <video
+            id="voice-video-b"
+            class="voice-portrait-video"
+            muted
+            playsinline
+            webkit-playsinline
+            preload="none"
+            disableRemotePlayback
+            aria-hidden="true"
+          ></video>
+        </div>
         <div id="voice-avatar-mount" class="voice-avatar-mount hidden" aria-hidden="true"></div>
       </div>
 
@@ -673,6 +695,7 @@
     <script src="pauline-avatar.js" defer></script>
     <script src="pauline-avatar-visemes.js" defer></script>
     <script src="pauline-avatar-view.js" defer></script>
+    <script src="pauline-emotion-videos.js" defer></script>
     <script src="pauline-voice-mode.js" defer></script>
     <script src="pauline-gemini-stream.js" defer></script>
     <script src="pauline-capsules.js" defer></script>
