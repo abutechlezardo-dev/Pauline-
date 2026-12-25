@@ -16,6 +16,7 @@
 local.properties
 .env
 debug.keystore
+/debug.keystore.base64
 *-debug.log
 
 # Exclusions Push sélectif — Pauline Avatar 2 (sauvegardes, prototypes, brouillons, contrôle)
