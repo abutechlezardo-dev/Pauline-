@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const VIDEO_ENGINE_BUILD_ID = 'p3-emotion-videos-20261225';
+  const VIDEO_ENGINE_BUILD_ID = 'p3-emotion-videos-20261226';
   const DEFAULT_BASE_PATH = './assets/emotion-videos/';
   const DEFAULT_TRANSITION_MS = 380;
   const DEFAULT_LOAD_TIMEOUT_MS = 6000;
@@ -19,6 +19,7 @@
       tendresse: 'amour',
       rire: 'rire',
       tristesse: 'tristesse',
+      surprise: 'surprise',
     }),
     categories: Object.freeze({
       attente: Object.freeze([
@@ -42,6 +43,11 @@
         'tristesse/tristesse-02.mp4',
         'tristesse/tristesse-03.mp4',
         'tristesse/tristesse-04.mp4',
+      ]),
+      surprise: Object.freeze([
+        'surprise/surprise-01.mp4',
+        'surprise/surprise-02.mp4',
+        'surprise/surprise-03.mp4',
       ]),
     }),
   });

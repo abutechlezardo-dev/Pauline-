@@ -1,12 +1,13 @@
 {
   "version": 1,
-  "buildId": "p3-emotion-videos-20261225",
+  "buildId": "p3-emotion-videos-20261226",
   "defaultCategory": "attente",
   "emotionToCategory": {
     "amour": "amour",
     "tendresse": "amour",
     "rire": "rire",
-    "tristesse": "tristesse"
+    "tristesse": "tristesse",
+    "surprise": "surprise"
   },
   "categories": {
     "attente": [
@@ -30,6 +31,11 @@
       "tristesse/tristesse-02.mp4",
       "tristesse/tristesse-03.mp4",
       "tristesse/tristesse-04.mp4"
+    ],
+    "surprise": [
+      "surprise/surprise-01.mp4",
+      "surprise/surprise-02.mp4",
+      "surprise/surprise-03.mp4"
     ]
   }
 }
