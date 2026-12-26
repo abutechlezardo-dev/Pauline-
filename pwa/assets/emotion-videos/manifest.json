@@ -1,13 +1,15 @@
 {
   "version": 1,
-  "buildId": "p3-emotion-videos-20261226",
+  "buildId": "p3-emotion-videos-20261226b",
   "defaultCategory": "attente",
   "emotionToCategory": {
     "amour": "amour",
     "tendresse": "amour",
     "rire": "rire",
     "tristesse": "tristesse",
-    "surprise": "surprise"
+    "surprise": "surprise",
+    "colere": "colere",
+    "contrariete": "colere"
   },
   "categories": {
     "attente": [
@@ -36,6 +38,10 @@
       "surprise/surprise-01.mp4",
       "surprise/surprise-02.mp4",
       "surprise/surprise-03.mp4"
+    ],
+    "colere": [
+      "colere/colere-01.mp4",
+      "colere/colere-02.mp4"
     ]
   }
 }

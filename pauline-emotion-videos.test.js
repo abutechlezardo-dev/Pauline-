@@ -139,7 +139,7 @@ async function flushMicrotasks(n = 4) {
   }
 }
 
-test('manifest.json correspond au manifeste embarqué et les 17 MP4 de diffusion sont propres (faststart, sans audio, H.264)', () => {
+test('manifest.json correspond au manifeste embarqué et les 19 MP4 de diffusion sont propres (faststart, sans audio, H.264)', () => {
   const validated = EmotionVideos.validateManifest(MANIFEST);
   assert.deepEqual(validated.emotionToCategory, EmotionVideos.DEFAULT_MANIFEST.emotionToCategory);
   assert.deepEqual(validated.categories.attente, EmotionVideos.DEFAULT_MANIFEST.categories.attente);
@@ -147,11 +147,13 @@ test('manifest.json correspond au manifeste embarqué et les 17 MP4 de diffusion
   assert.deepEqual(validated.categories.rire, EmotionVideos.DEFAULT_MANIFEST.categories.rire);
   assert.deepEqual(validated.categories.tristesse, EmotionVideos.DEFAULT_MANIFEST.categories.tristesse);
   assert.deepEqual(validated.categories.surprise, EmotionVideos.DEFAULT_MANIFEST.categories.surprise);
+  assert.deepEqual(validated.categories.colere, EmotionVideos.DEFAULT_MANIFEST.categories.colere);
   assert.equal(validated.categories.attente.length, 3);
   assert.equal(validated.categories.amour.length, 4);
   assert.equal(validated.categories.rire.length, 3);
   assert.equal(validated.categories.tristesse.length, 4);
   assert.equal(validated.categories.surprise.length, 3);
+  assert.equal(validated.categories.colere.length, 2);
 
   const allFiles = [
     ...validated.categories.attente,
@@ -159,8 +161,9 @@ test('manifest.json correspond au manifeste embarqué et les 17 MP4 de diffusion
     ...validated.categories.rire,
     ...validated.categories.tristesse,
     ...validated.categories.surprise,
+    ...validated.categories.colere,
   ];
-  assert.equal(allFiles.length, 17);
+  assert.equal(allFiles.length, 19);
 
   for (const rel of allFiles) {
     const full = path.join(VIDEOS_DIR, rel);
@@ -195,7 +198,7 @@ test('manifest.json correspond au manifeste embarqué et les 17 MP4 de diffusion
   }
 });
 
-test('mapping des 10 émotions x 5 phases vers les 5 catégories + extensibilité manifeste', () => {
+test('mapping des 10 émotions x 5 phases vers les 6 catégories + extensibilité manifeste', () => {
   const nonSpeakingPhases = ['connecting', 'listening', 'thinking', 'error', 'inactive'];
   for (const ph of nonSpeakingPhases) {
     assert.equal(EmotionVideos.resolveCategory(ph, 'amour', MANIFEST), 'attente');
@@ -203,6 +206,8 @@ test('mapping des 10 émotions x 5 phases vers les 5 catégories + extensibilit�
     assert.equal(EmotionVideos.resolveCategory(ph, 'rire', MANIFEST), 'attente');
     assert.equal(EmotionVideos.resolveCategory(ph, 'tristesse', MANIFEST), 'attente');
     assert.equal(EmotionVideos.resolveCategory(ph, 'surprise', MANIFEST), 'attente');
+    assert.equal(EmotionVideos.resolveCategory(ph, 'colere', MANIFEST), 'attente');
+    assert.equal(EmotionVideos.resolveCategory(ph, 'contrariete', MANIFEST), 'attente');
     assert.equal(EmotionVideos.resolveCategory(ph, 'neutre', MANIFEST), 'attente');
   }
 
@@ -211,8 +216,10 @@ test('mapping des 10 émotions x 5 phases vers les 5 catégories + extensibilit�
   assert.equal(EmotionVideos.resolveCategory('speaking', 'rire', MANIFEST), 'rire');
   assert.equal(EmotionVideos.resolveCategory('speaking', 'tristesse', MANIFEST), 'tristesse');
   assert.equal(EmotionVideos.resolveCategory('speaking', 'surprise', MANIFEST), 'surprise');
+  assert.equal(EmotionVideos.resolveCategory('speaking', 'colere', MANIFEST), 'colere');
+  assert.equal(EmotionVideos.resolveCategory('speaking', 'contrariete', MANIFEST), 'colere');
 
-  for (const fallbackEmo of ['neutre', 'joie', 'contrariete', 'colere', 'inquietude']) {
+  for (const fallbackEmo of ['neutre', 'joie', 'inquietude']) {
     assert.equal(EmotionVideos.resolveCategory('speaking', fallbackEmo, MANIFEST), 'attente');
   }
 
@@ -378,6 +385,36 @@ test('double tampon A/B : transitions immédiates, enchaînement automatique, in
   assert.equal(player.getState().activeCategory, 'surprise');
   assert.equal(videoA.__stats().hasSrc, false);
 
+  // 3d) Transition vers COLERE / CONTRARIETE (fondu 380 ms) et alternance stricte sur `ended`
+  player.show('speaking', 'colere');
+  assert.equal(videoA.dataset.category, 'colere');
+  const firstColereClip = videoA.dataset.clip;
+  videoA.dispatch('loadeddata');
+  await flushMicrotasks();
+  assert.equal(videoB.style.opacity, '1'); // B reste opaque dessous pendant le fondu 380 ms
+  assert.equal(videoA.style.opacity, '1');
+  assert.equal(videoA.style.zIndex, '2');
+  timers.flushByDelay(380);
+  assert.equal(player.getState().activeSlot, 'a');
+  assert.equal(player.getState().activeCategory, 'colere');
+  assert.equal(videoB.__stats().hasSrc, false);
+
+  videoA.dispatch('ended');
+  assert.equal(videoB.dataset.category, 'colere');
+  assert.notEqual(videoB.dataset.clip, firstColereClip);
+  videoB.dispatch('loadeddata');
+  await flushMicrotasks();
+  timers.flushByDelay(380);
+  assert.equal(player.getState().activeSlot, 'b');
+  assert.equal(player.getState().activeCategory, 'colere');
+  assert.equal(videoA.__stats().hasSrc, false);
+
+  // `contrariete` reste sur la même catégorie `colere` sans interrompre le clip en cours
+  const activeColereClipBeforeContrariete = player.getState().activeClip;
+  assert.equal(player.show('speaking', 'contrariete'), 'colere');
+  assert.equal(player.getState().activeCategory, 'colere');
+  assert.equal(player.getState().activeClip, activeColereClipBeforeContrariete);
+
   // 4) Passage en arrière-plan (document.hidden) puis reprise
   const pausesBefore = videoB.__stats().pauseCalls;
   player.setHidden(true);
@@ -420,7 +457,7 @@ test('double tampon A/B : transitions immédiates, enchaînement automatique, in
 
 test('Service Worker sw.js : aucune vidéo MP4 préchargée en install, cache dédié et réponses Range 206/416', async () => {
   const swSrc = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v56';"));
+  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v57';"));
   assert.ok(swSrc.includes("const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v1';"));
   assert.ok(swSrc.includes("'./pauline-emotion-videos.js'"));
   assert.ok(swSrc.includes("'./assets/emotion-videos/manifest.json'"));
@@ -472,6 +509,7 @@ test('Service Worker sw.js : aucune vidéo MP4 préchargée en install, cache d�
   assert.equal(swSandbox.isEmotionVideoAssetPath('/pwa/assets/emotion-videos/rire/rire-01.mp4'), true);
   assert.equal(swSandbox.isEmotionVideoAssetPath('/pwa/assets/emotion-videos/tristesse/tristesse-01.mp4'), true);
   assert.equal(swSandbox.isEmotionVideoAssetPath('/pwa/assets/emotion-videos/surprise/surprise-01.mp4'), true);
+  assert.equal(swSandbox.isEmotionVideoAssetPath('/pwa/assets/emotion-videos/colere/colere-01.mp4'), true);
   assert.equal(swSandbox.isEmotionVideoAssetPath('/pwa/assets/emotions/rire.jpg'), false);
 });
 
