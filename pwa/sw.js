@@ -73,6 +73,10 @@ function isPocketDocumentPath(pathname) {
   return pathname.endsWith('/pocket-test.html') || pathname === '/pocket-test.html';
 }
 
+function isTtsBenchDocumentPath(pathname) {
+  return pathname.endsWith('/tts-bench.html') || pathname === '/tts-bench.html';
+}
+
 function isPocketAssetPath(pathname) {
   return (
     isPocketDocumentPath(pathname) ||
@@ -335,6 +339,15 @@ self.addEventListener('fetch', (event) => {
             return matchOfflinePocketFallback();
           })
           .catch(() => matchOfflinePocketFallback())
+      );
+      return;
+    }
+
+    if (isTtsBenchDocumentPath(url.pathname)) {
+      event.respondWith(
+        fetch(request, { credentials: 'same-origin', redirect: 'follow' }).catch(() =>
+          Response.error()
+        )
       );
       return;
     }

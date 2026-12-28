@@ -1,0 +1,445 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>Laboratoire vocal indépendant — Piper Siwis Low vs Kitten Pico Amelie</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #121016;
+        --surface: #1b1822;
+        --card: #241f2d;
+        --border: rgba(255, 255, 255, 0.14);
+        --primary: #e87a5d;
+        --primary-soft: rgba(232, 122, 93, 0.16);
+        --on-primary: #1a0d0a;
+        --text: #f7f4f9;
+        --muted: #c2b8ce;
+        --ok: #5cd69a;
+        --warn: #f7c96e;
+        --danger: #ff6b78;
+        --info: #8ec5ff;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        padding: 16px;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        line-height: 1.48;
+      }
+      .container {
+        max-width: 820px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        padding-bottom: 32px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 16px;
+        padding: 16px;
+      }
+      .header-row {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+      h1 {
+        margin: 0;
+        font-size: 1.18rem;
+      }
+      h2 {
+        margin: 0 0 10px;
+        font-size: 1.02rem;
+      }
+      .subtitle {
+        margin: 4px 0 0;
+        color: var(--muted);
+        font-size: 0.88rem;
+      }
+      .pill {
+        padding: 5px 12px;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        background: var(--card);
+        border: 1px solid var(--border);
+        white-space: nowrap;
+      }
+      .pill[data-tone="ready"] {
+        color: var(--ok);
+        border-color: rgba(92, 214, 154, 0.5);
+      }
+      .pill[data-tone="busy"] {
+        color: var(--warn);
+        border-color: rgba(247, 201, 110, 0.5);
+      }
+      .pill[data-tone="error"] {
+        color: var(--danger);
+        border-color: rgba(255, 107, 120, 0.55);
+      }
+      .banner {
+        border-radius: 12px;
+        padding: 11px 14px;
+        font-size: 0.86rem;
+        margin-top: 12px;
+      }
+      .banner-info {
+        background: rgba(142, 197, 255, 0.1);
+        border: 1px solid rgba(142, 197, 255, 0.35);
+        color: #d7ebff;
+      }
+      .banner-warn {
+        background: rgba(247, 201, 110, 0.11);
+        border: 1px solid rgba(247, 201, 110, 0.38);
+        color: #ffe9b5;
+      }
+      .banner-error {
+        background: rgba(217, 76, 87, 0.16);
+        border: 1px solid rgba(255, 107, 120, 0.52);
+        color: #ffd3d7;
+      }
+      .hidden {
+        display: none !important;
+      }
+      .btn-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+        gap: 10px;
+        margin-top: 12px;
+      }
+      button {
+        min-height: 48px;
+        padding: 10px 14px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        font-size: 0.92rem;
+        font-weight: 600;
+        cursor: pointer;
+        background: var(--card);
+        color: var(--text);
+        text-align: center;
+      }
+      button.primary {
+        background: var(--primary);
+        color: var(--on-primary);
+        border-color: transparent;
+      }
+      button.accent {
+        background: var(--primary-soft);
+        border-color: rgba(232, 122, 93, 0.55);
+        color: #ffd9ce;
+      }
+      button.danger {
+        color: var(--danger);
+        border-color: rgba(255, 107, 120, 0.45);
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .row-inline {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: center;
+        margin-top: 10px;
+      }
+      .toggle-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        min-height: 48px;
+        font-size: 0.88rem;
+        color: var(--muted);
+        cursor: pointer;
+      }
+      .toggle-label input {
+        width: 20px;
+        height: 20px;
+      }
+      label.field-label {
+        display: block;
+        font-weight: 600;
+        font-size: 0.88rem;
+        margin-top: 12px;
+        margin-bottom: 6px;
+      }
+      textarea {
+        width: 100%;
+        min-height: 68px;
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font: inherit;
+        font-size: 0.92rem;
+        resize: vertical;
+      }
+      .progress-wrap {
+        margin-top: 12px;
+      }
+      .progress-track {
+        width: 100%;
+        height: 10px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.1);
+        overflow: hidden;
+      }
+      .progress-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--primary);
+        transition: width 0.15s ease;
+      }
+      .hint {
+        margin: 6px 0 0;
+        color: var(--muted);
+        font-size: 0.82rem;
+      }
+      .metrics-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 10px;
+      }
+      .metric-box {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 10px 12px;
+      }
+      .metric-title {
+        font-size: 0.78rem;
+        font-weight: 700;
+        color: var(--info);
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+      }
+      .metric-value {
+        margin-top: 4px;
+        font-size: 0.94rem;
+        font-weight: 600;
+        word-break: break-word;
+      }
+      .metric-sub {
+        margin-top: 3px;
+        font-size: 0.78rem;
+        color: var(--muted);
+        word-break: break-word;
+      }
+      .table-wrap {
+        overflow-x: auto;
+        margin-top: 8px;
+      }
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.82rem;
+        min-width: 620px;
+      }
+      th,
+      td {
+        border-bottom: 1px solid var(--border);
+        padding: 8px 6px;
+        text-align: left;
+        vertical-align: top;
+      }
+      th {
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 0.76rem;
+      }
+      code {
+        background: rgba(255, 255, 255, 0.08);
+        padding: 1px 5px;
+        border-radius: 5px;
+        font-size: 0.82em;
+      }
+      .log-box {
+        margin-top: 8px;
+        max-height: 180px;
+        overflow-y: auto;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 10px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 0.76rem;
+        color: var(--muted);
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      ul.compact {
+        margin: 6px 0 0;
+        padding-left: 18px;
+        font-size: 0.84rem;
+        color: var(--muted);
+      }
+      ul.compact li {
+        margin-bottom: 4px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="container">
+      <section class="card">
+        <div class="header-row">
+          <div>
+            <h1>Laboratoire vocal indépendant</h1>
+            <p class="subtitle">
+              Comparaison isolée · <strong>Piper fr_FR-siwis-low (16 kHz)</strong> vs
+              <strong>Kitten TTS 2 Pico int4 / Amelie (24 kHz)</strong> · Mode exclusif (1 seul moteur actif)
+            </p>
+          </div>
+          <span id="bench-status-pill" class="pill" data-tone="idle">En attente</span>
+        </div>
+
+        <div class="banner banner-info">
+          Isolation totale : aucun chargement automatique, aucun téléchargement de modèle, aucun accès au microphone,
+          aucun appel réseau vocal et aucune dépendance au parcours normal de Pauline ni au Service Worker.
+        </div>
+
+        <div id="bench-error-banner" class="banner banner-error hidden" role="alert"></div>
+        <div id="bench-warn-banner" class="banner banner-warn hidden" role="status"></div>
+
+        <div class="btn-grid">
+          <button type="button" id="btn-measure-baseline" class="accent">
+            Mesurer la mémoire initiale
+          </button>
+          <button type="button" id="btn-load-piper" class="primary">
+            Charger Piper Siwis Low
+          </button>
+          <button type="button" id="btn-load-kitten">
+            Charger Kitten Pico Amelie
+          </button>
+          <button type="button" id="btn-speak-one" disabled>
+            Lire une phrase de test
+          </button>
+          <button type="button" id="btn-run-10" disabled>
+            Lancer 10 phrases
+          </button>
+          <button type="button" id="btn-run-30" disabled>
+            Lancer 30 phrases
+          </button>
+          <button type="button" id="btn-reset-session" disabled>
+            Réinitialiser la session
+          </button>
+          <button type="button" id="btn-terminate-worker" class="danger" disabled>
+            Terminer le Worker
+          </button>
+          <button type="button" id="btn-export-json">
+            Exporter JSON
+          </button>
+        </div>
+
+        <div class="row-inline">
+          <label class="toggle-label">
+            <input type="checkbox" id="chk-play-audio" checked />
+            Jouer l’audio (écoute qualité vocale)
+          </label>
+          <button type="button" id="btn-stop-audio" disabled>
+            Arrêter l’audio / série
+          </button>
+        </div>
+
+        <label class="field-label" for="input-test-phrase">
+          Phrase de test unique (éditable pour « Lire une phrase de test »)
+        </label>
+        <textarea id="input-test-phrase">Bonjour mon cœur, il est 14 h 35 et nous avons rendez-vous dans deux heures près de la Loire.</textarea>
+
+        <div id="bench-progress-wrap" class="progress-wrap hidden" aria-live="polite">
+          <div class="progress-track">
+            <div id="bench-progress-fill" class="progress-fill"></div>
+          </div>
+          <p id="bench-progress-text" class="hint">0 / 0</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Mémoire séparée (ne jamais confondre avec la RAM totale)</h2>
+        <div class="metrics-grid">
+          <div class="metric-box">
+            <span class="metric-title">1. Mémoire JavaScript (JS heap)</span>
+            <span id="mem-js-main" class="metric-value">—</span>
+            <span id="mem-js-worker" class="metric-sub">Worker : inactif</span>
+            <span class="metric-sub">Via <code>performance.memory</code> : JS heap uniquement, exclut WASM et audio natif.</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-title">2. Mémoire WASM connue / estimée</span>
+            <span id="mem-wasm" class="metric-value">—</span>
+            <span id="mem-wasm-sub" class="metric-sub">ORT 1.20.1 n’expose pas publiquement son WebAssembly.Memory interne.</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-title">3. Taille des buffers audio (PCM)</span>
+            <span id="mem-audio" class="metric-value">0 o</span>
+            <span id="mem-audio-sub" class="metric-sub">Dernier segment : — · Cumul session : —</span>
+          </div>
+          <div class="metric-box">
+            <span class="metric-title">4. Mémoire totale réelle de l’onglet</span>
+            <span id="mem-total" class="metric-value">Indisponible en JS</span>
+            <span id="mem-total-sub" class="metric-sub">Mesure fiable : Chrome DevTools USB (<code>chrome://inspect</code>) ou <code>adb shell dumpsys meminfo</code>.</span>
+          </div>
+        </div>
+        <p id="bench-storage-line" class="hint">
+          Stockage OPFS / moteur actif : aucune inspection effectuée (clic explicite requis).
+        </p>
+      </section>
+
+      <section class="card">
+        <h2>Tableau des résultats mesurés</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Étape</th>
+                <th>Moteur</th>
+                <th>Temps (ms)</th>
+                <th>Audio (ms)</th>
+                <th>RTF</th>
+                <th>JS Main (Mo)</th>
+                <th>JS Worker (Mo)</th>
+                <th>Buffers PCM</th>
+                <th>Détails / notes</th>
+              </tr>
+            </thead>
+            <tbody id="bench-results-body">
+              <tr>
+                <td colspan="9" style="color: var(--muted);">
+                  Aucune mesure enregistrée pour le moment. Commencez par « Mesurer la mémoire initiale ».
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Protocole et limites sur Chrome Android (Redmi Note 13 4G)</h2>
+        <ul class="compact">
+          <li><strong>COOP/COEP absents sur GitHub Pages</strong> : <code>performance.measureUserAgentSpecificMemory()</code> est indisponible.</li>
+          <li><strong>Mesure RSS/PSS réelle</strong> : brancher le téléphone en USB → <code>chrome://inspect</code> (Memory / Heap Snapshot) ou <code>adb shell dumpsys meminfo com.android.chrome</code>.</li>
+          <li><strong>Séparation stricte</strong> : <code>resetSession()</code> ne rétrécit jamais le tas WASM ; seul « Terminer le Worker » détruit effectivement la mémoire linéaire WASM.</li>
+          <li><strong>Kitten Pico Amelie</strong> : aucun modèle n’est téléchargé ici. Placez ultérieurement les fichiers français vérifiés dans OPFS <code>kitten-tts-pico-fr/</code> avant de tester l’inférence Opset 21.</li>
+          <li><strong>Corpus identique</strong> : les boutons 10 et 30 phrases utilisent exactement les mêmes 30 phrases françaises pour les deux moteurs.</li>
+        </ul>
+        <div id="bench-log" class="log-box" aria-live="polite">Prêt. En attente d’une action explicite.</div>
+      </section>
+    </main>
+
+    <script type="module" src="./tts-bench.js"></script>
+  </body>
+</html>
