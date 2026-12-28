@@ -975,4 +975,109 @@ test('14. Alias Firefox Android config.json.txt / vocab.json.txt : noms canoniqu
   assert.match(BENCH_HTML, /vocab\.json\.txt/);
 });
 
+test('15. Contournement ciblé GatherSliceToSplitFusion dans le Worker Kitten et intégrité Piper / ORT / SW', async () => {
+  // 1. Options WASM inchangées et absence de désactivation globale des optimisations
+  assert.match(BENCH_WORKER, /ort\.env\.wasm\.numThreads\s*=\s*1;/);
+  assert.match(BENCH_WORKER, /ort\.env\.wasm\.simd\s*=\s*true;/);
+  assert.match(BENCH_WORKER, /ort\.env\.wasm\.proxy\s*=\s*false;/);
+  assert.match(BENCH_WORKER, /ort\.env\.wasm\.wasmPaths\s*=\s*ORT_DIST_BASE;/);
+  assert.equal(
+    BENCH_WORKER.includes('graphOptimizationLevel'),
+    false,
+    'Aucune désactivation globale (disabled/basic) de graphOptimizationLevel ne doit être présente'
+  );
 
+  // 2. Exécution réelle de handleInit() dans un sandbox VM avec un mock ORT minimal
+  const opfs = createMemoryOpfs();
+  const dir = await opfs.storage.getDirectory().then((r) => r.getDirectoryHandle('kitten-tts-pico-fr', { create: true }));
+  const writeSynthetic = async (name, data) => {
+    const fh = await dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable();
+    await w.write(data);
+    await w.close();
+  };
+  await writeSynthetic('kitten_tts_2_pico_fr_int4.onnx', Buffer.alloc(128, 1));
+  await writeSynthetic('config.json', Buffer.from(JSON.stringify({ type: 'KITTEN2_TINY', sample_rate: 24000 }), 'utf8'));
+  await writeSynthetic('vocab.json', Buffer.from(JSON.stringify({ a: 1, b: 2 }), 'utf8'));
+  await writeSynthetic('voices_fr.npz', buildSyntheticZip([{ name: 'Amelie.npy', data: buildSyntheticNpy(), method: 0 }]));
+
+  let capturedOptions = null;
+  let createImpl = async (_bytes, opts) => {
+    capturedOptions = opts;
+    return {
+      inputNames: ['input_ids'],
+      outputNames: ['audio'],
+      release: async () => {},
+    };
+  };
+
+  const posted = [];
+  let messageHandler = null;
+  const workerSandbox = {
+    URL,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    RegExp,
+    Uint8Array,
+    performance: { now: () => 5 },
+    self: {
+      navigator: { storage: opfs.storage },
+      postMessage: (m) => posted.push(m),
+      addEventListener: (t, fn) => {
+        if (t === 'message') messageHandler = fn;
+      },
+    },
+    __mockOrt: {
+      InferenceSession: {
+        create: (bytes, opts) => createImpl(bytes, opts),
+      },
+    },
+  };
+  const workerCode = BENCH_WORKER.replace(
+    /import\.meta\.url/g,
+    "'https://abutechlezardo-dev.github.io/Pauline-/tts-bench-worker.js'"
+  );
+  vm.runInNewContext(workerCode, workerSandbox, { filename: 'tts-bench-worker.js' });
+  vm.runInContext('workerState.ortModule = __mockOrt;', workerSandbox);
+
+  await messageHandler({ data: { id: 1, type: 'init' } });
+  assert.equal(posted[0].ok, true);
+  assert.equal(posted[0].result.loaded, true);
+  assert.equal(posted[0].result.inferenceReady, false, 'La synthèse doit rester bloquée sans parité G2P');
+  assert.deepEqual(Array.from(capturedOptions.executionProviders), ['wasm']);
+  assert.equal(capturedOptions.graphOptimizationLevel, undefined);
+  assert.equal(
+    capturedOptions.extra &&
+      capturedOptions.extra.optimization &&
+      capturedOptions.extra.optimization.disable_specified_optimizers,
+    'GatherSliceToSplitFusion'
+  );
+
+  // 3. Restitution fidèle de l'erreur ONNX réelle sans attribution abusive à Opset 21 / int4
+  const rawOrtError = "Can't create a session. ERROR_CODE: 1 ERROR_MESSAGE: Erreur ONNX simulée de test.";
+  createImpl = async () => {
+    throw new Error(rawOrtError);
+  };
+  await messageHandler({ data: { id: 2, type: 'init' } });
+  assert.equal(posted[1].ok, false);
+  assert.equal(posted[1].error.includes(rawOrtError), true);
+  assert.match(posted[1].error, /ONNX Runtime 1\.20\.1/);
+  assert.equal(/Opset 21|DequantizeLinear|incompatibilité probable/i.test(posted[1].error), false);
+
+  // 4. Intégrité stricte de piper-worker.js, pwa/vendor/ort/ et pwa/sw.js
+  assert.equal(PIPER_WORKER.includes('GatherSliceToSplitFusion'), false);
+  assert.equal(PIPER_WORKER.includes('disable_specified_optimizers'), false);
+  assert.equal(sha256('pwa/piper-worker.js'), 'ff7f3a635c309025609e90b43bbeddee84149e430ef695c41a457e1d222fed1c');
+  assert.equal(sha256('pwa/sw.js'), '7d9491a9fd785feb0f1134809fd317496abf7ab9bc140fc746b5b3a05891ddc2');
+  assert.equal(sha256('pwa/vendor/ort/ort.wasm.min.mjs'), 'f53ed4792e758e7232f779d479eb8931b97ff3ab2e3b9a33ee00d1251ffdaad6');
+  assert.equal(sha256('pwa/vendor/ort/ort-wasm-simd-threaded.mjs'), '745eb7c0ce6f18a6aa521971b2877babc7ffb27eecb58ab3bc6e5ef4692672e8');
+  assert.equal(sha256('pwa/vendor/ort/ort-wasm-simd-threaded.wasm'), '207d02be4591c156b0a98f024f3d58005b5b04c92274d759fb390338c63559ea');
+});

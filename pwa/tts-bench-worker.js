@@ -269,7 +269,8 @@ async function handleInit() {
     );
   }
 
-  // Charge uniquement ORT Web 1.20.1 local et vérifie si Opset 21 / int4 DequantizeLinear est accepté
+  // Charge uniquement ORT Web 1.20.1 local (mono-thread, SIMD) et contourne uniquement
+  // le bug de noms dupliqués GatherSliceToSplitFusion (Issue #24203) sans désactiver les autres optimisations
   const ort = await ensureOrtConfigured();
   const [modelFile, configFile, vocabFile] = await Promise.all([
     readOpfsFile(KITTEN_EXPECTED_FILES.model),
@@ -289,13 +290,18 @@ async function handleInit() {
   try {
     ortSession = await ort.InferenceSession.create(modelBytes, {
       executionProviders: ['wasm'],
+      extra: {
+        optimization: {
+          disable_specified_optimizers: 'GatherSliceToSplitFusion',
+        },
+      },
     });
   } catch (err) {
     const detail = (err && (err.message || String(err))) || 'erreur inconnue';
     throw new Error(
       '[Kitten ONNX Runtime ' +
         ORT_VERSION +
-        ' — incompatibilité probable Opset 21 / int4 DequantizeLinear] ' +
+        ' — échec de création de session (GatherSliceToSplitFusion désactivé)] ' +
         detail
     );
   }
