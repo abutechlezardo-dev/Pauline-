@@ -32,6 +32,7 @@
     browserVoiceExplicit: false,
     piperNeedsVerification: false,
     compactionEnabled: true,
+    compactVoiceContext: true,
   };
 
   const USE_MEMORY_CAPSULES = true;
@@ -392,6 +393,7 @@
     geminiKeyInput: document.getElementById('gemini-key-input'),
     modelSelect: document.getElementById('model-select'),
     capsuleCompilerToggle: document.getElementById('capsule-compiler-toggle'),
+    compactVoiceContextToggle: document.getElementById('compact-voice-context-toggle'),
     voiceEngineSelect: document.getElementById('voice-engine-select'),
     piperVoiceSelect: document.getElementById('piper-voice-select'),
     piperSpeedRange: document.getElementById('piper-speed-range'),
@@ -4561,7 +4563,7 @@
       `  T2b (début fetch Gemini)  : ${fmtRelativeFromT0(trace, m.t2bPerfMs)} | T2b-T2a = ${fmtMsOrNull(d.t2bMinusT2aMs, 'null')}`,
       `      └─ attentes pré-Gemini: pendingExt=${fmtMsOrNull(pg.pendingExtractionWaitMs, 'null')} (${pg.hadPendingExtraction ? 'active' : 'aucune'}) | météo=${fmtMsOrNull(pg.weatherWaitMs, 'null')} (${pg.weatherMode || 'n/a'}) | prepSync=${fmtMsOrNull(pg.prepSyncMs, 'null')}`,
       `      └─ détail prépa: buildPayload=${fmtMsOrNull(pg.buildPayloadMs, 'null')} | lifeSync=${fmtMsOrNull(pg.lifeSyncMs, 'null')} | memSelect=${fmtMsOrNull(pg.memorySelectionMs, 'null')} | dateFmt=${fmtMsOrNull(pg.dateFormattingMs, 'null')}`,
-      pg.payloadBreakdown ? `      └─ payload car: system=${pg.payloadBreakdown.systemChars} | contents=${pg.payloadBreakdown.contentsChars} | persona=${pg.payloadBreakdown.personaChars} | timeline=${pg.payloadBreakdown.timelineChars} | chronoRules=${pg.payloadBreakdown.chronologyRulesChars} | météo=${pg.payloadBreakdown.weatherChars} | events=${pg.payloadBreakdown.eventsChars} | memories=${pg.payloadBreakdown.memoriesChars} | art=${pg.payloadBreakdown.conversationArtChars}` : null,
+      pg.payloadBreakdown ? `      └─ payload car: system=${pg.payloadBreakdown.systemChars} | contents=${pg.payloadBreakdown.contentsChars} | persona=${pg.payloadBreakdown.personaChars} | timeline=${pg.payloadBreakdown.timelineChars} | chronoRules=${pg.payloadBreakdown.chronologyRulesChars} | météo=${pg.payloadBreakdown.weatherChars} | events=${pg.payloadBreakdown.eventsChars} | memories=${pg.payloadBreakdown.memoriesChars} | art=${pg.payloadBreakdown.conversationArtChars} | life=${pg.payloadBreakdown.lifeChars || 0} | expression=${pg.payloadBreakdown.expressionChars || 0}` : null,
       t3Line,
       sseDetailLine,
       sseMetaLine,
@@ -4726,7 +4728,7 @@
     els.voiceDelayDiagBox.textContent = formatVoiceDelayReport();
   }
 
-  const SPECULATIVE_SEG0_MIN_CHARS = 22;
+  const SPECULATIVE_SEG0_MIN_CHARS = 10;
   const SPECULATIVE_SEG0_MAX_CHARS = 44;
   const SPECULATIVE_MARKDOWN_OR_URL_RE = /[*_`~#\[\]<>]|https?:\/\/|www\./i;
   const SPECULATIVE_EMOJI_RE = /[\p{Extended_Pictographic}\uFE0F\u200D]/u;
@@ -4883,9 +4885,9 @@
     if (!snap || snap.cancelled || snap.closed || snap.errorCode || snap.safetyBlocked) {
       return { eligible: false, reason: 'stream_inactive_or_error' };
     }
-    if (snap.replyComplete || snap.jsonComplete) {
-      return { eligible: false, reason: 'reply_already_complete' };
-    }
+    // Réponse courte arrivée d'un bloc : démarrer quand même seg0 tout de
+    // suite. La parité exacte texte/émotion/voix/vitesse/échelles reste
+    // vérifiée avant consommation, donc aucun risque de double lecture.
     if (!snap.emotionComplete || !snap.emotionValid) {
       return { eligible: false, reason: 'emotion_not_validated' };
     }
@@ -4959,18 +4961,17 @@
       return { eligible: false, reason: 'no_pre_segments' };
     }
     const seg0 = preSegments[0];
+    if (!seg0 || !seg0.text) return { eligible: false, reason: 'seg0_missing' };
+    if (seg0.text.includes(';')) return { eligible: false, reason: 'seg0_semicolon' };
+    if (seg0.text.length < SPECULATIVE_SEG0_MIN_CHARS) return { eligible: false, reason: 'seg0_too_short' };
+    if (seg0.text.length > SPECULATIVE_SEG0_MAX_CHARS) return { eligible: false, reason: 'seg0_too_long' };
     if (
-      !seg0 ||
-      !seg0.text ||
-      seg0.text.includes(';') ||
-      seg0.text.length < SPECULATIVE_SEG0_MIN_CHARS ||
-      seg0.text.length > SPECULATIVE_SEG0_MAX_CHARS ||
       !seg0.scales ||
       !Number.isFinite(Number(seg0.scales.noiseScale)) ||
       !Number.isFinite(Number(seg0.scales.lengthScale)) ||
       !Number.isFinite(Number(seg0.scales.noiseW))
     ) {
-      return { eligible: false, reason: 'seg0_unstable_or_missing_scales' };
+      return { eligible: false, reason: 'seg0_missing_scales' };
     }
 
     return {
@@ -7759,6 +7760,8 @@
         eventsChars: section('=== MÉMOIRE CHRONOLOGIQUE', ['=== SOUVENIRS ASSOCIÉS']),
         memoriesChars: section('=== SOUVENIRS ASSOCIÉS', ['=== ART DE LA CONVERSATION']),
         conversationArtChars: section('=== ART DE LA CONVERSATION', ['=== EXPRESSION ÉMOTIONNELLE']),
+        lifeChars: section('=== ÉTAT RÉEL DE LA JOURNÉE DE PAULINE', ['=== CANAL DE COMMUNICATION', '=== FIL CHRONOLOGIQUE']),
+        expressionChars: section('=== EXPRESSION ÉMOTIONNELLE', []),
       };
     } catch {
       return null;
@@ -7792,6 +7795,7 @@
         paulineLife: state.paulineLife,
         now: new Date(exchangeNowMs),
         voiceMode: Boolean(timeContext.voiceMode),
+        compactVoiceContext: state.settings.compactVoiceContext !== false,
         lifeAlreadySynced: Boolean(timeContext.lifeAlreadySynced),
         _perf: timeContext._perf || null,
       });
@@ -9983,6 +9987,7 @@
               paulineLife: state.paulineLife,
               now: new Date(exchangeNow),
               lifeAlreadySynced: true,
+              compactVoiceContext: state.settings.compactVoiceContext !== false,
             })
           : buildPaulinePrompt(
               'Ton compagnon vient de lancer un appel vocal. Décroche spontanément en commençant par « Allô ? ».',
@@ -10704,6 +10709,9 @@
     if (els.capsuleCompilerToggle) {
       els.capsuleCompilerToggle.checked = state.settings.compactionEnabled !== false;
     }
+    if (els.compactVoiceContextToggle) {
+      els.compactVoiceContextToggle.checked = state.settings.compactVoiceContext !== false;
+    }
     if (state.lastStorageError && state.lastStorageError.isQuota) {
       setBackupStatusHint(
         'Stockage local saturé : exporte une sauvegarde JSON maintenant pour sécuriser tes données.',
@@ -11118,6 +11126,7 @@
       nextSettings.apiKey = els.geminiKeyInput.value.trim();
       nextSettings.model = els.modelSelect.value;
       nextSettings.compactionEnabled = els.capsuleCompilerToggle ? els.capsuleCompilerToggle.checked : true;
+      nextSettings.compactVoiceContext = els.compactVoiceContextToggle ? els.compactVoiceContextToggle.checked : true;
       if (els.piperVoiceSelect) {
         const selectedVoiceId = normalizePiperVoiceId(els.piperVoiceSelect.value);
         if (selectedVoiceId !== prevVoiceId) {
@@ -11320,6 +11329,10 @@
     }
     if (typeof state.settings.compactionEnabled !== 'boolean') {
       state.settings.compactionEnabled = true;
+      changed = true;
+    }
+    if (typeof state.settings.compactVoiceContext !== 'boolean') {
+      state.settings.compactVoiceContext = true;
       changed = true;
     }
     // Migration unique : l'ancien défaut false n'était pas un choix utilisateur

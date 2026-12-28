@@ -4701,7 +4701,7 @@
     return null;
   }
 
-  function formatEventsForPrompt(events, clockInput, recentMessages) {
+  function formatEventsForPrompt(events, clockInput, recentMessages, options = {}) {
     if (!Array.isArray(events) || events.length === 0) {
       return 'Aucun projet, rendez-vous ou événement spécifique enregistré pour le moment.';
     }
@@ -4936,6 +4936,107 @@
         formatStepsBlock(ev)
       );
     };
+
+    if (options && options.compactVoice === true) {
+      const clip = (value, max) => {
+        const clean = String(value || '').replace(/\s+/g, ' ').trim();
+        return clean.length > max ? clean.slice(0, Math.max(0, max - 1)).trimEnd() + '…' : clean;
+      };
+      const queryText = [options.userMessage || '']
+        .concat((Array.isArray(recentMessages) ? recentMessages.slice(-6) : []).map((m) => m && m.text || ''))
+        .join(' ');
+      const queryKeywords = new Set(expandKeywordsWithSynonyms(queryText));
+      for (const token of normalizeText(queryText).split(' ')) {
+        if (/^\d{2,}$/.test(token)) queryKeywords.add(token);
+      }
+      const scoreItem = (item) => {
+        const ev = item.ev || item;
+        const haystack = normalizeText([
+          ev.title,
+          Array.isArray(ev.people) ? ev.people.join(' ') : '',
+          ev.details,
+          ev.lastConfirmedNote,
+          ev.outcome,
+          Array.isArray(ev.steps) ? ev.steps.map((step) => step && step.label || '').join(' ') : '',
+        ].join(' '));
+        let score = 0;
+        for (const keyword of queryKeywords) {
+          if (/^\d{2,}$/.test(keyword) && new RegExp('\\b' + keyword + '\\b').test(haystack)) score += 50;
+          else if (keyword.length >= 3 && haystack.includes(keyword)) score += 10;
+        }
+        const refMs = Number(ev.lastConfirmedAt || ev.updatedAt || ev.createdAt || 0);
+        const ageDays = refMs > 0 ? Math.max(0, (clock.nowMs - refMs) / 86400000) : 999;
+        score += Math.max(0, 12 - ageDays);
+        const targetMs = resolveEventTargetMs(ev);
+        if (targetMs !== null) {
+          const deltaDays = Math.abs(targetMs - clock.nowMs) / 86400000;
+          score += Math.max(0, 14 - deltaDays * 2);
+        }
+        if (ev.status === 'in_progress') score += 40;
+        else if (ev.status === 'partial') score += 34;
+        else if (ev.status === 'planned') score += 18;
+        return score;
+      };
+      const compactLine = (item, fallbackTag) => {
+        const ev = item.ev || item;
+        const tag = item.tag || fallbackTag;
+        const when = [ev.scheduledDate, ev.scheduledTime ? 'à ' + ev.scheduledTime : '', ev.scheduledPeriod ? '(' + ev.scheduledPeriod + ')' : ''].filter(Boolean).join(' ');
+        const people = Array.isArray(ev.people) && ev.people.length ? ' | Avec : ' + clip(ev.people.join(', '), 50) : '';
+        const note = ev.lastConfirmedNote ? ' | Confirmé : ' + clip(ev.lastConfirmedNote, 65) : '';
+        const details = ev.details ? ' | Détails : ' + clip(ev.details, 65) : '';
+        const outcome = ev.outcome ? ' | Bilan : ' + clip(ev.outcome, 65) : '';
+        let steps = '';
+        if (Array.isArray(ev.steps) && ev.steps.length) {
+          const doneCount = ev.steps.filter((step) => step && (step.status === 'done' || step.status === 'skipped')).length;
+          const current = ev.steps.find((step) => step && step.status === 'in_progress');
+          const next = ev.steps.find((step) => step && step.status === 'pending');
+          const parts = ['étapes ' + doneCount + '/' + ev.steps.length + ' faites'];
+          ev.steps.forEach((step, idx) => {
+            if (step && (step.status === 'done' || step.status === 'skipped')) {
+              parts.push((idx + 1) + '. ✓ [CONFIRMÉ FAIT] ' + clip(step.label, 45));
+            }
+          });
+          if (current) parts.push('en cours : ' + clip(current.label, 50));
+          if (next) parts.push('Étape actuelle attendue : « ' + clip(next.label, 50) + ' » (suivante non commencée)');
+          steps = ' | ' + parts.join(' ; ');
+        }
+        return '- [' + clip(tag, 170) + '] ' + clip(ev.title, 85) + (when ? ' — Quand : ' + when : '') + people + note + details + outcome + formatDurationWindowSummary(ev, item) + steps;
+      };
+      const groups = [
+        ['EN COURS / ÉTAPE INTERMÉDIAIRE CONFIRMÉE (ne devance jamais la suite) :', inProgressOrPartial, 6, 'EN COURS'],
+        ['PRÉVUS NON COMMENCÉS :', planned, 6, 'PRÉVU'],
+        ['PRÉVUS, HORAIRE DÉPASSÉ SANS CONFIRMATION (toujours non commencés) :', overdueUnconfirmed, 4, 'NON CONFIRMÉ'],
+        ['INTENTIONS NON DÉCIDÉES :', intentions, 3, 'INTENTION'],
+        ['ANNULÉS / REPORTÉS pertinents ou récents :', cancelledOrPostponed, 2, 'CHANGEMENT'],
+        ['Événements RÉELLEMENT TERMINÉS et confirmés (historique fiable) :', done, 3, 'TERMINÉ'],
+      ];
+      const selected = [];
+      let omitted = 0;
+      const totalCategorized = groups.reduce((sum, group) => sum + group[1].length, 0);
+      for (const [header, items, quota, fallbackTag] of groups) {
+        const ranked = items.slice().sort((a, b) => scoreItem(b) - scoreItem(a));
+        const kept = ranked.slice(0, totalCategorized <= 28 ? ranked.length : quota);
+        omitted += Math.max(0, ranked.length - kept.length);
+        if (kept.length) {
+          selected.push({ header, lines: kept.map((item) => compactLine(item, fallbackTag)) });
+        }
+      }
+      let output = selected.map((group) => group.header + '\n' + group.lines.join('\n')).join('\n');
+      const maxChars = 6500;
+      while (output.length > maxChars && selected.length) {
+        const lastGroup = selected[selected.length - 1];
+        if (lastGroup.lines.length > 1 || selected.length > 1) {
+          lastGroup.lines.pop();
+          omitted += 1;
+          if (!lastGroup.lines.length) selected.pop();
+        } else break;
+        output = selected.map((group) => group.header + '\n' + group.lines.join('\n')).join('\n');
+      }
+      if (output.length > maxChars) output = output.slice(0, maxChars - 1).trimEnd() + '…';
+      return output + (omitted > 0
+        ? '\n(' + omitted + ' autre(s) événement(s) conservé(s) en mémoire locale mais non détaillé(s) dans ce tour vocal ; ne les invente pas.)'
+        : '');
+    }
 
     const blocks = [];
     if (inProgressOrPartial.length > 0) {
@@ -5241,7 +5342,10 @@
             .join('\n');
 
     const isVoiceMode = Boolean(voiceMode);
-    const eventsBlock = formatEventsForPrompt(events, clock, messages);
+    const eventsBlock = formatEventsForPrompt(events, clock, messages, {
+      compactVoice: Boolean(voiceMode && params.compactVoiceContext !== false),
+      userMessage,
+    });
     const weatherBlock = formatWeatherForPrompt(weather, clock.nowMs);
     const lifeHelper = typeof window !== 'undefined' && window.PaulineLife ? window.PaulineLife : null;
     const lifePerfStart = activePerfCollector ? getPerfNowMs() : 0;

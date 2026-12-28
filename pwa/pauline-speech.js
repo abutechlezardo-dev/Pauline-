@@ -1137,9 +1137,9 @@
     const FIRST_SEG_MERGE_MAX_CHARS = 44;
     const FIRST_SEG_CLAUSE_PREFERRED_CHARS = 40;
     const FIRST_SEG_CLAUSE_MAX_CHARS = 44;
-    const SECOND_SEG_MERGE_MAX_CHARS = 80;
-    const SECOND_SEG_CLAUSE_PREFERRED_CHARS = 72;
-    const SECOND_SEG_CLAUSE_MAX_CHARS = 80;
+    const SECOND_SEG_MERGE_MAX_CHARS = 64;
+    const SECOND_SEG_CLAUSE_PREFERRED_CHARS = 58;
+    const SECOND_SEG_CLAUSE_MAX_CHARS = 64;
     const MIN_NATURAL_SPLIT_PREFIX_CHARS = 26;
     const MIN_NATURAL_SPLIT_TAIL_CHARS = 16;
 
@@ -1254,7 +1254,7 @@
           seg0 &&
           seg0.text.length <= FIRST_SEG_SHORT_MAX_CHARS &&
           !seg0.isSplitFragment &&
-          seg0.kind !== 'ellipsis' &&
+          (seg0.kind !== 'ellipsis' || seg0.text.length <= 12) &&
           currentSentenceKind !== 'ellipsis' &&
           seg0.mergedCount < 3
         ) {
@@ -1339,7 +1339,11 @@
           : SHORT_MERGE_MAX_CHARS;
 
       if (prevSeg.text.length > shortMaxChars) return false;
-      if (prevSeg.isSplitFragment || prevSeg.kind === 'ellipsis' || nextKind === 'ellipsis') {
+      if (
+        prevSeg.isSplitFragment ||
+        (prevSeg.kind === 'ellipsis' && prevSeg.text.length > 12) ||
+        nextKind === 'ellipsis'
+      ) {
         return false;
       }
       if (prevSeg.text.length + 1 + nextText.length > mergeMaxChars) {

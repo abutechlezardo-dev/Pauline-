@@ -59,7 +59,7 @@ test('Ouverture courte suivie d\'une phrase longue : segment 0 et segment 1 équ
   assertExactTextPreserved(norm2, segs2, 'short opener + long question');
   assert.ok(segs2.length >= 2);
   assert.ok(segs2[0].text.length <= 44, `seg0 length=${segs2[0].text.length}`);
-  assert.ok(segs2[1].text.length <= 80, `seg1 length=${segs2[1].text.length}`);
+  assert.ok(segs2[1].text.length <= 64, `seg1 length=${segs2[1].text.length}`);
   assert.equal(segs2[segs2.length - 1].kind, 'question');
 });
 
@@ -68,11 +68,10 @@ test('Première phrase naturelle de 30 à 45 caractères : reste autonome comme 
   const norm = normalizeFrenchForSpeech(raw, { emotion: 'neutre' });
   const segs = segmentExpressiveSpeech(norm, 'neutre');
   assertExactTextPreserved(norm, segs, '30-45 char first sentence');
-  assert.equal(segs.length, 2);
   assert.equal(segs[0].text, 'Je viens tout juste de rentrer chez moi.');
   assert.equal(segs[0].kind, 'statement');
-  assert.equal(segs[1].text, "Tu veux qu'on se prépare un bon petit dîner tous les deux ce soir?");
-  assert.equal(segs[1].kind, 'question');
+  assert.ok(segs[1].text.length <= 64, `seg1 length=${segs[1].text.length}`);
+  assert.equal(segs[segs.length - 1].kind, 'question');
 
   const raw2 = "Tu as passé une bonne journée aujourd'hui ? Moi j'ai pensé à toi pendant toute la réunion.";
   const norm2 = normalizeFrenchForSpeech(raw2, { emotion: 'joie' });

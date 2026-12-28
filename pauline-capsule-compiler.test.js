@@ -140,6 +140,6 @@ test('branchement app : activation, interrupteur, script et cache', () => {
   assert.match(app, /scheduleCapsuleCompiler\(\)/);
   assert.match(html, /capsule-compiler-toggle/);
   assert.match(html, /pauline-capsule-compiler\.js/);
-  assert.match(sw, /pauline-pwa-v63/);
+  assert.match(sw, /pauline-pwa-v64/);
   assert.match(sw, /pauline-capsule-compiler\.js/);
 });
