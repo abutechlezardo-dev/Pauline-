@@ -353,7 +353,7 @@
               <div>
                 <span class="field-label">Synthèse vocale de Pauline</span>
                 <p class="field-hint">
-                  Voix française locale Piper (Siwis) ou voix du navigateur en secours.
+                  Voix locales Piper (Siwis) ou Kitten (Amélie), avec voix du navigateur en secours.
                 </p>
               </div>
               <span id="piper-status-pill" class="piper-status-pill">Non téléchargé</span>
@@ -363,7 +363,11 @@
             <select id="voice-engine-select" class="field-input">
               <option value="browser">Voix du navigateur (speechSynthesis)</option>
               <option value="piper" disabled>Piper locale (fr_FR-siwis-medium — à télécharger)</option>
+              <option value="kitten">Kitten locale (Amélie — initialisation à la demande)</option>
             </select>
+            <p class="field-hint" id="kitten-message-hint">
+              Amélie n’est chargée que si tu la choisis. Piper Siwis reste disponible en retour et en secours.
+            </p>
 
             <label class="field-label" for="piper-voice-select">Modèle Piper (test comparatif)</label>
             <select id="piper-voice-select" class="field-input">

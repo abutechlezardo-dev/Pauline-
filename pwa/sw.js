@@ -23,6 +23,7 @@ const APP_SHELL_ASSETS = [
   './pauline-backup.js',
   './app.js',
   './piper-worker.js',
+  './tts-bench-worker.js',
   './manifest.json',
   './assets/pauline.jpg',
   './assets/avatar/base-pauline.webp',

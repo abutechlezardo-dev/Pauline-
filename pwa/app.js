@@ -98,6 +98,8 @@
     },
   };
   const PIPER_WORKER_URL = './piper-worker.js';
+  const KITTEN_WORKER_URL = './tts-bench-worker.js';
+  const KITTEN_LOOKAHEAD_SEGMENTS = 2;
   const ORT_VERSION = '1.20.1';
   const PIPER_STARTUP_WAIT_TIMEOUT_MS = 10000;
 
@@ -254,6 +256,7 @@
     voiceAnalyser: null,
     voiceAnalyserData: null,
     piperAudioActive: false,
+    kittenAudioActive: false,
     editingMemoryId: null,
     deferredPrompt: null,
     recognition: null,
@@ -289,6 +292,17 @@
       activeSpeculative: null,
       activeConsumedSpecRunId: null,
       speculativeOnnxPendingMsgIds: new Map(),
+    },
+    kitten: {
+      status: 'idle', // 'idle' | 'checking' | 'ready' | 'error'
+      message: '',
+      lastError: '',
+      worker: null,
+      workerMsgId: 0,
+      workerPending: new Map(),
+      initPromise: null,
+      workerReady: false,
+      sampleRate: 24000,
     },
     voiceDelayTraces: [],
     voiceDelayTurnSeq: 0,
@@ -387,6 +401,7 @@
     piperProgressFill: document.getElementById('piper-progress-fill'),
     piperProgressText: document.getElementById('piper-progress-text'),
     piperMessageHint: document.getElementById('piper-message-hint'),
+    kittenMessageHint: document.getElementById('kitten-message-hint'),
     piperDownloadBtn: document.getElementById('piper-download-btn'),
     piperTestBtn: document.getElementById('piper-test-btn'),
     piperDeleteBtn: document.getElementById('piper-delete-btn'),
@@ -1635,6 +1650,215 @@
     }
   }
 
+  function updateKittenUI() {
+    const kittenState = state.kitten;
+    if (els.voiceEngineSelect) {
+      const kittenOption = els.voiceEngineSelect.querySelector('option[value="kitten"]');
+      if (kittenOption) {
+        kittenOption.textContent =
+          kittenState.status === 'ready'
+            ? 'Kitten locale (Amélie — prête)'
+            : kittenState.status === 'checking'
+              ? 'Kitten locale (Amélie — chargement…)'
+              : kittenState.status === 'error'
+                ? 'Kitten locale (Amélie — erreur, réessayer)'
+                : 'Kitten locale (Amélie — initialisation à la demande)';
+      }
+    }
+    if (!els.kittenMessageHint) return;
+    if (kittenState.status === 'ready') {
+      els.kittenMessageHint.textContent =
+        'Amélie est chargée localement. Piper Siwis reste disponible en retour et en secours.';
+    } else if (kittenState.status === 'checking') {
+      els.kittenMessageHint.textContent = 'Chargement local d’Amélie en cours…';
+    } else if (kittenState.status === 'error') {
+      els.kittenMessageHint.textContent =
+        'Amélie indisponible : ' +
+        (kittenState.message || 'initialisation impossible.') +
+        ' Piper Siwis ou la voix du navigateur prendra le relais avant le premier son.';
+    } else {
+      els.kittenMessageHint.textContent =
+        'Amélie n’est chargée que si tu la choisis. Piper Siwis reste disponible en retour et en secours.';
+    }
+  }
+
+  function createKittenCancelledError() {
+    const err = new Error('Synthèse Kitten interrompue.');
+    err.cancelled = true;
+    return err;
+  }
+
+  function rejectAllPendingKittenCalls(reasonErr) {
+    state.kitten.workerPending.forEach((entry) => {
+      try {
+        entry.reject(reasonErr);
+      } catch {
+        // Ignore reject errors
+      }
+    });
+    state.kitten.workerPending.clear();
+  }
+
+  function terminateKittenWorker(reasonMessage) {
+    if (state.kitten.worker) {
+      try {
+        state.kitten.worker.terminate();
+      } catch {
+        // Ignore terminate failures
+      }
+      state.kitten.worker = null;
+    }
+    state.kitten.workerReady = false;
+    state.kitten.initPromise = null;
+    rejectAllPendingKittenCalls(new Error(reasonMessage || 'Worker Kitten arrêté.'));
+  }
+
+  function getOrCreateKittenWorker() {
+    if (state.kitten.worker) return state.kitten.worker;
+    if (!isPiperBrowserSupported()) {
+      throw new Error('[Kitten] Web Worker / WebAssembly / OPFS non supporté sur ce navigateur.');
+    }
+    let worker;
+    try {
+      worker = new Worker(KITTEN_WORKER_URL, { type: 'module' });
+    } catch (err) {
+      throw new Error('[Kitten] ' + ((err && err.message) || String(err)));
+    }
+    worker.onmessage = (event) => {
+      const msg = event.data || {};
+      const entry = state.kitten.workerPending.get(msg.id);
+      if (!entry) return;
+      state.kitten.workerPending.delete(msg.id);
+      if (msg.ok) {
+        entry.resolve(msg.result);
+      } else {
+        entry.reject(new Error(msg.error || 'Erreur inconnue dans le Worker Kitten.'));
+      }
+    };
+    worker.onerror = (event) => {
+      const detail = (event && event.message) || 'Erreur fatale dans le Web Worker Kitten.';
+      state.kitten.status = 'error';
+      state.kitten.message = detail;
+      state.kitten.lastError = detail;
+      terminateKittenWorker('[Kitten] ' + detail);
+      updateKittenUI();
+    };
+    worker.onmessageerror = () => {
+      const detail = 'Message invalide reçu du Worker Kitten.';
+      state.kitten.status = 'error';
+      state.kitten.message = detail;
+      state.kitten.lastError = detail;
+      terminateKittenWorker('[Kitten] ' + detail);
+      updateKittenUI();
+    };
+    state.kitten.worker = worker;
+    return worker;
+  }
+
+  function callKittenWorker(type, payload = {}, options = {}) {
+    const worker = getOrCreateKittenWorker();
+    const msgId = (state.kitten.workerMsgId += 1);
+    const runId = options.runId !== undefined ? options.runId : null;
+    const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 0;
+    return new Promise((resolve, reject) => {
+      if (runId !== null && runId !== state.speechRunId) {
+        reject(createKittenCancelledError());
+        return;
+      }
+      let timerId = null;
+      const wrappedResolve = (res) => {
+        if (timerId !== null) clearTimeout(timerId);
+        resolve(res);
+      };
+      const wrappedReject = (err) => {
+        if (timerId !== null) clearTimeout(timerId);
+        reject(err);
+      };
+      state.kitten.workerPending.set(msgId, {
+        resolve: wrappedResolve,
+        reject: wrappedReject,
+        runId,
+      });
+      if (timeoutMs > 0) {
+        timerId = setTimeout(() => {
+          if (state.kitten.workerPending.delete(msgId)) {
+            wrappedReject(new Error('[Kitten] Délai Worker dépassé.'));
+          }
+        }, timeoutMs);
+      }
+      try {
+        worker.postMessage({ id: msgId, type, payload });
+      } catch (postErr) {
+        if (timerId !== null) clearTimeout(timerId);
+        state.kitten.workerPending.delete(msgId);
+        reject(new Error('[Kitten] ' + ((postErr && postErr.message) || String(postErr))));
+      }
+    });
+  }
+
+  function cancelKittenWorkerRun(cancelledRunId) {
+    if (cancelledRunId === undefined || cancelledRunId === null) return;
+    const cancelErr = createKittenCancelledError();
+    state.kitten.workerPending.forEach((entry, msgId) => {
+      if (entry.runId === cancelledRunId) {
+        state.kitten.workerPending.delete(msgId);
+        try {
+          entry.reject(cancelErr);
+        } catch {
+          // Ignore reject failures
+        }
+      }
+    });
+    // Le worker Kitten partagé avec la page test n’expose pas d’annulation
+    // coopérative : le résultat tardif est simplement ignoré côté Pauline.
+  }
+
+  async function ensureKittenWorkerReady() {
+    if (state.kitten.status === 'ready' && state.kitten.worker && state.kitten.workerReady) {
+      return { ready: true, sampleRate: state.kitten.sampleRate };
+    }
+    if (state.kitten.initPromise) return state.kitten.initPromise;
+
+    state.kitten.status = 'checking';
+    state.kitten.message = '';
+    updateKittenUI();
+
+    const promise = (async () => {
+      try {
+        const res = await callKittenWorker('init', {}, { timeoutMs: 30000 });
+        if (!res || !res.inferenceReady) {
+          const blockers =
+            res && Array.isArray(res.blockers) && res.blockers.length > 0
+              ? res.blockers.join(' ')
+              : 'fichiers Kitten absents ou non validés dans OPFS.';
+          throw new Error(blockers);
+        }
+        state.kitten.status = 'ready';
+        state.kitten.workerReady = true;
+        state.kitten.sampleRate = Number(res.sampleRate) > 0 ? Number(res.sampleRate) : 24000;
+        state.kitten.message = '';
+        state.kitten.lastError = '';
+        updateKittenUI();
+        return { ready: true, sampleRate: state.kitten.sampleRate, loadMs: res.loadMs };
+      } catch (err) {
+        const msg = (err && (err.message || String(err))) || 'Initialisation Kitten impossible.';
+        state.kitten.status = 'error';
+        state.kitten.workerReady = false;
+        state.kitten.message = msg;
+        state.kitten.lastError = msg;
+        updateKittenUI();
+        throw err instanceof Error ? err : new Error(msg);
+      } finally {
+        if (state.kitten.initPromise === promise) {
+          state.kitten.initPromise = null;
+        }
+      }
+    })();
+
+    state.kitten.initPromise = promise;
+    return promise;
+  }
+
   async function ensurePiperWorkerReady(options = {}) {
     const forceReload = Boolean(options.forceReload);
     const verifyInference = Boolean(options.verifyInference);
@@ -1892,7 +2116,10 @@
     const targetEngineValue =
       piperState.status !== 'ready' && state.settings.voiceEngine === 'piper'
         ? 'browser'
-        : state.settings.voiceEngine || 'browser';
+        : ['browser', 'piper', 'kitten'].includes(state.settings.voiceEngine)
+          ? state.settings.voiceEngine
+          : 'browser';
+    updateKittenUI();
     if (els.voiceEngineSelect.value !== targetEngineValue) {
       els.voiceEngineSelect.value = targetEngineValue;
     }
@@ -2095,7 +2322,11 @@
         }
         // Automatically restore Piper as priority engine when OPFS model is present & functional,
         // unless the user explicitly selected browser synthesis in Settings.
-        if (state.settings.voiceEngine !== 'piper' && !state.settings.browserVoiceExplicit) {
+        if (
+          state.settings.voiceEngine !== 'piper' &&
+          state.settings.voiceEngine !== 'kitten' &&
+          !state.settings.browserVoiceExplicit
+        ) {
           state.settings.voiceEngine = 'piper';
           settingsChanged = true;
         }
@@ -2240,8 +2471,10 @@
       state.piper.lastError = '';
       state.piper.message = '';
       state.settings.piperReadyHint = true;
-      state.settings.voiceEngine = 'piper';
-      state.settings.browserVoiceExplicit = false;
+      if (state.settings.voiceEngine !== 'kitten') {
+        state.settings.voiceEngine = 'piper';
+        state.settings.browserVoiceExplicit = false;
+      }
       state.settings.piperNeedsVerification = false;
       saveJson(STORAGE_KEYS.settings, state.settings);
       void ensurePersistentStorageForPiper();
@@ -2308,8 +2541,10 @@
     state.piper.lastError = '';
     state.piper.verified = false;
     state.settings.piperReadyHint = false;
-    state.settings.voiceEngine = 'browser';
-    state.settings.browserVoiceExplicit = false;
+    if (state.settings.voiceEngine !== 'kitten') {
+      state.settings.voiceEngine = 'browser';
+      state.settings.browserVoiceExplicit = false;
+    }
     state.settings.piperNeedsVerification = false;
     saveJson(STORAGE_KEYS.settings, state.settings);
     updatePiperUI();
@@ -2435,7 +2670,7 @@
   }
 
   function getVoiceAudioEnergyLevel() {
-    if (!state.isSpeaking || !state.piperAudioActive) return 0;
+    if (!state.isSpeaking || (!state.piperAudioActive && !state.kittenAudioActive)) return 0;
     const analyser = state.voiceAnalyser;
     const data = state.voiceAnalyserData;
     if (!analyser || !data || typeof analyser.getByteTimeDomainData !== 'function') {
@@ -2482,7 +2717,7 @@
   }
 
   function getVoiceVisemeState() {
-    if (!state.isSpeaking || !state.piperAudioActive || !state.audioCtx) {
+    if (!state.isSpeaking || (!state.piperAudioActive && !state.kittenAudioActive) || !state.audioCtx) {
       return { active: false, viseme: 'rest', layerId: 'mouth-closed', phoneme: '', source: 'none' };
     }
     const queue = state.voiceVisemeQueue;
@@ -2902,8 +3137,10 @@
     const cancelledRunId = state.speechRunId;
     state.speechRunId += 1;
     state.piperAudioActive = false;
+    state.kittenAudioActive = false;
     clearVoiceVisemeQueue();
     cancelPiperWorkerRun(cancelledRunId);
+    cancelKittenWorkerRun(cancelledRunId);
     if (typeof state.activePauseCancel === 'function') {
       const cancelPause = state.activePauseCancel;
       state.activePauseCancel = null;
@@ -3915,7 +4152,11 @@
       status: 'in_progress', // 'in_progress' | 'completed' | 'interrupted' | 'incomplete'
       interruptedStage: null,
       incompleteReason: null,
-      voiceEngine: wantsPiperAsPreferredEngine() ? 'piper' : 'browser',
+      voiceEngine: wantsKittenAsPreferredEngine()
+        ? 'kitten'
+        : wantsPiperAsPreferredEngine()
+          ? 'piper'
+          : 'browser',
       model:
         !state.settings.model || OBSOLETE_MODELS.has(state.settings.model)
           ? 'gemini-3.5-flash-lite'
@@ -6358,10 +6599,230 @@
     return v ? String(v) : '';
   }
 
+  function wantsKittenAsPreferredEngine(options = {}) {
+    if (options.forceEngine === 'kitten') return true;
+    if (options.forceEngine === 'piper' || options.forceEngine === 'browser') return false;
+    return state.settings.voiceEngine === 'kitten';
+  }
+
+  async function speakWithKitten(cleanText, runId, options = {}) {
+    const voiceTrace =
+      options && options.voiceTrace && options.voiceTrace.speechRunId === runId
+        ? options.voiceTrace
+        : null;
+    const speechSpeed = getActivePiperSpeechSpeed();
+    const segments =
+      window.PaulineSpeech && typeof window.PaulineSpeech.segmentExpressiveSpeech === 'function'
+        ? window.PaulineSpeech.segmentExpressiveSpeech(cleanText, options.emotion, { speechSpeed })
+        : splitTextIntoSpeechChunks(cleanText).map((t) => ({
+            text: t,
+            kind: 'statement',
+            audioProfile: null,
+            pauseAfterMs: 140,
+          }));
+
+    let playedAnyChunk = false;
+    let audioQueue = null;
+
+    const fallbackBeforeFirstSound = async (err) => {
+      const errMsg = (err && (err.message || String(err))) || 'Erreur Kitten inconnue.';
+      console.error('Erreur Kitten WASM :', err);
+      state.kitten.status = 'error';
+      state.kitten.workerReady = false;
+      state.kitten.message = errMsg;
+      state.kitten.lastError = errMsg;
+      updateKittenUI();
+      if (runId !== state.speechRunId) return;
+      if (!options.isTest) {
+        showError(
+          'Voix Amélie indisponible (' +
+            errMsg +
+            '). ' +
+            (state.piper.status === 'ready'
+              ? 'Piper Siwis utilisée.'
+              : 'Voix navigateur utilisée.')
+        );
+      }
+      if (state.piper.status === 'ready') {
+        if (voiceTrace) {
+          voiceTrace.voiceEngine = 'piper';
+          voiceTrace.piper.unavailableReason = 'repli Piper après erreur Kitten avant premier son';
+        }
+        await speakWithPiper(cleanText, runId, options);
+      } else {
+        if (voiceTrace) {
+          voiceTrace.voiceEngine = 'browser';
+          voiceTrace.piper.unavailableReason = 'repli navigateur après erreur Kitten avant premier son';
+        }
+        await speakWithBrowserSynthesis(cleanText, runId, options);
+        if (voiceTrace) {
+          finalizeVoiceTurnTrace(
+            voiceTrace,
+            runId === state.speechRunId ? 'completed' : 'interrupted',
+            runId === state.speechRunId ? null : 'browser_speech'
+          );
+        }
+      }
+    };
+
+    if (segments.length === 0) {
+      if (voiceTrace) finalizeVoiceTurnTrace(voiceTrace, 'incomplete', 'no_segments');
+      return;
+    }
+
+    state.isSpeaking = true;
+    updateStatusLine();
+    updateKittenUI();
+
+    try {
+      await ensureKittenWorkerReady();
+      if (runId !== state.speechRunId) return;
+
+      const audioCtx = ensureAudioContextInstance();
+      if (!audioCtx || typeof audioCtx.createBuffer !== 'function') {
+        throw new Error('[Kitten] Web Audio indisponible sur ce navigateur.');
+      }
+      audioQueue = createPiperAudioQueue(audioCtx, runId);
+      state.activeStopAudio = () => {
+        if (state.activeStopAudio) state.activeStopAudio = null;
+        audioQueue.stopAll();
+      };
+      state.kittenAudioActive = true;
+
+      if (voiceTrace) {
+        voiceTrace.voiceEngine = 'kitten';
+        voiceTrace.milestones.t5aPerfMs = getHighResNowMs();
+        voiceTrace.milestones.t6aPerfMs = voiceTrace.milestones.t5aPerfMs;
+      }
+
+      const synthPromises = new Array(segments.length).fill(null);
+      let nextToEnqueue = 0;
+      const pumpSynthesisQueue = (baseIdx) => {
+        const targetLimit = Math.min(segments.length, baseIdx + KITTEN_LOOKAHEAD_SEGMENTS);
+        while (nextToEnqueue < targetLimit && runId === state.speechRunId) {
+          const idx = nextToEnqueue;
+          nextToEnqueue += 1;
+          synthPromises[idx] = callKittenWorker(
+            'synthesizeText',
+            { text: segments[idx].text, speed: speechSpeed },
+            { runId }
+          );
+          // Évite un rejet non géré si l’interruption survient avant l’attente du segment.
+          synthPromises[idx].catch(() => undefined);
+        }
+      };
+
+      pumpSynthesisQueue(0);
+      for (let idx = 0; idx < segments.length; idx += 1) {
+        pumpSynthesisQueue(idx);
+        const res = await synthPromises[idx];
+        if (runId !== state.speechRunId) return;
+        if (!res || !res.samplesBuffer) {
+          throw new Error('[Kitten] Réponse audio vide du Worker.');
+        }
+        const samples = new Float32Array(res.samplesBuffer);
+        if (samples.length === 0) {
+          throw new Error('[Kitten] Échantillons audio vides.');
+        }
+        const sampleRate = Number(res.sampleRate) > 0 ? Number(res.sampleRate) : 24000;
+        const phonemes =
+          res && Array.isArray(res.details)
+            ? res.details.flatMap((detail) =>
+                detail && typeof detail.phonemes === 'string'
+                  ? Array.from(detail.phonemes)
+                  : []
+              )
+            : [];
+
+        if (idx === 0 && voiceTrace && voiceTrace.milestones.t6bPerfMs === null) {
+          voiceTrace.milestones.t6bPerfMs = getHighResNowMs();
+        }
+
+        audioQueue.scheduleChunk(
+          samples,
+          sampleRate,
+          segments[idx].audioProfile || null,
+          Number(segments[idx].pauseAfterMs) || 0,
+          null,
+          (schedInfo) => {
+            playedAnyChunk = true;
+            if (phonemes.length > 0) {
+              try {
+                scheduleVoiceVisemeChunk(
+                  runId,
+                  phonemes,
+                  schedInfo.startAtCtx,
+                  schedInfo.endAtCtx
+                );
+              } catch {
+                // Les visèmes ne doivent jamais bloquer l’audio Kitten.
+              }
+            }
+            if (idx === 0 && voiceTrace && voiceTrace.milestones.t7PerfMs === null) {
+              voiceTrace.milestones.t7PerfMs = Number(schedInfo.scheduledPerfMs);
+              voiceTrace.milestones.t8PerfMs = voiceTrace.milestones.t7PerfMs + 35;
+            }
+          }
+        );
+        pumpSynthesisQueue(idx + 1);
+      }
+
+      await audioQueue.waitAllDone();
+      if (runId !== state.speechRunId) {
+        if (voiceTrace) finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'audio_playback');
+        return;
+      }
+      state.kittenAudioActive = false;
+      clearVoiceVisemeQueue(runId);
+      if (state.activeStopAudio) state.activeStopAudio = null;
+      state.isSpeaking = false;
+      updateStatusLine();
+      updateKittenUI();
+      if (voiceTrace) {
+        finalizeVoiceTurnTrace(
+          voiceTrace,
+          voiceTrace.milestones.t7PerfMs !== null ? 'completed' : 'incomplete',
+          voiceTrace.milestones.t7PerfMs !== null ? null : 'no_audio_scheduled'
+        );
+      }
+    } catch (err) {
+      if (audioQueue) audioQueue.stopAll();
+      if (audioQueue && state.activeStopAudio) state.activeStopAudio = null;
+      state.kittenAudioActive = false;
+      clearVoiceVisemeQueue(runId);
+      if ((err && err.cancelled) || runId !== state.speechRunId) {
+        if (voiceTrace) finalizeVoiceTurnTrace(voiceTrace, 'interrupted', 'kitten_synthesis');
+        if (runId === state.speechRunId) {
+          state.isSpeaking = false;
+          updateStatusLine();
+          updateKittenUI();
+        }
+        return;
+      }
+      if (!playedAnyChunk) {
+        await fallbackBeforeFirstSound(err);
+        return;
+      }
+      // Après le premier chunk planifié, on ne répète pas toute la réponse
+      // avec un autre moteur : on s’arrête proprement sur l’erreur.
+      const errMsg = (err && (err.message || String(err))) || 'Erreur Kitten inconnue.';
+      console.error('Erreur Kitten WASM après début de lecture :', err);
+      state.kitten.status = 'error';
+      state.kitten.workerReady = false;
+      state.kitten.message = errMsg;
+      state.kitten.lastError = errMsg;
+      state.isSpeaking = false;
+      updateStatusLine();
+      updateKittenUI();
+      if (voiceTrace) finalizeVoiceTurnTrace(voiceTrace, 'incomplete', 'kitten_error_mid_playback');
+    }
+  }
+
   function wantsPiperAsPreferredEngine(options = {}) {
-    if (options.forceEngine === 'browser') return false;
+    if (options.forceEngine === 'browser' || options.forceEngine === 'kitten') return false;
     if (options.forceEngine === 'piper') return true;
     if (state.settings.voiceEngine === 'piper') return true;
+    if (state.settings.voiceEngine === 'kitten') return false;
     return Boolean(state.settings.piperReadyHint && !state.settings.browserVoiceExplicit);
   }
 
@@ -6426,7 +6887,16 @@
       throw createTurnAbortError();
     }
 
-    if (wantsPiperAsPreferredEngine(options) && isPiperBrowserSupported()) {
+    if (wantsKittenAsPreferredEngine(options)) {
+      try {
+        await ensureKittenWorkerReady();
+      } catch {
+        // speakText appliquera le repli Piper/navigateur avant le premier son.
+      }
+      if (signal && signal.aborted) {
+        throw createTurnAbortError();
+      }
+    } else if (wantsPiperAsPreferredEngine(options) && isPiperBrowserSupported()) {
       if (state.piper.status === 'ready' && state.piper.worker && state.piper.workerReady) {
         try {
           const pingRes = await callPiperWorker('ping', {}, { timeoutMs: 2500 });
@@ -6467,7 +6937,12 @@
 
     return {
       ready: true,
-      engine: wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready' ? 'piper' : 'browser',
+      engine:
+        wantsKittenAsPreferredEngine(options) && state.kitten.status === 'ready'
+          ? 'kitten'
+          : wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready'
+            ? 'piper'
+            : 'browser',
     };
   }
 
@@ -6525,7 +7000,10 @@
       }
     }
 
-    if (wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready') {
+    if (wantsKittenAsPreferredEngine(options)) {
+      invalidateSpeculativePiper('kitten_engine_selected');
+      await speakWithKitten(clean, runId, options);
+    } else if (wantsPiperAsPreferredEngine(options) && state.piper.status === 'ready') {
       await speakWithPiper(clean, runId, options);
     } else {
       invalidateSpeculativePiper('browser_engine_fallback');
@@ -10237,7 +10715,10 @@
 
     els.voiceEngineSelect.addEventListener('change', () => {
       const chosen = els.voiceEngineSelect.value;
-      if (chosen === 'piper' && state.piper.status === 'ready') {
+      if (chosen === 'kitten') {
+        state.settings.voiceEngine = 'kitten';
+        state.settings.browserVoiceExplicit = false;
+      } else if (chosen === 'piper' && state.piper.status === 'ready') {
         state.settings.voiceEngine = 'piper';
         state.settings.browserVoiceExplicit = false;
       } else {
@@ -10249,6 +10730,10 @@
       }
       saveJson(STORAGE_KEYS.settings, state.settings);
       stopSpeaking();
+      if (state.settings.voiceEngine === 'kitten') {
+        void ensureKittenWorkerReady().catch(() => undefined);
+      }
+      updateKittenUI();
     });
 
     if (els.piperVoiceSelect) {
@@ -10290,6 +10775,7 @@
 
     const resolveSettingsTestEngine = () => {
       const selectValue = els.voiceEngineSelect.value;
+      if (selectValue === 'kitten') return 'kitten';
       return state.piper.status === 'ready'
         ? selectValue === 'piper'
           ? 'piper'
@@ -10315,7 +10801,11 @@
           }
         }
         const forceEngine =
-          state.piper.status === 'ready' ? 'piper' : resolveSettingsTestEngine();
+          els.voiceEngineSelect.value === 'kitten'
+            ? 'kitten'
+            : state.piper.status === 'ready'
+              ? 'piper'
+              : resolveSettingsTestEngine();
         speakText(
           "Bonjour ! Avec ce réglage, tu peux écouter facilement ma vitesse de parole.",
           {
@@ -10546,7 +11036,10 @@
       if (els.piperSpeedRange) {
         nextSettings.piperSpeechSpeed = normalizePiperSpeechSpeed(els.piperSpeedRange.value);
       }
-      if (state.piper.status === 'ready') {
+      if (els.voiceEngineSelect.value === 'kitten') {
+        nextSettings.voiceEngine = 'kitten';
+        nextSettings.browserVoiceExplicit = false;
+      } else if (state.piper.status === 'ready') {
         if (els.voiceEngineSelect.value === 'piper') {
           nextSettings.voiceEngine = 'piper';
           nextSettings.browserVoiceExplicit = false;
@@ -10569,6 +11062,9 @@
       state.settings = nextSettings;
       if (state.settings.voiceEngine !== prevEngine || state.settings.piperVoiceId !== prevVoiceId) {
         stopSpeaking();
+      }
+      if (state.settings.voiceEngine === 'kitten' && prevEngine !== 'kitten') {
+        void ensureKittenWorkerReady().catch(() => undefined);
       }
       if (state.settings.piperVoiceId !== prevVoiceId) {
         state.piper.refreshSeq = (state.piper.refreshSeq || 0) + 1;
@@ -10702,7 +11198,11 @@
       state.settings.model = 'gemini-3.5-flash-lite';
       changed = true;
     }
-    if (state.settings.voiceEngine !== 'piper' && state.settings.voiceEngine !== 'browser') {
+    if (
+      state.settings.voiceEngine !== 'piper' &&
+      state.settings.voiceEngine !== 'browser' &&
+      state.settings.voiceEngine !== 'kitten'
+    ) {
       state.settings.voiceEngine = 'browser';
       changed = true;
     }
@@ -10837,7 +11337,8 @@
             stopListening();
           }
         },
-        isAudioAnalyserActive: () => Boolean(state.voiceAnalyser && state.piperAudioActive),
+        isAudioAnalyserActive: () =>
+          Boolean(state.voiceAnalyser && (state.piperAudioActive || state.kittenAudioActive)),
         getVoiceEnergyLevel: () => getVoiceAudioEnergyLevel(),
         getVoiceVisemeState: () => getVoiceVisemeState(),
         getSpeechRecognitionCtor: () => getInstrumentedSpeechRecognitionCtor(),
