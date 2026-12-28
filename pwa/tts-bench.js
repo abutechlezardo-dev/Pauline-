@@ -1842,11 +1842,11 @@ async function handleLoadKitten() {
       els.kittenCompatNote.textContent =
         'ORT 1.20.1 (GatherSliceToSplitFusion désactivé) : SESSION ONNX CHARGÉE' +
         (metaParts.length > 0 ? ' (' + metaParts.join(', ') + ')' : '') +
-        '. Aucune synthèse lancée tant que la parité G2P française (espeak-ng / g2p/ / vocab.json) n’est pas validée.';
+        '. Synthèse Amelie activée dans ce laboratoire isolé ; Piper Siwis reste inchangé et disponible en retour.';
     }
 
     if (!state.kittenInferenceReady && Array.isArray(res.blockers) && res.blockers.length > 0) {
-      setStatus('Kitten ONNX chargé (synthèse bloquée)', 'busy');
+      setStatus('Kitten ONNX chargé (Amelie à préparer)', 'busy');
       showWarn(res.blockers.join(' '));
     } else {
       setStatus('Kitten prêt (' + state.sampleRate + ' Hz)', 'ready');
@@ -1860,7 +1860,7 @@ async function handleLoadKitten() {
       workerMem: res.memory || null,
       notes: state.kittenInferenceReady
         ? 'Session ORT 1.20.1 Opset 21 OK (24 kHz).'
-        : 'Session ONNX chargée ; synthèse bloquée (Phase 2 : phonémiseur / format voix Amelie).',
+        : 'Session ONNX chargée ; extraction de amelie.voice.bin encore nécessaire avant synthèse.',
       details: res,
     });
     logLine('Kitten Pico Amelie vérifié en ' + (res.loadMs || loadMs).toFixed(0) + ' ms.');
@@ -1919,7 +1919,13 @@ async function synthesizeOneSentence(text) {
 
   if (state.activeEngine === 'kitten') {
     const res = await callWorker('synthesizeText', { text });
-    return res;
+    if (!res || !res.samplesBuffer) {
+      throw new Error('Kitten n’a renvoyé aucun échantillon audio.');
+    }
+    return {
+      ...res,
+      floatSamples: new Float32Array(res.samplesBuffer),
+    };
   }
 
   throw new Error('Aucun moteur chargé.');
@@ -1951,6 +1957,7 @@ async function handleSpeakOne() {
       pcmBytes: res.pcmBytes,
       mainMem: readMainJsMemory(),
       notes: 'Échantillonnage ' + res.sampleRate + ' Hz ; RTF = temps_gen / durée_audio.',
+      details: res.details || null,
     });
     if (els.chkPlayAudio && els.chkPlayAudio.checked) {
       await playPcmBuffer(res.floatSamples, res.sampleRate);

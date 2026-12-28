@@ -428,7 +428,7 @@
         </div>
         <p id="kitten-compat-note" class="hint">
           ORT 1.20.1 avec contournement ciblé <code>GatherSliceToSplitFusion</code> (Phase 2E) : prêt pour inspection de session et des noms d’entrées/sorties ONNX.
-          Parité G2P française (<code>espeak-ng</code> / <code>g2p/</code> / <code>vocab.json</code>) et contrat exact du graphe : <strong>NON VÉRIFIÉ</strong> — synthèse française maintenue bloquée.
+          Phonémisation française via le <code>piper_phonemize</code>/eSpeak-NG déjà présent, corrections Kitten v1 et <code>vocab.json</code> : synthèse Amelie activée uniquement dans ce laboratoire isolé. Piper Siwis reste inchangé et disponible en retour.
         </p>
       </section>
 
@@ -496,7 +496,7 @@
           <li><strong>COOP/COEP absents sur GitHub Pages</strong> : <code>performance.measureUserAgentSpecificMemory()</code> est indisponible.</li>
           <li><strong>Mesure RSS/PSS réelle</strong> : brancher le téléphone en USB → <code>chrome://inspect</code> (Memory / Heap Snapshot) ou <code>adb shell dumpsys meminfo com.android.chrome</code>.</li>
           <li><strong>Séparation stricte</strong> : <code>resetSession()</code> ne rétrécit jamais le tas WASM ; seul « Terminer le Worker » détruit effectivement la mémoire linéaire WASM.</li>
-          <li><strong>Kitten Pico Amelie</strong> : aucun modèle n’est téléchargé ici. Placez ultérieurement les fichiers français vérifiés dans OPFS <code>kitten-tts-pico-fr/</code> avant de tester l’inférence Opset 21.</li>
+          <li><strong>Kitten Pico Amelie</strong> : aucun modèle n’est téléchargé ici. Les fichiers français doivent être présents dans OPFS <code>kitten-tts-pico-fr/</code> et <code>amelie.voice.bin</code> doit être extrait avant la synthèse. Recharger Piper Siwis reste possible à tout moment.</li>
           <li><strong>Corpus identique</strong> : les boutons 10 et 30 phrases utilisent exactement les mêmes 30 phrases françaises pour les deux moteurs.</li>
         </ul>
         <div id="bench-log" class="log-box" aria-live="polite">Prêt. En attente d’une action explicite.</div>

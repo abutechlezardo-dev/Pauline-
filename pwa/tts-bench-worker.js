@@ -1,8 +1,9 @@
 /* Worker isolé pour le laboratoire vocal (Kitten TTS 2 Pico int4 / Amelie, 24 kHz).
  * - Aucun téléchargement distant (OPFS local uniquement).
  * - Réutilise onnxruntime-web 1.20.1 déjà présent dans ./vendor/ort/ (mono-thread).
- * - Ne réutilise PAS automatiquement le phonémiseur Piper tant que la compatibilité
- *   avec vocab.json de Kitten Pico n'a pas été vérifiée expérimentalement.
+ * - Réutilise piper_phonemize/eSpeak-NG déjà servi par la PWA pour produire les
+ *   phonèmes français, puis applique les corrections du frontend Kitten v1 et
+ *   vocab.json. Piper et Siwis restent inchangés et disponibles en retour.
  * - Ne modifie ni n'importe aucun fichier applicatif de Pauline.
  */
 
@@ -21,6 +22,12 @@ const KITTEN_VOICE_BIN_NAME = 'amelie.voice.bin';
 const KITTEN_VOICE_ROWS = 510;
 const KITTEN_VOICE_COLS = 256;
 const KITTEN_VOICE_BYTES = KITTEN_VOICE_ROWS * KITTEN_VOICE_COLS * 4;
+const PIPER_WASM_BASE = new URL('./vendor/piper-wasm/', import.meta.url).href;
+const PIPER_PHONEMIZE_ESM_URL = PIPER_WASM_BASE + 'piper_phonemize.mjs';
+const PIPER_PHONEMIZE_WASM = PIPER_WASM_BASE + 'piper_phonemize.wasm';
+const PIPER_PHONEMIZE_DATA = PIPER_WASM_BASE + 'piper_phonemize.data';
+const KITTEN_END_TOKEN = 10;
+const KITTEN_MAX_PHONEMES = 350;
 
 const workerState = {
   startedAtMs: Date.now(),
@@ -29,7 +36,10 @@ const workerState = {
   modelConfig: null,
   vocab: null,
   voiceFormat: null,
+  voicePack: null,
   phonemizerReady: false,
+  phonemizerSlot: null,
+  phonemizerPromise: null,
   storageInfo: null,
 };
 
@@ -364,11 +374,256 @@ async function resetSessionInternal() {
   workerState.modelConfig = null;
   workerState.vocab = null;
   workerState.voiceFormat = null;
+  workerState.voicePack = null;
   workerState.phonemizerReady = false;
   return {
     reset: true,
     memory: readWorkerJsMemory(),
     note: 'Session ONNX libérée ; la mémoire linéaire WASM ne rétrécit qu’à la destruction du Worker (terminate).',
+  };
+}
+
+
+async function loadKittenPhonemizer() {
+  if (workerState.phonemizerSlot) return workerState.phonemizerSlot;
+  if (workerState.phonemizerPromise) return workerState.phonemizerPromise;
+
+  workerState.phonemizerPromise = (async () => {
+    const [imported, wasmBuf, dataBuf] = await Promise.all([
+      import(PIPER_PHONEMIZE_ESM_URL),
+      fetch(PIPER_PHONEMIZE_WASM).then((r) => {
+        if (!r.ok) throw new Error('piper_phonemize.wasm introuvable (' + r.status + ').');
+        return r.arrayBuffer();
+      }),
+      fetch(PIPER_PHONEMIZE_DATA).then((r) => {
+        if (!r.ok) throw new Error('piper_phonemize.data introuvable (' + r.status + ').');
+        return r.arrayBuffer();
+      }),
+    ]);
+    const createPhonemizer = imported.default || imported.createPiperPhonemize;
+    if (typeof createPhonemizer !== 'function') {
+      throw new Error('Fabrique piper_phonemize introuvable dans le module WASM.');
+    }
+    const collector = { lines: [], errors: [] };
+    const instance = await createPhonemizer({
+      noExitRuntime: true,
+      wasmBinary: new Uint8Array(wasmBuf),
+      getPreloadedPackage: (_remoteName, remoteSize) => {
+        if (!remoteSize || dataBuf.byteLength === remoteSize) return dataBuf;
+        return null;
+      },
+      locateFile: (path) => {
+        if (!path) return path;
+        if (path.endsWith('.wasm')) return PIPER_PHONEMIZE_WASM;
+        if (path.endsWith('.data')) return PIPER_PHONEMIZE_DATA;
+        return PIPER_WASM_BASE + path;
+      },
+      print: (line) => {
+        if (typeof line === 'string' && line.trim()) collector.lines.push(line.trim());
+      },
+      printErr: (line) => {
+        if (typeof line === 'string' && line.trim()) collector.errors.push(line.trim());
+      },
+    });
+    workerState.phonemizerSlot = { instance, collector };
+    return workerState.phonemizerSlot;
+  })();
+
+  try {
+    return await workerState.phonemizerPromise;
+  } catch (err) {
+    workerState.phonemizerPromise = null;
+    throw err;
+  }
+}
+
+function normalizeKittenPhonemes(rawPhonemes) {
+  // piper_phonemize/eSpeak-NG donne déjà IPA + accents + ponctuation + espaces.
+  // Le frontend officiel Kitten v1 utilise eSpeak fr-fr, conserve ces éléments,
+  // retire les tirets de liaison/élision et replie l'espace fine française.
+  let ps = Array.isArray(rawPhonemes) ? rawPhonemes.join('') : String(rawPhonemes || '');
+  ps = ps
+    .replace(/\u202f/g, ' ')
+    .replace(/\u00a0/g, ' ')
+    .replace(/-/g, '')
+    .replace(/\u032a/g, '')
+    .replace(/\u0329/g, '')
+    .replace(/\u030d/g, '')
+    .replace(/\u032f/g, '')
+    .replace(/\u026d/g, 'l')
+    .replace(/\u026b/g, 'l')
+    .replace(/\u0275/g, '\u00f8')
+    .replace(/\u03b5/g, '\u025b')
+    .trim();
+  return ps;
+}
+
+async function phonemizeFrenchForKitten(text) {
+  const slot = await loadKittenPhonemizer();
+  slot.collector.lines.length = 0;
+  slot.collector.errors.length = 0;
+  slot.instance.callMain([
+    '-l',
+    'fr',
+    '--input',
+    JSON.stringify([{ text }]),
+    '--espeak_data',
+    '/espeak-ng-data',
+  ]);
+
+  const phonemeArrays = [];
+  for (const line of slot.collector.lines) {
+    if (!line.startsWith('{')) continue;
+    const parsed = JSON.parse(line);
+    if (Array.isArray(parsed.phonemes)) phonemeArrays.push(parsed.phonemes);
+  }
+  if (phonemeArrays.length === 0) {
+    throw new Error(
+      'Phonémisation française vide pour Kitten. ' + slot.collector.errors.join(' | ')
+    );
+  }
+  return phonemeArrays.map(normalizeKittenPhonemes).filter(Boolean).join(' ');
+}
+
+function kittenTokensFromPhonemes(phonemes) {
+  const ids = [0];
+  const dropped = [];
+  for (const ch of phonemes) {
+    if (Object.prototype.hasOwnProperty.call(workerState.vocab, ch)) {
+      ids.push(workerState.vocab[ch]);
+    } else if (ch === '(' || ch === ')') {
+      ids.push(workerState.vocab[',']);
+    } else if (!dropped.includes(ch)) {
+      dropped.push(ch);
+    }
+  }
+  ids.push(KITTEN_END_TOKEN, 0);
+  return { ids, dropped };
+}
+
+function splitKittenText(text) {
+  const clean = String(text || '').trim();
+  if (!clean) return [];
+  const sentences = clean.match(/[^.!?…]+[.!?…]+|[^.!?…]+$/g) || [clean];
+  return sentences.map((x) => x.trim()).filter(Boolean);
+}
+
+function trimKittenWaveform(waveform, durations, keepStart) {
+  const w = Float32Array.from(waveform, (v) => Math.max(-1, Math.min(1, Number(v) || 0)));
+  const dur = Array.from(durations || [], (v) => Number(v) || 0);
+  const total = dur.reduce((a, b) => a + b, 0);
+  const spf = Math.max(1, Math.round(w.length / Math.max(total, 1)));
+  const lead = keepStart ? 0 : Math.max(0, (dur[0] || 1) - 1) * spf;
+  const trail = Math.max(0, (dur[dur.length - 1] || 1) - 1) * spf;
+  let out = w;
+  if (lead + trail + spf < w.length) {
+    out = w.slice(lead, trail ? w.length - trail : w.length);
+  }
+  const fade = Math.min(120, Math.floor(out.length / 8));
+  if (fade > 0) {
+    for (let i = 0; i < fade; i += 1) {
+      const gain = fade === 1 ? 1 : i / (fade - 1);
+      out[i] *= gain;
+      out[out.length - 1 - i] *= gain;
+    }
+  }
+  return out;
+}
+
+async function synthesizeKittenText(text, speed = 1.0) {
+  if (!workerState.ortSession) {
+    throw new Error('[Kitten] Session ONNX non initialisée.');
+  }
+  if (!workerState.voicePack) {
+    throw new Error('[Kitten] amelie.voice.bin absent ou non chargé. Extrayez Amelie puis rechargez Kitten.');
+  }
+  const ort = await ensureOrtConfigured();
+  const chunks = splitKittenText(text);
+  if (chunks.length === 0) throw new Error('[Kitten] Phrase vide.');
+
+  const t0 = performance.now();
+  const outputs = [];
+  const details = [];
+  let phonemizeMs = 0;
+  let inferenceMs = 0;
+
+  for (let i = 0; i < chunks.length; i += 1) {
+    const p0 = performance.now();
+    const phonemes = await phonemizeFrenchForKitten(chunks[i]);
+    phonemizeMs += performance.now() - p0;
+    if (phonemes.length > KITTEN_MAX_PHONEMES) {
+      throw new Error(
+        '[Kitten] Phrase trop longue pour ce test : ' +
+          phonemes.length +
+          ' phonèmes (maximum ' +
+          KITTEN_MAX_PHONEMES +
+          '). Coupez-la en phrases plus courtes.'
+      );
+    }
+    const { ids, dropped } = kittenTokensFromPhonemes(phonemes);
+    const styleRow = Math.min(ids.length - 1, KITTEN_VOICE_ROWS - 1);
+    const style = workerState.voicePack.slice(
+      styleRow * KITTEN_VOICE_COLS,
+      (styleRow + 1) * KITTEN_VOICE_COLS
+    );
+
+    const inputIds = new ort.Tensor('int64', BigInt64Array.from(ids, (v) => BigInt(v)), [1, ids.length]);
+    const styleTensor = new ort.Tensor('float32', style, [1, KITTEN_VOICE_COLS]);
+    const speedTensor = new ort.Tensor('float32', Float32Array.from([Number(speed) || 1]), [1]);
+
+    const i0 = performance.now();
+    let results;
+    try {
+      results = await workerState.ortSession.run({
+        input_ids: inputIds,
+        style: styleTensor,
+        speed: speedTensor,
+      });
+    } finally {
+      inferenceMs += performance.now() - i0;
+    }
+    const waveformTensor = results.waveform || results[workerState.ortSession.outputNames[0]];
+    const durationsTensor = results.durations || results[workerState.ortSession.outputNames[1]];
+    if (!waveformTensor || !waveformTensor.data) {
+      throw new Error('[Kitten] Sortie waveform absente après inférence ONNX.');
+    }
+    const samples = trimKittenWaveform(
+      waveformTensor.data,
+      durationsTensor ? durationsTensor.data : [],
+      i === 0
+    );
+    outputs.push(samples);
+    details.push({ text: chunks[i], phonemes, tokenIds: ids, dropped, styleRow });
+  }
+
+  const sampleRate = Number(workerState.modelConfig?.sample_rate || 24000);
+  const gap = new Float32Array(Math.round(0.15 * sampleRate));
+  const totalSamples =
+    outputs.reduce((sum, x) => sum + x.length, 0) + gap.length * Math.max(0, outputs.length - 1);
+  const joined = new Float32Array(totalSamples);
+  let offset = 0;
+  outputs.forEach((samples, index) => {
+    if (index > 0) {
+      joined.set(gap, offset);
+      offset += gap.length;
+    }
+    joined.set(samples, offset);
+    offset += samples.length;
+  });
+
+  const genMs = performance.now() - t0;
+  const audioMs = (joined.length / sampleRate) * 1000;
+  return {
+    genMs,
+    phonemizeMs,
+    inferenceMs,
+    audioMs,
+    rtf: audioMs > 0 ? genMs / audioMs : 0,
+    pcmBytes: joined.byteLength,
+    sampleRate,
+    samplesBuffer: joined.buffer,
+    details,
+    memory: readWorkerJsMemory(),
   };
 }
 
@@ -433,8 +688,17 @@ async function handleInit() {
   workerState.modelConfig = modelConfig;
   workerState.vocab = vocab;
   workerState.voiceFormat = storage.voiceFound;
-  // Intentionnellement false tant qu'un phonémiseur français vérifié compatible avec vocab.json n'est pas fourni
-  workerState.phonemizerReady = false;
+  workerState.voicePack = null;
+  if (storage.amelieBinStatus && storage.amelieBinStatus.valid) {
+    const voiceFile = await readOpfsFile(KITTEN_VOICE_BIN_NAME);
+    const voiceBuffer = await voiceFile.arrayBuffer();
+    const check = validateAmelieVoiceBin(voiceBuffer);
+    if (!check.ok) throw new Error('[Kitten] ' + check.error);
+    workerState.voicePack = new Float32Array(voiceBuffer);
+  }
+  // Le phonémiseur WASM est chargé paresseusement à la première phrase afin de
+  // ne pas alourdir l'inspection ONNX. Sa recette est celle du frontend Kitten v1.
+  workerState.phonemizerReady = Boolean(workerState.voicePack);
 
   const inputNames = Array.isArray(ortSession.inputNames) ? ortSession.inputNames.slice() : [];
   const outputNames = Array.isArray(ortSession.outputNames) ? ortSession.outputNames.slice() : [];
@@ -456,11 +720,6 @@ async function handleInit() {
       blockers.push('Fichier de voix Amelie (amelie.voice.bin) absent ou non validé.');
     }
   }
-  if (!storage.phonemizerManifestFound) {
-    blockers.push(
-      'Phonémiseur français compatible Kitten non validé : parité IPA entre espeak-ng / ressources g2p/ et vocab.json non démontrée. Synthèse maintenue bloquée.'
-    );
-  }
   if (!contractMatchesCandidates) {
     blockers.push(
       'Contrat d’entrées ONNX inattendu : ' +
@@ -471,7 +730,7 @@ async function handleInit() {
 
   return {
     loaded: true,
-    inferenceReady: false,
+    inferenceReady: blockers.length === 0,
     sampleRate,
     loadMs,
     inputNames,
@@ -556,10 +815,15 @@ self.addEventListener('message', async (event) => {
       }
       if (!workerState.phonemizerReady) {
         throw new Error(
-          '[Kitten phonémiseur non validé] La session ONNX est chargée, mais la synthèse est volontairement bloquée tant que la parité du phonémiseur français (espeak-ng / ressources g2p/ ↔ vocab.json) et la validation du contrat exact du graphe sur le modèle réel ne sont pas établies. Aucune fausse audio n’est générée.'
+          '[Kitten] Amelie n’est pas prête : extrayez amelie.voice.bin, puis rechargez Kitten Pico Amelie.'
         );
       }
-      throw new Error('[Kitten] Synthèse Amelie non activée.');
+      const result = await synthesizeKittenText(
+        data.payload && data.payload.text,
+        data.payload && data.payload.speed
+      );
+      self.postMessage({ id, ok: true, result }, [result.samplesBuffer]);
+      return;
     }
 
     throw new Error('[Kitten Worker] Commande inconnue : ' + String(type));
