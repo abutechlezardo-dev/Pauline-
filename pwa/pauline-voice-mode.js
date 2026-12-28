@@ -212,11 +212,16 @@
           : typeof window !== 'undefined' && window.location
             ? String(window.location.search || '')
             : '';
-      if (!search) return false;
       const params = new URLSearchParams(search);
-      return params.get('video') === '1';
+      const videoParam = params.get('video');
+      if (videoParam === '0') return false;
+      if (videoParam === '1') return true;
+      // L'ancien avatar reste accessible explicitement avec ?avatar=1,
+      // mais les vidéos gagnent si ?video=1 est aussi présent.
+      if (params.get('avatar') === '1') return false;
+      return true;
     } catch {
-      return false;
+      return true;
     }
   }
 

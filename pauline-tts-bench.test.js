@@ -267,10 +267,10 @@ test('7. Préservation stricte (SHA-256) des fichiers protégés et invariants d
 
   // Invariants de sécurité de pwa/sw.js (sans imposer l'ancienne empreinte pré-isolation)
   const swSrc = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v59';"), 'CACHE_NAME doit rester pauline-pwa-v59');
+  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v60';"), 'CACHE_NAME doit rester pauline-pwa-v60');
   assert.ok(swSrc.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swSrc.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
-  assert.ok(swSrc.includes("const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v1';"));
+  assert.ok(swSrc.includes("const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v2';"));
   const appShellBlock = (swSrc.match(/const APP_SHELL_ASSETS = \[[\s\S]*?\];/) || [''])[0];
   const vendorBlock = (swSrc.match(/const VENDOR_ASSETS = \[[\s\S]*?\];/) || [''])[0];
   const pocketBlock = (swSrc.match(/const POCKET_SHELL_ASSETS = \[[\s\S]*?\];/) || [''])[0];
@@ -377,7 +377,7 @@ test('8. Isolation Service Worker : tts-bench.html ne met en cache ni ./index.ht
     return res;
   }
 
-  const appCache = makeCache('pauline-pwa-v59');
+  const appCache = makeCache('pauline-pwa-v60');
   await appCache.put('./index.html', makeRes('PAULINE_INDEX_V59', 200));
   const pocketCache = makeCache('pauline-pocket-proto-v1');
   await pocketCache.put('./pocket-test.html', makeRes('POCKET_HTML', 200));

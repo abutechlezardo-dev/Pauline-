@@ -503,8 +503,8 @@ test('double tampon A/B : transitions immédiates, enchaînement automatique, in
 
 test('Service Worker sw.js : aucune vidéo MP4 préchargée en install, cache dédié et réponses Range 206/416', async () => {
   const swSrc = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v59';"));
-  assert.ok(swSrc.includes("const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v1';"));
+  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v60';"));
+  assert.ok(swSrc.includes("const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v2';"));
   assert.ok(swSrc.includes("'./pauline-emotion-videos.js'"));
   assert.ok(swSrc.includes("'./assets/emotion-videos/manifest.json'"));
   const appShellMatch = swSrc.match(/const APP_SHELL_ASSETS = \[([\s\S]*?)\];/);
@@ -651,7 +651,10 @@ test('pauline-voice-mode.js avec ?video=1 désactive totalement avatar 2D, pilot
   });
 
   assert.equal(vmCtrl.__testHooks.isVideoFeatureEnabled('?video=1'), true);
-  assert.equal(vmCtrl.__testHooks.isVideoFeatureEnabled(''), false);
+  assert.equal(vmCtrl.__testHooks.isVideoFeatureEnabled(''), true);
+  assert.equal(vmCtrl.__testHooks.isVideoFeatureEnabled('?video=0'), false);
+  assert.equal(vmCtrl.__testHooks.isVideoFeatureEnabled('?avatar=1'), false);
+  assert.equal(vmCtrl.__testHooks.isVideoFeatureEnabled('?video=1&avatar=1'), true);
 
   vmCtrl.open();
   const st = vmCtrl.getState();

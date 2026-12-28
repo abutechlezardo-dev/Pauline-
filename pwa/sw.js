@@ -1,7 +1,7 @@
-const CACHE_NAME = 'pauline-pwa-v59';
+const CACHE_NAME = 'pauline-pwa-v60';
 const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';
 const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';
-const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v1';
+const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v2';
 const NAVIGATION_TIMEOUT_MS = 2500;
 const inFlightVideoCaches = new Set();
 
