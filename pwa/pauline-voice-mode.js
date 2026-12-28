@@ -114,10 +114,10 @@
     }
 
     if (words.length >= 8) {
-      return { delayMs: 850, isFinal: true, category: 'final long' };
+      return { delayMs: 750, isFinal: true, category: 'final long' };
     }
 
-    return { delayMs: 1300, isFinal: true, category: 'final standard' };
+    return { delayMs: 1050, isFinal: true, category: 'final standard' };
   }
 
   function computeSilenceDelayMs(transcript, options = {}) {

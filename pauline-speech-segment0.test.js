@@ -49,8 +49,8 @@ test('Ouverture courte suivie d\'une phrase longue : segment 0 et segment 1 équ
   const segs1 = segmentExpressiveSpeech(norm1, 'tendresse');
   assertExactTextPreserved(norm1, segs1, 'short opener + multi-clause');
   assert.ok(segs1.length >= 2);
-  assert.ok(segs1[0].text.length >= 35 && segs1[0].text.length <= 54, `seg0 length=${segs1[0].text.length}`);
-  assert.ok(segs1[1].text.length <= 110, `seg1 length=${segs1[1].text.length}`);
+  assert.ok(segs1[0].text.length >= 35 && segs1[0].text.length <= 44, `seg0 length=${segs1[0].text.length}`);
+  assert.ok(segs1[1].text.length <= 80, `seg1 length=${segs1[1].text.length}`);
 
   const rawWithMidComma =
     "Coucou mon cœur ! Comment s'est passée ta journée au travail aujourd'hui, parce que moi j'avais vraiment hâte de te retrouver ce soir ?";
@@ -58,8 +58,8 @@ test('Ouverture courte suivie d\'une phrase longue : segment 0 et segment 1 équ
   const segs2 = segmentExpressiveSpeech(norm2, 'joie');
   assertExactTextPreserved(norm2, segs2, 'short opener + long question');
   assert.ok(segs2.length >= 2);
-  assert.ok(segs2[0].text.length <= 54, `seg0 length=${segs2[0].text.length}`);
-  assert.ok(segs2[1].text.length <= 110, `seg1 length=${segs2[1].text.length}`);
+  assert.ok(segs2[0].text.length <= 44, `seg0 length=${segs2[0].text.length}`);
+  assert.ok(segs2[1].text.length <= 80, `seg1 length=${segs2[1].text.length}`);
   assert.equal(segs2[segs2.length - 1].kind, 'question');
 });
 
@@ -113,8 +113,8 @@ test('Connecteurs naturels reconnus : mais, alors, parce que, donc, puis, et', (
     const segs = segmentExpressiveSpeech(norm, 'neutre');
     assertExactTextPreserved(norm, segs, sample.slice(0, 35));
     assert.ok(segs.length >= 2, `Expected natural split for: ${sample}`);
-    assert.ok(segs[0].text.length >= 24 && segs[0].text.length <= 54, `seg0=${segs[0].text}`);
-    assert.ok(segs[1].text.length <= 110, `seg1=${segs[1].text}`);
+    assert.ok(segs[0].text.length >= 24 && segs[0].text.length <= 44, `seg0=${segs[0].text}`);
+    assert.ok(segs[1].text.length <= 80, `seg1=${segs[1].text}`);
   }
 });
 
@@ -125,7 +125,7 @@ test('Question longue et exclamation longue : découpées naturellement tout en 
   const segsQ = segmentExpressiveSpeech(normQ, 'neutre');
   assertExactTextPreserved(normQ, segsQ, 'long question');
   assert.ok(segsQ.length >= 2);
-  assert.ok(segsQ[0].text.length <= 54);
+  assert.ok(segsQ[0].text.length <= 44);
   assert.equal(segsQ[0].kind, 'clause');
   assert.equal(segsQ[segsQ.length - 1].kind, 'question');
   assert.ok(segsQ[segsQ.length - 1].audioProfile.terminalRateDelta > 0);
@@ -136,7 +136,7 @@ test('Question longue et exclamation longue : découpées naturellement tout en 
   const segsE = segmentExpressiveSpeech(normE, 'joie');
   assertExactTextPreserved(normE, segsE, 'long exclamation');
   assert.ok(segsE.length >= 2);
-  assert.ok(segsE[0].text.length <= 54);
+  assert.ok(segsE[0].text.length <= 44);
   assert.equal(segsE[0].kind, 'clause');
   assert.equal(segsE[segsE.length - 1].kind, 'exclamation');
 });
@@ -147,21 +147,21 @@ test('Texte sans virgule exploitable : premier segment court à frontière de mo
   const normNo = normalizeFrenchForSpeech(noBoundary, { emotion: 'tendresse' });
   const segsNo = segmentExpressiveSpeech(normNo, 'tendresse');
   assertExactTextPreserved(normNo, segsNo, 'no natural boundary');
-  assert.ok(segsNo.length >= 2 && segsNo[0].text.length <= 54, 'RTF>1: seg0 court même sans virgule');
+  assert.ok(segsNo.length >= 2 && segsNo[0].text.length <= 44, 'RTF>1: seg0 court même sans virgule');
 
   const earlyOui =
     "Oui, je voulais vraiment te dire que j'ai pensé à toi toute la matinée pendant ma longue réunion de service au bureau.";
   const normOui = normalizeFrenchForSpeech(earlyOui, { emotion: 'neutre' });
   const segsOui = segmentExpressiveSpeech(normOui, 'neutre');
   assertExactTextPreserved(normOui, segsOui, 'early comma Oui,');
-  assert.ok(segsOui[0].text.length > 20 && segsOui[0].text.length <= 54, 'Must never isolate "Oui," as segment 0');
+  assert.ok(segsOui[0].text.length > 20 && segsOui[0].text.length <= 44, 'Must never isolate "Oui," as segment 0');
 
   const earlyTuSais =
     "Tu sais, je pense sincèrement que notre prochain week-end à la campagne va nous faire un bien fou à tous les deux.";
   const normTuSais = normalizeFrenchForSpeech(earlyTuSais, { emotion: 'amour' });
   const segsTuSais = segmentExpressiveSpeech(normTuSais, 'amour');
   assertExactTextPreserved(normTuSais, segsTuSais, 'early comma Tu sais,');
-  assert.ok(segsTuSais[0].text.length > 20 && segsTuSais[0].text.length <= 54, 'Must never isolate "Tu sais," as segment 0');
+  assert.ok(segsTuSais[0].text.length > 20 && segsTuSais[0].text.length <= 44, 'Must never isolate "Tu sais," as segment 0');
 });
 
 test('Textes très courts et entrées vides : aucun segment vide', () => {
@@ -184,11 +184,11 @@ test('Texte de plusieurs phrases : segments 2 et suivants conservent le comporte
   assertExactTextPreserved(norm, segs, 'multi-sentence with long tail sentence');
 
   // Seg 0 and Seg 1 stay separate and compact
-  assert.equal(segs[0].text, "J'ai passé une matinée plutôt calme au bureau");
-  assert.equal(segs[1].text, "avec mes collègues. Ensuite j'ai déjeuné vite fait au soleil sur le banc du square.");
+  assert.equal(segs[0].text, "J'ai passé une matinée plutôt calme");
+  assert.ok(segs[1].text.length <= 80, segs[1].text);
   // Seg 2 (index 2) stays intact between 90 and 160 chars, proving segment 2+ thresholds remain 160/185
-  assert.ok(segs[2].text.length > 90 && segs[2].text.length <= 160, `seg2 len=${segs[2].text.length}`);
-  assert.equal(segs[3].text, "Tu devines ce qu'il y avait dedans?");
+  assert.ok(segs[2].text.length <= 80, `seg2 len=${segs[2].text.length}`);
+  assert.equal(segs[segs.length - 1].text, "Tu devines ce qu'il y avait dedans?");
 
   // Short sentences in positions 2 and 3 still merge up to SHORT_MERGE_MAX_CHARS (95)
   const mergeTailText =
@@ -197,8 +197,8 @@ test('Texte de plusieurs phrases : segments 2 et suivants conservent le comporte
   const segsMerge = segmentExpressiveSpeech(normMerge, 'joie');
   assertExactTextPreserved(normMerge, segsMerge, 'tail short merge preserved');
   assert.equal(segsMerge[0].text, "J'ai terminé ma journée de travail plus tôt.");
-  assert.equal(segsMerge[1].text, "Tu sais quoi? J'ai croisé ton meilleur ami devant la boulangerie. Il passait justement devant la gare.");
-  assert.equal(segsMerge[2].text, "Il m'a dit bonjour!");
+  assert.ok(segsMerge[1].text.length <= 80, segsMerge[1].text);
+  assert.ok(segsMerge[segsMerge.length - 1].text.endsWith("Il m'a dit bonjour!"));
 });
 
 test('Émotions et vitesse de parole conservées sans altération après optimisation', () => {

@@ -1134,12 +1134,12 @@
     const AFTER_SHORT_MAX_CHARS = 84;
 
     const FIRST_SEG_SHORT_MAX_CHARS = 26;
-    const FIRST_SEG_MERGE_MAX_CHARS = 54;
-    const FIRST_SEG_CLAUSE_PREFERRED_CHARS = 48;
-    const FIRST_SEG_CLAUSE_MAX_CHARS = 54;
-    const SECOND_SEG_MERGE_MAX_CHARS = 110;
-    const SECOND_SEG_CLAUSE_PREFERRED_CHARS = 100;
-    const SECOND_SEG_CLAUSE_MAX_CHARS = 110;
+    const FIRST_SEG_MERGE_MAX_CHARS = 44;
+    const FIRST_SEG_CLAUSE_PREFERRED_CHARS = 40;
+    const FIRST_SEG_CLAUSE_MAX_CHARS = 44;
+    const SECOND_SEG_MERGE_MAX_CHARS = 80;
+    const SECOND_SEG_CLAUSE_PREFERRED_CHARS = 72;
+    const SECOND_SEG_CLAUSE_MAX_CHARS = 80;
     const MIN_NATURAL_SPLIT_PREFIX_CHARS = 26;
     const MIN_NATURAL_SPLIT_TAIL_CHARS = 16;
 
@@ -1179,6 +1179,17 @@
       return -1;
     };
 
+    const wordBoundaryCut = (text, maxChars, minChars) => {
+      const windowSlice = text.slice(0, maxChars + 1);
+      let cut = windowSlice.lastIndexOf(' ', maxChars);
+      while (cut >= minChars) {
+        const tailWord = windowSlice.slice(0, cut).trim().split(/\s+/).pop().toLowerCase();
+        if (!/^(?:ce|cet|cette|le|la|les|de|des|du|au|aux|un|une|mon|ma|mes|ton|ta|tes|son|sa|ses|notre|votre|leur|leurs)$/.test(tailWord)) break;
+        cut = windowSlice.lastIndexOf(' ', cut - 1);
+      }
+      return cut >= minChars ? cut : -1;
+    };
+
     const takeNextClausePart = (remainingText, defaultMaxChars, slotIndex, currentSentenceKind) => {
       if (slotIndex === 0) {
         if (remainingText.length <= FIRST_SEG_CLAUSE_MAX_CHARS) {
@@ -1207,12 +1218,12 @@
         }
         if (wordCut < 0) {
           let spaceCut = firstWindow.lastIndexOf(' ', FIRST_SEG_CLAUSE_MAX_CHARS);
-          while (spaceCut >= 34) {
+          while (spaceCut >= 30) {
             const tailWord = firstWindow.slice(0, spaceCut).trim().split(/\s+/).pop().toLowerCase();
             if (!/^(?:ce|cet|cette|le|la|les|de|des|du|au|aux|un|une|mon|ma|mes|ton|ta|tes|son|sa|ses|notre|votre|leur|leurs)$/.test(tailWord)) break;
             spaceCut = firstWindow.lastIndexOf(' ', spaceCut - 1);
           }
-          if (spaceCut >= 34) wordCut = spaceCut;
+          if (spaceCut >= 30) wordCut = spaceCut;
         }
         if (wordCut > 0) {
           const part = remainingText.slice(0, wordCut).trim();
@@ -1250,9 +1261,12 @@
           const roomInSeg0 = FIRST_SEG_MERGE_MAX_CHARS - seg0.text.length - 1;
           if (roomInSeg0 >= MIN_NATURAL_SPLIT_PREFIX_CHARS && remainingText.length > roomInSeg0) {
             const openerClauseCut = findNaturalClauseCut(remainingText, roomInSeg0);
-            if (openerClauseCut > 0) {
-              const part = remainingText.slice(0, openerClauseCut).trim();
-              const rest = remainingText.slice(openerClauseCut).trim();
+            const openerCut = openerClauseCut > 0
+              ? openerClauseCut
+              : wordBoundaryCut(remainingText, roomInSeg0, 18);
+            if (openerCut > 0) {
+              const part = remainingText.slice(0, openerCut).trim();
+              const rest = remainingText.slice(openerCut).trim();
               if (part && rest) {
                 return { part, rest, isFinal: false };
               }
@@ -1272,6 +1286,12 @@
           if (part && rest) {
             return { part, rest, isFinal: false };
           }
+        }
+        const seg1WordCut = wordBoundaryCut(remainingText, SECOND_SEG_CLAUSE_MAX_CHARS, 40);
+        if (seg1WordCut > 0) {
+          const part = remainingText.slice(0, seg1WordCut).trim();
+          const rest = remainingText.slice(seg1WordCut).trim();
+          if (part && rest) return { part, rest, isFinal: false };
         }
         if (remainingText.length <= defaultMaxChars) {
           return { part: remainingText, rest: '', isFinal: true };

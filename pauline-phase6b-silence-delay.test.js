@@ -329,13 +329,13 @@ test('1. Règles computeSilenceDelayMs() : final vs provisoire vs incertain', ()
   assert.equal(calc('Tu viens ?', { isFinal: true }), 950);
   assert.equal(calc('Je suis rentré tôt ce soir.', { isFinal: true }), 950);
 
-  // Résultat final >= 8 mots sans ponctuation ni hésitation : 850 ms
-  assert.equal(calc('Je suis vraiment content de rentrer tôt ce soir', { isFinal: true }), 850);
-  assert.equal(calc('Il fait très beau aujourd’hui sur les bords de Loire', { isFinal: true }), 850);
+  // Résultat final >= 8 mots sans ponctuation ni hésitation : 750 ms
+  assert.equal(calc('Je suis vraiment content de rentrer tôt ce soir', { isFinal: true }), 750);
+  assert.equal(calc('Il fait très beau aujourd’hui sur les bords de Loire', { isFinal: true }), 750);
 
-  // Résultat final de 3 à 7 mots sans ponctuation ni hésitation : 1300 ms
-  assert.equal(calc('Je rentre ce soir', { isFinal: true }), 1300);
-  assert.equal(calc('Je suis arrivé à la maison maintenant', { isFinal: true }), 1300); // 7 mots
+  // Résultat final de 3 à 7 mots sans ponctuation ni hésitation : 1050 ms
+  assert.equal(calc('Je rentre ce soir', { isFinal: true }), 1050);
+  assert.equal(calc('Je suis arrivé à la maison maintenant', { isFinal: true }), 1050); // 7 mots
 
   // Résultat final 1 ou 2 mots sans ponctuation : 2050 ms
   assert.equal(calc('Oui', { isFinal: true }), 2050);
@@ -391,7 +391,7 @@ test('2. Phrase courte avec ponctuation terminale (isFinal=true) envoie exacteme
   h.PaulineVoiceMode.close();
 });
 
-test('3. Phrase longue >= 8 mots avec résultat final sans ponctuation ni hésitation envoie à 850 ms', async () => {
+test('3. Phrase longue >= 8 mots avec résultat final sans ponctuation ni hésitation envoie à 750 ms', async () => {
   const h = createPhase6bHarness();
   await h.openAndReachListening();
 
@@ -402,19 +402,19 @@ test('3. Phrase longue >= 8 mots avec résultat final sans ponctuation ni hésit
     makeSpeechResultEvent([{ transcript: 'Je suis rentré du travail plus tôt aujourd’hui', isFinal: true }])
   );
 
-  assert.equal(h.PaulineVoiceMode.getState().lastScheduledSilenceDelayMs, 850);
+  assert.equal(h.PaulineVoiceMode.getState().lastScheduledSilenceDelayMs, 750);
 
-  await h.advanceTime(849);
+  await h.advanceTime(749);
   assert.equal(h.sentTurns.length, 0);
 
   await h.advanceTime(1);
   assert.equal(h.sentTurns.length, 1);
-  assert.equal(h.sentTurns[0].sentAtMs - tResult, 850);
+  assert.equal(h.sentTurns[0].sentAtMs - tResult, 750);
 
   h.PaulineVoiceMode.close();
 });
 
-test('4. Phrase de 3 à 7 mots sans ponctuation ni hésitation (isFinal=true) envoie à 1300 ms', async () => {
+test('4. Phrase de 3 à 7 mots sans ponctuation ni hésitation (isFinal=true) envoie à 1050 ms', async () => {
   const h = createPhase6bHarness();
   await h.openAndReachListening();
 
@@ -423,14 +423,14 @@ test('4. Phrase de 3 à 7 mots sans ponctuation ni hésitation (isFinal=true) en
   rec.onspeechstart();
   rec.onresult(makeSpeechResultEvent([{ transcript: 'Je rentre à la maison', isFinal: true }]));
 
-  assert.equal(h.PaulineVoiceMode.getState().lastScheduledSilenceDelayMs, 1300);
+  assert.equal(h.PaulineVoiceMode.getState().lastScheduledSilenceDelayMs, 1050);
 
-  await h.advanceTime(1299);
+  await h.advanceTime(1049);
   assert.equal(h.sentTurns.length, 0);
 
   await h.advanceTime(1);
   assert.equal(h.sentTurns.length, 1);
-  assert.equal(h.sentTurns[0].sentAtMs - tResult, 1300);
+  assert.equal(h.sentTurns[0].sentAtMs - tResult, 1050);
 
   h.PaulineVoiceMode.close();
 });

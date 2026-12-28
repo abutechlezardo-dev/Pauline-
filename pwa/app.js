@@ -2647,12 +2647,12 @@
       );
     }
     if (clauses.length <= 1) {
-      return clauses.length === 1 && clauses[0].length > 54
-        ? splitOversizedSpeechClause(clauses[0], 54)
+      return clauses.length === 1 && clauses[0].length > 44
+        ? splitOversizedSpeechClause(clauses[0], 44)
         : clauses;
     }
-    if (clauses[0].length > 54) {
-      const firstParts = splitOversizedSpeechClause(clauses[0], 54);
+    if (clauses[0].length > 44) {
+      const firstParts = splitOversizedSpeechClause(clauses[0], 44);
       clauses.splice(0, 1, ...firstParts);
     }
 
@@ -2660,7 +2660,7 @@
     // Keep the first spoken chunk short for fast time-to-first-audio; only merge tiny openers.
     let current = clauses[0];
     let index = 1;
-    if (current.length < 35 && current.length + 1 + clauses[1].length <= 54) {
+    if (current.length < 35 && current.length + 1 + clauses[1].length <= 44) {
       current = current + ' ' + clauses[1];
       index = 2;
     }
@@ -4261,6 +4261,7 @@
         memorySelectionMs: null,
         dateFormattingMs: null,
         prepSyncMs: null,
+        payloadBreakdown: null,
       },
       postGemini: {
         postT4PreparationMs: null,
@@ -4560,6 +4561,7 @@
       `  T2b (début fetch Gemini)  : ${fmtRelativeFromT0(trace, m.t2bPerfMs)} | T2b-T2a = ${fmtMsOrNull(d.t2bMinusT2aMs, 'null')}`,
       `      └─ attentes pré-Gemini: pendingExt=${fmtMsOrNull(pg.pendingExtractionWaitMs, 'null')} (${pg.hadPendingExtraction ? 'active' : 'aucune'}) | météo=${fmtMsOrNull(pg.weatherWaitMs, 'null')} (${pg.weatherMode || 'n/a'}) | prepSync=${fmtMsOrNull(pg.prepSyncMs, 'null')}`,
       `      └─ détail prépa: buildPayload=${fmtMsOrNull(pg.buildPayloadMs, 'null')} | lifeSync=${fmtMsOrNull(pg.lifeSyncMs, 'null')} | memSelect=${fmtMsOrNull(pg.memorySelectionMs, 'null')} | dateFmt=${fmtMsOrNull(pg.dateFormattingMs, 'null')}`,
+      pg.payloadBreakdown ? `      └─ payload car: system=${pg.payloadBreakdown.systemChars} | contents=${pg.payloadBreakdown.contentsChars} | persona=${pg.payloadBreakdown.personaChars} | timeline=${pg.payloadBreakdown.timelineChars} | chronoRules=${pg.payloadBreakdown.chronologyRulesChars} | météo=${pg.payloadBreakdown.weatherChars} | events=${pg.payloadBreakdown.eventsChars} | memories=${pg.payloadBreakdown.memoriesChars} | art=${pg.payloadBreakdown.conversationArtChars}` : null,
       t3Line,
       sseDetailLine,
       sseMetaLine,
@@ -4724,8 +4726,8 @@
     els.voiceDelayDiagBox.textContent = formatVoiceDelayReport();
   }
 
-  const SPECULATIVE_SEG0_MIN_CHARS = 24;
-  const SPECULATIVE_SEG0_MAX_CHARS = 54;
+  const SPECULATIVE_SEG0_MIN_CHARS = 22;
+  const SPECULATIVE_SEG0_MAX_CHARS = 44;
   const SPECULATIVE_MARKDOWN_OR_URL_RE = /[*_`~#\[\]<>]|https?:\/\/|www\./i;
   const SPECULATIVE_EMOJI_RE = /[\p{Extended_Pictographic}\uFE0F\u200D]/u;
   const SPECULATIVE_TRAILING_ABBREV_RE =
@@ -7727,6 +7729,42 @@
       .join('\n');
   }
 
+  // Tailles uniquement (aucun contenu) pour décider d'une éventuelle réduction du prompt.
+  function measurePayloadBreakdown(payload) {
+    try {
+      const sys = String((payload && payload.systemInstruction) || '');
+      const contents = Array.isArray(payload && payload.contents) ? payload.contents : [];
+      const contentsChars = contents.reduce(
+        (sum, turn) => sum + String(turn && turn.parts && turn.parts[0] && turn.parts[0].text || '').length,
+        0
+      );
+      const section = (startMarker, endMarkers) => {
+        const start = sys.indexOf(startMarker);
+        if (start < 0) return 0;
+        let end = sys.length;
+        for (const marker of endMarkers) {
+          const idx = sys.indexOf(marker, start + startMarker.length);
+          if (idx >= 0 && idx < end) end = idx;
+        }
+        return Math.max(0, end - start);
+      };
+      const temporalStart = sys.indexOf('=== CONTEXTE TEMPOREL');
+      return {
+        systemChars: sys.length,
+        contentsChars,
+        personaChars: temporalStart > 0 ? temporalStart : 0,
+        timelineChars: section('=== FIL CHRONOLOGIQUE', ['=== CHRONOLOGIE FINE']),
+        chronologyRulesChars: section('=== CHRONOLOGIE FINE', ['=== MÉTÉO']),
+        weatherChars: section('=== MÉTÉO', ['=== MÉMOIRE CHRONOLOGIQUE']),
+        eventsChars: section('=== MÉMOIRE CHRONOLOGIQUE', ['=== SOUVENIRS ASSOCIÉS']),
+        memoriesChars: section('=== SOUVENIRS ASSOCIÉS', ['=== ART DE LA CONVERSATION']),
+        conversationArtChars: section('=== ART DE LA CONVERSATION', ['=== EXPRESSION ÉMOTIONNELLE']),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   function buildPaulineChatPayload(userMessage, timeContext = {}) {
     const priorMessages = Array.isArray(timeContext.messages)
       ? timeContext.messages
@@ -9729,6 +9767,7 @@
         voiceTrace.preGemini.dateFormattingMs = Number(
           (perfCollector.dateFormattingMs || 0).toFixed(1)
         );
+        voiceTrace.preGemini.payloadBreakdown = measurePayloadBreakdown(chatPayload);
       }
 
       const useVoiceSseStream =
