@@ -326,6 +326,16 @@
           <button type="button" id="btn-load-kitten">
             Charger Kitten Pico Amelie
           </button>
+          <button type="button" id="btn-import-kitten" class="accent">
+            Importer les fichiers Kitten
+          </button>
+          <input
+            type="file"
+            id="input-kitten-files"
+            multiple
+            class="hidden"
+            aria-label="Sélectionner les fichiers Kitten TTS 2 Pico français"
+          />
           <button type="button" id="btn-speak-one" disabled>
             Lire une phrase de test
           </button>
@@ -367,6 +377,50 @@
           </div>
           <p id="bench-progress-text" class="hint">0 / 0</p>
         </div>
+        <div id="kitten-overwrite-box" class="banner banner-warn hidden" role="alertdialog" aria-live="assertive">
+          <p id="kitten-overwrite-text" style="margin: 0 0 8px;"></p>
+          <div class="row-inline" style="margin-top: 0;">
+            <button type="button" id="btn-confirm-overwrite" class="danger">
+              Confirmer le remplacement
+            </button>
+            <button type="button" id="btn-cancel-overwrite">
+              Annuler
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section class="card" id="kitten-import-card">
+        <h2>Importation locale Kitten TTS 2 Pico (<code>OPFS/kitten-tts-pico-fr/</code>)</h2>
+        <p id="kitten-import-summary" class="hint" style="margin-top: 0;">
+          Aucune importation effectuée. Sélectionnez les 4 fichiers (en une ou plusieurs fois) :
+          <code>kitten_tts_2_pico_fr_int4.onnx</code>, <code>config.json</code>, <code>vocab.json</code>, <code>voices_fr.npz</code>.
+          Aucun SHA-256 de référence n’est embarqué : comparez les empreintes calculées avec Hugging Face.
+        </p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Fichier</th>
+                <th>Statut</th>
+                <th>Taille</th>
+                <th>SHA-256 calculé</th>
+                <th>Détails / vérifications</th>
+              </tr>
+            </thead>
+            <tbody id="kitten-import-body">
+              <tr>
+                <td colspan="5" style="color: var(--muted);">
+                  En attente d’importation ou d’inspection OPFS (aucun téléchargement automatique).
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p id="kitten-compat-note" class="hint">
+          Compatibilité ORT 1.20.1 / Opset 21 / <code>DequantizeLinear</code> block_size 128 : NON VÉRIFIÉ tant que la session ONNX n’a pas été testée sur le fichier réel.
+          Synthèse française maintenue bloquée tant que la parité G2P (<code>espeak-ng</code> / <code>vocab.json</code>) n’est pas validée.
+        </p>
       </section>
 
       <section class="card">

@@ -449,3 +449,418 @@ test('8. Isolation Service Worker : tts-bench.html ne met en cache ni ./index.ht
   assert.equal((await appCache.match('./index.html')).bodyText, 'PAULINE_FRESH');
   assert.equal((await pocketCache.match('./pocket-test.html')).bodyText, 'POCKET_NEW');
 });
+
+// --- Utilitaires pour tester l'importateur réel de pwa/tts-bench.js (Phase 2B) ---
+
+function loadBenchImportHelpers(overrides = {}) {
+  const transformed = BENCH_JS.replace(/\bexport\s+(?=(?:const|async\s+function|function)\b)/g, '');
+  const sandbox = {
+    URL,
+    Blob,
+    Response,
+    TextDecoder,
+    TextEncoder,
+    DataView,
+    Uint8Array,
+    ArrayBuffer,
+    Map,
+    Set,
+    Promise,
+    Date,
+    Math,
+    JSON,
+    Number,
+    String,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    setTimeout,
+    clearTimeout,
+    performance: { now: () => 0 },
+    navigator: { storage: null },
+    document: {
+      getElementById: () => null,
+      createElement: () => ({
+        style: {},
+        classList: { add: () => {}, remove: () => {} },
+        appendChild: () => {},
+        setAttribute: () => {},
+        addEventListener: () => {},
+      }),
+    },
+    window: {},
+    crypto: Object.prototype.hasOwnProperty.call(overrides, 'crypto')
+      ? overrides.crypto
+      : globalThis.crypto,
+    DecompressionStream: Object.prototype.hasOwnProperty.call(overrides, 'DecompressionStream')
+      ? overrides.DecompressionStream
+      : globalThis.DecompressionStream,
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  vm.runInNewContext(transformed, sandbox, { filename: 'tts-bench.js' });
+  return {
+    KITTEN_IMPORT_ALLOWED_FILES: sandbox.KITTEN_IMPORT_ALLOWED_FILES,
+    computeSha256Hex: sandbox.computeSha256Hex,
+    parseNpzDirectory: sandbox.parseNpzDirectory,
+    parseNpyHeader: sandbox.parseNpyHeader,
+    inspectVoicesNpz: sandbox.inspectVoicesNpz,
+    validateKittenImportFile: sandbox.validateKittenImportFile,
+    importKittenFilesToOpfs: sandbox.importKittenFilesToOpfs,
+  };
+}
+
+function buildSyntheticNpy(shape = '(1, 256)', descr = '<f4', floatCount = 256) {
+  const dict = `{'descr': '${descr}', 'fortran_order': False, 'shape': ${shape}, }`;
+  let paddedLen = dict.length + 1;
+  while ((10 + paddedLen) % 64 !== 0) paddedLen += 1;
+  const headerStr = dict.padEnd(paddedLen - 1, ' ') + '\n';
+  const headerBytes = Buffer.from(headerStr, 'ascii');
+  const dataBytes = Buffer.alloc(floatCount * 4);
+  dataBytes.writeFloatLE(0.25, 0);
+  const magic = Buffer.from([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 0x01, 0x00]);
+  const lenBuf = Buffer.alloc(2);
+  lenBuf.writeUInt16LE(headerBytes.length, 0);
+  return Buffer.concat([magic, lenBuf, headerBytes, dataBytes]);
+}
+
+function buildSyntheticZip(entries) {
+  const zlib = require('node:zlib');
+  const localChunks = [];
+  const cdChunks = [];
+  let offset = 0;
+
+  for (const e of entries) {
+    const nameBuf = Buffer.from(e.name, 'utf8');
+    const rawBuf = Buffer.isBuffer(e.data) ? e.data : Buffer.from(e.data);
+    const method = e.method === 8 ? 8 : 0;
+    const payload = method === 8 ? zlib.deflateRawSync(rawBuf) : rawBuf;
+
+    const lfh = Buffer.alloc(30);
+    lfh.writeUInt32LE(0x04034b50, 0);
+    lfh.writeUInt16LE(20, 4);
+    lfh.writeUInt16LE(method, 8);
+    lfh.writeUInt32LE(payload.length, 18);
+    lfh.writeUInt32LE(rawBuf.length, 22);
+    lfh.writeUInt16LE(nameBuf.length, 26);
+    localChunks.push(lfh, nameBuf, payload);
+
+    const cd = Buffer.alloc(46);
+    cd.writeUInt32LE(0x02014b50, 0);
+    cd.writeUInt16LE(20, 4);
+    cd.writeUInt16LE(20, 6);
+    cd.writeUInt16LE(method, 10);
+    cd.writeUInt32LE(payload.length, 20);
+    cd.writeUInt32LE(rawBuf.length, 24);
+    cd.writeUInt16LE(nameBuf.length, 28);
+    cd.writeUInt32LE(offset, 42);
+    cdChunks.push(cd, nameBuf);
+
+    offset += lfh.length + nameBuf.length + payload.length;
+  }
+
+  const cdBuf = Buffer.concat(cdChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  return Buffer.concat([...localChunks, cdBuf, eocd]);
+}
+
+function makeFakeFile(name, bufOrStr) {
+  const buf = Buffer.isBuffer(bufOrStr) ? bufOrStr : Buffer.from(bufOrStr, 'utf8');
+  return {
+    name,
+    size: buf.length,
+    async arrayBuffer() {
+      return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+    },
+  };
+}
+
+function createMemoryOpfs() {
+  const dirs = new Map();
+  function getOrCreateDir(name, create) {
+    if (!dirs.has(name)) {
+      if (!create) throw new Error('Directory not found: ' + name);
+      dirs.set(name, new Map());
+    }
+    const files = dirs.get(name);
+    return {
+      async getFileHandle(fname, opts = {}) {
+        if (!files.has(fname)) {
+          if (!opts.create) throw new Error('File not found: ' + fname);
+          files.set(fname, Buffer.alloc(0));
+        }
+        return {
+          async getFile() {
+            const b = files.get(fname);
+            return {
+              size: b.length,
+              async arrayBuffer() {
+                return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+              },
+              async text() {
+                return b.toString('utf8');
+              },
+            };
+          },
+          async createWritable() {
+            const chunks = [];
+            return {
+              async write(data) {
+                chunks.push(Buffer.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data));
+              },
+              async close() {
+                files.set(fname, Buffer.concat(chunks));
+              },
+            };
+          },
+        };
+      },
+      async *values() {
+        for (const [fname, b] of files.entries()) {
+          yield {
+            kind: 'file',
+            name: fname,
+            async getFile() {
+              return { size: b.length };
+            },
+          };
+        }
+      },
+    };
+  }
+  return {
+    dirs,
+    storage: {
+      async getDirectory() {
+        return {
+          async getDirectoryHandle(name, opts = {}) {
+            return getOrCreateDir(name, Boolean(opts.create));
+          },
+        };
+      },
+    },
+  };
+}
+
+test('9. Sélecteur de fichiers Android : pas de filtre accept bloquant, confirmation d’écrasement et zéro téléchargement', () => {
+  assert.match(BENCH_HTML, /id="btn-import-kitten"/);
+  const inputMatch = BENCH_HTML.match(/<input[^>]*id="input-kitten-files"[^>]*>/);
+  assert.ok(inputMatch, 'input #input-kitten-files manquant');
+  assert.match(inputMatch[0], /type="file"/);
+  assert.match(inputMatch[0], /\bmultiple\b/);
+  assert.equal(/\baccept\s*=/.test(inputMatch[0]), false, 'Aucun attribut accept bloquant ne doit être présent pour Android 15');
+  assert.match(BENCH_HTML, /id="kitten-overwrite-box"/);
+  assert.match(BENCH_HTML, /id="btn-confirm-overwrite"/);
+  assert.match(BENCH_HTML, /id="btn-cancel-overwrite"/);
+  assert.match(BENCH_HTML, /NON VÉRIFIÉ/);
+  assert.equal(/https?:\/\/huggingface\.co/i.test(BENCH_JS), false, 'Aucune URL de téléchargement Hugging Face ne doit être codée en dur');
+});
+
+test('10. Calcul SHA-256 réel et repli honnête NON VÉRIFIÉ si Web Crypto est absent', async () => {
+  const api = loadBenchImportHelpers();
+  const payload = Buffer.from('kitten-tts-2-pico-test-payload', 'utf8');
+  const expected = crypto.createHash('sha256').update(payload).digest('hex');
+  const actual = await api.computeSha256Hex(
+    payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
+  );
+  assert.equal(actual.verified, true);
+  assert.equal(actual.sha256, expected);
+
+  const apiNoCrypto = loadBenchImportHelpers({ crypto: null });
+  const fallback = await apiNoCrypto.computeSha256Hex(
+    payload.buffer.slice(payload.byteOffset, payload.byteOffset + payload.byteLength)
+  );
+  assert.equal(fallback.verified, false);
+  assert.equal(fallback.sha256, null);
+  assert.match(fallback.status, /NON VÉRIFIÉ/);
+});
+
+test('11. Validation stricte des noms et contenus (refus des fichiers incorrects)', async () => {
+  const api = loadBenchImportHelpers();
+
+  const badName = await api.validateKittenImportFile(makeFakeFile('evil.exe', Buffer.alloc(500)));
+  assert.equal(badName.ok, false);
+
+  const traversal = await api.validateKittenImportFile(makeFakeFile('../config.json', '{"sample_rate":24000}'));
+  assert.equal(traversal.ok, false);
+
+  const tooSmallOnnx = await api.validateKittenImportFile(makeFakeFile('kitten_tts_2_pico_fr_int4.onnx', Buffer.alloc(1024, 1)));
+  assert.equal(tooSmallOnnx.ok, false);
+
+  const htmlOnnx = await api.validateKittenImportFile(
+    makeFakeFile('kitten_tts_2_pico_fr_int4.onnx', Buffer.from('<!doctype html>'.padEnd(110 * 1024, ' ')))
+  );
+  assert.equal(htmlOnnx.ok, false);
+  assert.match(htmlOnnx.errors.join(' '), /HTML/);
+
+  const jsonOnnx = await api.validateKittenImportFile(
+    makeFakeFile('kitten_tts_2_pico_fr_int4.onnx', Buffer.from('{"error":"not found"}'.padEnd(110 * 1024, ' ')))
+  );
+  assert.equal(jsonOnnx.ok, false);
+
+  const brokenJson = await api.validateKittenImportFile(makeFakeFile('config.json', '{sample_rate: bad json}'));
+  assert.equal(brokenJson.ok, false);
+
+  const emptyVocab = await api.validateKittenImportFile(makeFakeFile('vocab.json', '{}                      '));
+  assert.equal(emptyVocab.ok, false);
+
+  const fakeZip = await api.validateKittenImportFile(makeFakeFile('voices_fr.npz', Buffer.alloc(300, 0x41)));
+  assert.equal(fakeZip.ok, false);
+
+  const zipWithoutAmelie = buildSyntheticZip([
+    { name: 'Lea.npy', data: buildSyntheticNpy(), method: 0 },
+    { name: 'Theo.npy', data: buildSyntheticNpy(), method: 0 },
+  ]);
+  const noAmelie = await api.validateKittenImportFile(makeFakeFile('voices_fr.npz', zipWithoutAmelie));
+  assert.equal(noAmelie.ok, false);
+  assert.match(noAmelie.errors.join(' '), /Amelie introuvable/);
+});
+
+test('12. Détection de la voix Amelie dans voices_fr.npz (stored et deflate-raw) sans synthèse', async () => {
+  const api = loadBenchImportHelpers();
+  const npy = buildSyntheticNpy('(1, 256)', '<f4', 256);
+
+  // Méthode 0 (stored)
+  const storedZip = buildSyntheticZip([
+    { name: 'Lea.npy', data: npy, method: 0 },
+    { name: 'Amelie.npy', data: npy, method: 0 },
+  ]);
+  const resStored = await api.inspectVoicesNpz(storedZip);
+  assert.equal(resStored.ok, true);
+  assert.equal(resStored.amelieFound, true);
+  assert.equal(resStored.npyHeaderVerified, true);
+  assert.equal(resStored.dtype, '<f4');
+  assert.equal(resStored.shape, '(1, 256)');
+
+  // Méthode 8 (deflate-raw)
+  const deflateZip = buildSyntheticZip([
+    { name: 'voices/amelie.npy', data: npy, method: 8 },
+    { name: 'voices/Baptiste.npy', data: npy, method: 8 },
+  ]);
+  const resDeflate = await api.inspectVoicesNpz(deflateZip);
+  assert.equal(resDeflate.ok, true);
+  assert.equal(resDeflate.amelieFound, true);
+  assert.equal(resDeflate.npyHeaderVerified, true);
+  assert.equal(resDeflate.dtype, '<f4');
+
+  // Repli honnête si DecompressionStream indisponible
+  const apiNoDeflate = loadBenchImportHelpers({ DecompressionStream: undefined });
+  const resFallback = await apiNoDeflate.inspectVoicesNpz(deflateZip);
+  assert.equal(resFallback.ok, true);
+  assert.equal(resFallback.amelieFound, true);
+  assert.equal(resFallback.npyHeaderVerified, false);
+  assert.match(resFallback.npyStatus, /NON VÉRIFIÉ/);
+});
+
+test('13. Import OPFS (groupé/successif), fichiers manquants, protection écrasement et métadonnées Worker', async () => {
+  const api = loadBenchImportHelpers();
+  const opfs = createMemoryOpfs();
+  const progressEvents = [];
+
+  const onnxBuf = Buffer.alloc(120 * 1024, 0x08);
+  const configStr = JSON.stringify({
+    type: 'KITTEN2_TINY',
+    sample_rate: 24000,
+    language: 'fr',
+    phonemizer: 'espeak-ng',
+  });
+  const vocabStr = JSON.stringify({ a: 1, b: 2, e: 3, ' ': 4 });
+  const npzBuf = buildSyntheticZip([{ name: 'Amelie.npy', data: buildSyntheticNpy(), method: 0 }]);
+
+  // Import partiel (2/4) -> signale les 2 fichiers manquants
+  const r1 = await api.importKittenFilesToOpfs(
+    [makeFakeFile('config.json', configStr), makeFakeFile('vocab.json', vocabStr)],
+    {
+      storage: opfs.storage,
+      onProgress: (d, t, l) => progressEvents.push({ d, t, l }),
+      confirmOverwrite: async () => false,
+    }
+  );
+  assert.deepEqual(Array.from(r1.written).sort(), ['config.json', 'vocab.json']);
+  assert.deepEqual(Array.from(r1.missingAfterImport).sort(), ['kitten_tts_2_pico_fr_int4.onnx', 'voices_fr.npz']);
+  assert.ok(progressEvents.length >= 3);
+
+  // Import successif des 2 restants -> 4/4 complets
+  const r2 = await api.importKittenFilesToOpfs(
+    [makeFakeFile('kitten_tts_2_pico_fr_int4.onnx', onnxBuf), makeFakeFile('voices_fr.npz', npzBuf)],
+    {
+      storage: opfs.storage,
+      confirmOverwrite: async () => false,
+    }
+  );
+  assert.deepEqual(Array.from(r2.written).sort(), ['kitten_tts_2_pico_fr_int4.onnx', 'voices_fr.npz']);
+  assert.deepEqual(Array.from(r2.missingAfterImport), []);
+
+  // Tentative de remplacement REFUSÉE -> ancien config.json conservé intact
+  const newConfigStr = JSON.stringify({ type: 'REPLACED', sample_rate: 16000 });
+  const rRefused = await api.importKittenFilesToOpfs(
+    [makeFakeFile('config.json', newConfigStr)],
+    {
+      storage: opfs.storage,
+      confirmOverwrite: async (names) => {
+        assert.deepEqual(Array.from(names), ['config.json']);
+        return false;
+      },
+    }
+  );
+  assert.deepEqual(Array.from(rRefused.written), []);
+  assert.deepEqual(Array.from(rRefused.skippedOverwrite), ['config.json']);
+  assert.equal(opfs.dirs.get('kitten-tts-pico-fr').get('config.json').toString('utf8'), configStr);
+
+  // Tentative de remplacement ACCEPTÉE -> mis à jour
+  const rAccepted = await api.importKittenFilesToOpfs(
+    [makeFakeFile('config.json', newConfigStr)],
+    {
+      storage: opfs.storage,
+      confirmOverwrite: async () => true,
+    }
+  );
+  assert.deepEqual(Array.from(rAccepted.written), ['config.json']);
+  assert.equal(opfs.dirs.get('kitten-tts-pico-fr').get('config.json').toString('utf8'), newConfigStr);
+
+  // Restauration du config.json initial pour vérifier l'inspection métadonnées du Worker
+  opfs.dirs.get('kitten-tts-pico-fr').set('config.json', Buffer.from(configStr, 'utf8'));
+  const posted = [];
+  let messageHandler = null;
+  const workerSandbox = {
+    URL,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    RegExp,
+    performance: { now: () => 0 },
+    self: {
+      navigator: { storage: opfs.storage },
+      postMessage: (m) => posted.push(m),
+      addEventListener: (t, fn) => {
+        if (t === 'message') messageHandler = fn;
+      },
+    },
+  };
+  const workerCode = BENCH_WORKER.replace(
+    /import\.meta\.url/g,
+    "'https://abutechlezardo-dev.github.io/Pauline-/tts-bench-worker.js'"
+  );
+  vm.runInNewContext(workerCode, workerSandbox, { filename: 'tts-bench-worker.js' });
+  await messageHandler({ data: { id: 1, type: 'inspectStorage' } });
+  assert.equal(posted[0].ok, true);
+  assert.equal(posted[0].result.storage.dirExists, true);
+  assert.deepEqual(Array.from(posted[0].result.storage.missing), []);
+  assert.equal(posted[0].result.storage.metadata.sampleRate, 24000);
+  assert.equal(posted[0].result.storage.metadata.modelType, 'KITTEN2_TINY');
+  assert.equal(posted[0].result.storage.metadata.tokenCount, 4);
+  assert.equal(posted[0].result.storage.metadata.phonemizerHints.phonemizer, 'espeak-ng');
+});
+

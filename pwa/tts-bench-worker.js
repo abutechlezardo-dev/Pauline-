@@ -119,6 +119,13 @@ async function inspectOpfsKittenFiles() {
     missing.push(KITTEN_EXPECTED_FILES.voiceCandidates.join(' ou '));
   }
   const phonemizerManifestFound = typeof files[KITTEN_EXPECTED_FILES.phonemizerManifest] === 'number';
+  let metadata = null;
+  if (
+    typeof files[KITTEN_EXPECTED_FILES.config] === 'number' ||
+    typeof files[KITTEN_EXPECTED_FILES.vocab] === 'number'
+  ) {
+    metadata = await summarizeKittenMetadataFromDir(dirHandle, files);
+  }
 
   return {
     opfsAvailable: true,
@@ -129,7 +136,64 @@ async function inspectOpfsKittenFiles() {
     missing,
     voiceFound,
     phonemizerManifestFound,
+    metadata,
   };
+}
+
+function summarizeKittenMetadata(modelConfig, vocab) {
+  const summary = {
+    sampleRate: null,
+    modelType: null,
+    tokenCount: null,
+    phonemizerHints: {},
+  };
+  if (modelConfig && typeof modelConfig === 'object' && !Array.isArray(modelConfig)) {
+    const sr = Number(modelConfig.sample_rate || (modelConfig.audio && modelConfig.audio.sample_rate));
+    if (Number.isFinite(sr) && sr > 0) summary.sampleRate = sr;
+    if (typeof modelConfig.type === 'string') summary.modelType = modelConfig.type;
+    const hintKeys = Object.keys(modelConfig).filter((k) =>
+      /phonem|g2p|espeak|lang|frontend|normaliz|text/i.test(k)
+    );
+    for (let i = 0; i < hintKeys.length; i += 1) {
+      const k = hintKeys[i];
+      const v = modelConfig[k];
+      if (v === null || typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        summary.phonemizerHints[k] = v;
+      } else if (Array.isArray(v)) {
+        summary.phonemizerHints[k] = v.slice(0, 12);
+      } else if (typeof v === 'object') {
+        summary.phonemizerHints[k] = Object.keys(v).slice(0, 12);
+      }
+    }
+  }
+  if (vocab && typeof vocab === 'object' && !Array.isArray(vocab)) {
+    summary.tokenCount = Object.keys(vocab).length;
+  }
+  return summary;
+}
+
+async function summarizeKittenMetadataFromDir(dirHandle, files) {
+  let modelConfig = null;
+  let vocab = null;
+  if (typeof files[KITTEN_EXPECTED_FILES.config] === 'number') {
+    try {
+      const fh = await dirHandle.getFileHandle(KITTEN_EXPECTED_FILES.config);
+      const text = await (await fh.getFile()).text();
+      modelConfig = JSON.parse(text);
+    } catch {
+      modelConfig = null;
+    }
+  }
+  if (typeof files[KITTEN_EXPECTED_FILES.vocab] === 'number') {
+    try {
+      const fh = await dirHandle.getFileHandle(KITTEN_EXPECTED_FILES.vocab);
+      const text = await (await fh.getFile()).text();
+      vocab = JSON.parse(text);
+    } catch {
+      vocab = null;
+    }
+  }
+  return summarizeKittenMetadata(modelConfig, vocab);
 }
 
 async function readOpfsFile(fileName) {
@@ -264,6 +328,7 @@ async function handleInit() {
     loadMs,
     inputNames: Array.isArray(ortSession.inputNames) ? ortSession.inputNames.slice() : [],
     outputNames: Array.isArray(ortSession.outputNames) ? ortSession.outputNames.slice() : [],
+    metadata: summarizeKittenMetadata(modelConfig, vocab),
     storage,
     blockers,
     memory: readWorkerJsMemory(),

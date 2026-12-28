@@ -16,6 +16,15 @@ const KNOWN_ASSET_BYTES = {
   piperPhonemizeData: 18 * 1024 * 1024,
 };
 
+// Liste blanche stricte des 4 fichiers Kitten TTS 2 Pico français (aucun SHA-256 de référence inventé)
+export const KITTEN_IMPORT_ALLOWED_FILES = Object.freeze({
+  'kitten_tts_2_pico_fr_int4.onnx': Object.freeze({ kind: 'onnx', minBytes: 100 * 1024 }),
+  'config.json': Object.freeze({ kind: 'config', minBytes: 20 }),
+  'vocab.json': Object.freeze({ kind: 'vocab', minBytes: 20 }),
+  'voices_fr.npz': Object.freeze({ kind: 'npz', minBytes: 100 }),
+});
+const KITTEN_IMPORT_FILENAMES = Object.keys(KITTEN_IMPORT_ALLOWED_FILES);
+
 // Corpus figé de exactement 30 phrases françaises identiques pour les deux moteurs
 export const TEST_CORPUS_30 = [
   // Courtes (1–4)
@@ -79,6 +88,8 @@ const state = {
     kitten: null,
   },
   baselineCaptured: false,
+  kittenImportReport: null,
+  kittenImportEntries: {},
 };
 
 const els = {
@@ -88,6 +99,15 @@ const els = {
   btnBaseline: document.getElementById('btn-measure-baseline'),
   btnLoadPiper: document.getElementById('btn-load-piper'),
   btnLoadKitten: document.getElementById('btn-load-kitten'),
+  btnImportKitten: document.getElementById('btn-import-kitten'),
+  inputKittenFiles: document.getElementById('input-kitten-files'),
+  overwriteBox: document.getElementById('kitten-overwrite-box'),
+  overwriteText: document.getElementById('kitten-overwrite-text'),
+  btnConfirmOverwrite: document.getElementById('btn-confirm-overwrite'),
+  btnCancelOverwrite: document.getElementById('btn-cancel-overwrite'),
+  kittenImportSummary: document.getElementById('kitten-import-summary'),
+  kittenImportBody: document.getElementById('kitten-import-body'),
+  kittenCompatNote: document.getElementById('kitten-compat-note'),
   btnSpeakOne: document.getElementById('btn-speak-one'),
   btnRun10: document.getElementById('btn-run-10'),
   btnRun30: document.getElementById('btn-run-30'),
@@ -269,6 +289,7 @@ function updateButtons() {
   if (els.btnBaseline) els.btnBaseline.disabled = state.busy;
   if (els.btnLoadPiper) els.btnLoadPiper.disabled = state.busy;
   if (els.btnLoadKitten) els.btnLoadKitten.disabled = state.busy;
+  if (els.btnImportKitten) els.btnImportKitten.disabled = state.busy;
   if (els.btnSpeakOne) els.btnSpeakOne.disabled = !canSynth;
   if (els.btnRun10) els.btnRun10.disabled = !canSynth;
   if (els.btnRun30) els.btnRun30.disabled = !canSynth;
@@ -364,6 +385,737 @@ async function inspectOpfsDir(dirName, expectedFilenames) {
     return { available: true, dirName, exists: true, files, totalBytes, missing };
   } catch {
     return { available: true, dirName, exists: false, files: {}, totalBytes: 0, missing: expectedFilenames.slice() };
+  }
+}
+
+function bytesToHex(uint8) {
+  let out = '';
+  for (let i = 0; i < uint8.length; i += 1) {
+    out += uint8[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+export async function computeSha256Hex(arrayBuffer) {
+  const subtle =
+    typeof globalThis !== 'undefined' && globalThis.crypto && globalThis.crypto.subtle
+      ? globalThis.crypto.subtle
+      : null;
+  if (!subtle || typeof subtle.digest !== 'function') {
+    return { verified: false, sha256: null, status: 'NON VÉRIFIÉ (Web Crypto indisponible)' };
+  }
+  const digest = await subtle.digest('SHA-256', arrayBuffer);
+  return { verified: true, sha256: bytesToHex(new Uint8Array(digest)), status: 'CALCULÉ' };
+}
+
+function readU16LE(view, offset) {
+  return view.getUint16(offset, true);
+}
+
+function readU32LE(view, offset) {
+  return view.getUint32(offset, true);
+}
+
+function decodeUtf8(bytes) {
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
+export function parseNpzDirectory(inputBytes) {
+  const bytes = inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes);
+  if (bytes.byteLength < 22) {
+    return { ok: false, error: 'Archive ZIP/NPZ trop courte (< 22 octets).', entries: [] };
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sig = readU32LE(view, 0);
+  if (sig !== 0x04034b50 && sig !== 0x06054b50 && sig !== 0x02014b50) {
+    return { ok: false, error: 'Signature ZIP/NPZ absente (fichier corrompu ou format invalide).', entries: [] };
+  }
+
+  // Recherche de l'en-tête EOCD (End of Central Directory) dans les 65 557 derniers octets
+  const minOffset = Math.max(0, bytes.byteLength - 65557);
+  let eocdOffset = -1;
+  for (let i = bytes.byteLength - 22; i >= minOffset; i -= 1) {
+    if (readU32LE(view, i) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    return { ok: false, error: 'Fin de répertoire central ZIP (EOCD) introuvable.', entries: [] };
+  }
+
+  const totalEntries = readU16LE(view, eocdOffset + 10);
+  const cdSize = readU32LE(view, eocdOffset + 12);
+  const cdOffset = readU32LE(view, eocdOffset + 16);
+  if (cdOffset + cdSize > bytes.byteLength) {
+    return { ok: false, error: 'Répertoire central ZIP tronqué ou incohérent.', entries: [] };
+  }
+
+  const entries = [];
+  let cursor = cdOffset;
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (cursor + 46 > bytes.byteLength || readU32LE(view, cursor) !== 0x02014b50) {
+      return { ok: false, error: 'Entrée de répertoire central ZIP invalide.', entries: [] };
+    }
+    const compressionMethod = readU16LE(view, cursor + 10);
+    const compressedSize = readU32LE(view, cursor + 20);
+    const uncompressedSize = readU32LE(view, cursor + 24);
+    const nameLen = readU16LE(view, cursor + 28);
+    const extraLen = readU16LE(view, cursor + 30);
+    const commentLen = readU16LE(view, cursor + 32);
+    const localHeaderOffset = readU32LE(view, cursor + 42);
+    const nameStart = cursor + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > bytes.byteLength) {
+      return { ok: false, error: 'Nom d’entrée ZIP tronqué.', entries: [] };
+    }
+    const name = decodeUtf8(bytes.subarray(nameStart, nameEnd));
+    entries.push({
+      name,
+      compressionMethod,
+      compressedSize,
+      uncompressedSize,
+      localHeaderOffset,
+    });
+    cursor = nameEnd + extraLen + commentLen;
+  }
+
+  return { ok: true, entries };
+}
+
+export function parseNpyHeader(inputBytes) {
+  const bytes = inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes);
+  if (
+    bytes.byteLength < 10 ||
+    bytes[0] !== 0x93 ||
+    bytes[1] !== 0x4e || // N
+    bytes[2] !== 0x55 || // U
+    bytes[3] !== 0x4d || // M
+    bytes[4] !== 0x50 || // P
+    bytes[5] !== 0x59    // Y
+  ) {
+    return { ok: false, error: 'En-tête magique NumPy (\\x93NUMPY) invalide.' };
+  }
+  const major = bytes[6];
+  const minor = bytes[7];
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let headerLen = 0;
+  let headerStart = 10;
+  if (major === 1) {
+    headerLen = readU16LE(view, 8);
+    headerStart = 10;
+  } else if (major === 2 || major === 3) {
+    if (bytes.byteLength < 12) {
+      return { ok: false, error: 'En-tête NumPy v2/v3 tronqué.' };
+    }
+    headerLen = readU32LE(view, 8);
+    headerStart = 12;
+  } else {
+    return { ok: false, error: 'Version NumPy non prise en charge : ' + major + '.' + minor };
+  }
+  if (headerStart + headerLen > bytes.byteLength) {
+    return { ok: false, error: 'Métadonnées NumPy tronquées.' };
+  }
+  const headerText = decodeUtf8(bytes.subarray(headerStart, headerStart + headerLen));
+  const descrMatch = headerText.match(/'descr'\s*:\s*'([^']+)'/);
+  const shapeMatch = headerText.match(/'shape'\s*:\s*\(([^)]*)\)/);
+  return {
+    ok: true,
+    version: major + '.' + minor,
+    descr: descrMatch ? descrMatch[1] : null,
+    shape: shapeMatch ? '(' + shapeMatch[1].trim() + ')' : null,
+    dataOffset: headerStart + headerLen,
+    dataBytes: bytes.byteLength - (headerStart + headerLen),
+  };
+}
+
+async function extractZipEntryBytes(zipBytes, entry) {
+  const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const offset = entry.localHeaderOffset;
+  if (offset + 30 > zipBytes.byteLength || readU32LE(view, offset) !== 0x04034b50) {
+    return { ok: false, error: 'En-tête local ZIP invalide pour ' + entry.name };
+  }
+  const localNameLen = readU16LE(view, offset + 26);
+  const localExtraLen = readU16LE(view, offset + 28);
+  const dataStart = offset + 30 + localNameLen + localExtraLen;
+  const dataEnd = dataStart + entry.compressedSize;
+  if (dataEnd > zipBytes.byteLength) {
+    return { ok: false, error: 'Données ZIP tronquées pour ' + entry.name };
+  }
+  const rawPayload = zipBytes.subarray(dataStart, dataEnd);
+  if (entry.compressionMethod === 0) {
+    return { ok: true, bytes: rawPayload };
+  }
+  if (entry.compressionMethod === 8) {
+    if (typeof DecompressionStream !== 'function') {
+      return {
+        ok: false,
+        decompressionUnavailable: true,
+        error: 'NON VÉRIFIÉ (décompression deflate-raw indisponible dans ce navigateur)',
+      };
+    }
+    const stream = new Blob([rawPayload]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+    const decompressedBuf = await new Response(stream).arrayBuffer();
+    return { ok: true, bytes: new Uint8Array(decompressedBuf) };
+  }
+  return {
+    ok: false,
+    decompressionUnavailable: true,
+    error: 'NON VÉRIFIÉ (méthode de compression ZIP ' + entry.compressionMethod + ' non supportée)',
+  };
+}
+
+export async function inspectVoicesNpz(inputBytes) {
+  const bytes = inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes);
+  const dir = parseNpzDirectory(bytes);
+  if (!dir.ok) {
+    return { ok: false, amelieFound: false, voices: [], error: dir.error };
+  }
+  const voices = dir.entries
+    .filter((e) => /\.npy$/i.test(e.name))
+    .map((e) => e.name.split('/').pop().replace(/\.npy$/i, ''));
+  const amelieEntry = dir.entries.find((e) => {
+    const base = e.name.split('/').pop();
+    return /^amelie\.npy$/i.test(base);
+  });
+  if (!amelieEntry) {
+    return {
+      ok: false,
+      amelieFound: false,
+      voices,
+      error:
+        'Voix Amelie introuvable dans voices_fr.npz. Entrées détectées : ' +
+        (voices.length > 0 ? voices.join(', ') : 'aucune entrée .npy'),
+    };
+  }
+  const extracted = await extractZipEntryBytes(bytes, amelieEntry);
+  if (!extracted.ok) {
+    if (extracted.decompressionUnavailable) {
+      return {
+        ok: true,
+        amelieFound: true,
+        amelieEntryName: amelieEntry.name,
+        voices,
+        npyHeaderVerified: false,
+        npyStatus: extracted.error,
+        compressionMethod: amelieEntry.compressionMethod,
+      };
+    }
+    return {
+      ok: false,
+      amelieFound: true,
+      amelieEntryName: amelieEntry.name,
+      voices,
+      npyHeaderVerified: false,
+      error: extracted.error,
+    };
+  }
+  const npy = parseNpyHeader(extracted.bytes);
+  if (!npy.ok) {
+    return {
+      ok: false,
+      amelieFound: true,
+      amelieEntryName: amelieEntry.name,
+      voices,
+      npyHeaderVerified: false,
+      error: npy.error,
+    };
+  }
+  return {
+    ok: true,
+    amelieFound: true,
+    amelieEntryName: amelieEntry.name,
+    voices,
+    npyHeaderVerified: true,
+    npyStatus: 'OK',
+    npyVersion: npy.version,
+    dtype: npy.descr,
+    shape: npy.shape,
+    dataBytes: npy.dataBytes,
+    compressionMethod: amelieEntry.compressionMethod,
+  };
+}
+
+function looksLikeTextMarkupOrJson(bytes) {
+  let i = 0;
+  while (i < bytes.byteLength && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) {
+    i += 1;
+  }
+  if (i >= bytes.byteLength) return 'empty';
+  const ch = bytes[i];
+  if (ch === 0x3c) return 'html'; // '<'
+  if (ch === 0x7b || ch === 0x5b) return 'json'; // '{' ou '['
+  return null;
+}
+
+export async function validateKittenImportFile(fileLike) {
+  const rawName = String((fileLike && fileLike.name) || '');
+  if (!rawName || rawName.includes('/') || rawName.includes('\\') || rawName.includes('..')) {
+    return {
+      ok: false,
+      name: rawName || '(sans nom)',
+      size: Number((fileLike && fileLike.size) || 0),
+      sha256: null,
+      sha256Status: 'NON VÉRIFIÉ',
+      details: {},
+      errors: ['Nom de fichier interdit ou chemin invalide.'],
+      buffer: null,
+    };
+  }
+  const spec = Object.prototype.hasOwnProperty.call(KITTEN_IMPORT_ALLOWED_FILES, rawName)
+    ? KITTEN_IMPORT_ALLOWED_FILES[rawName]
+    : null;
+  if (!spec) {
+    return {
+      ok: false,
+      name: rawName,
+      size: Number((fileLike && fileLike.size) || 0),
+      sha256: null,
+      sha256Status: 'NON VÉRIFIÉ',
+      details: {},
+      errors: [
+        'Fichier non autorisé. Fichiers attendus : ' + KITTEN_IMPORT_FILENAMES.join(', ') + '.',
+      ],
+      buffer: null,
+    };
+  }
+
+  const buffer = await fileLike.arrayBuffer();
+  const bytes = new Uint8Array(buffer);
+  const size = bytes.byteLength;
+  const errors = [];
+  const details = { kind: spec.kind, referenceSha256: 'NON VÉRIFIÉ (aucune empreinte de référence fournie)' };
+
+  if (size < spec.minBytes) {
+    errors.push(
+      'Taille trop petite (' + size + ' o, minimum attendu : ' + spec.minBytes + ' o).'
+    );
+  }
+
+  if (spec.kind === 'onnx' && errors.length === 0) {
+    const textHint = looksLikeTextMarkupOrJson(bytes);
+    if (textHint === 'html') {
+      errors.push('Le fichier .onnx contient du HTML (probablement une page d’erreur téléchargée).');
+    } else if (textHint === 'json') {
+      errors.push('Le fichier .onnx commence par du JSON au lieu d’un graphe protobuf ONNX.');
+    } else if (textHint === 'empty') {
+      errors.push('Le fichier .onnx ne contient que des espaces.');
+    } else {
+      let hasNonZero = false;
+      const sampleLen = Math.min(bytes.byteLength, 4096);
+      for (let i = 0; i < sampleLen; i += 1) {
+        if (bytes[i] !== 0) {
+          hasNonZero = true;
+          break;
+        }
+      }
+      if (!hasNonZero) {
+        errors.push('Le fichier .onnx semble vide (octets nuls uniquement).');
+      } else {
+        details.binaryCheck = 'OK (non-HTML, non-JSON, non-nul ; compatibilité ORT 1.20.1 / Opset 21 à vérifier au chargement)';
+      }
+    }
+  } else if ((spec.kind === 'config' || spec.kind === 'vocab') && errors.length === 0) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(decodeUtf8(bytes));
+    } catch {
+      errors.push('JSON invalide dans ' + rawName + '.');
+    }
+    if (parsed !== null && errors.length === 0) {
+      if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+        errors.push(rawName + ' doit contenir un objet JSON.');
+      } else if (spec.kind === 'config') {
+        const sr = Number(parsed.sample_rate || (parsed.audio && parsed.audio.sample_rate));
+        details.sampleRate = Number.isFinite(sr) && sr > 0 ? sr : null;
+        details.modelType = typeof parsed.type === 'string' ? parsed.type : null;
+        const g2pKeys = Object.keys(parsed).filter((k) =>
+          /phonem|g2p|espeak|lang|frontend|normaliz/i.test(k)
+        );
+        details.g2pHints = g2pKeys.length > 0 ? g2pKeys.join(', ') : 'NON VÉRIFIÉ (aucun champ G2P explicite)';
+      } else if (spec.kind === 'vocab') {
+        const tokenCount = Object.keys(parsed).length;
+        if (tokenCount === 0) {
+          errors.push('vocab.json est vide (0 entrée).');
+        } else {
+          details.tokenCount = tokenCount;
+        }
+      }
+    }
+  } else if (spec.kind === 'npz' && errors.length === 0) {
+    const npz = await inspectVoicesNpz(bytes);
+    details.npz = npz;
+    if (!npz.ok) {
+      errors.push(npz.error || 'Archive voices_fr.npz invalide.');
+    }
+  }
+
+  const hashInfo = await computeSha256Hex(buffer);
+  return {
+    ok: errors.length === 0,
+    name: rawName,
+    size,
+    sha256: hashInfo.sha256,
+    sha256Status: hashInfo.status,
+    details,
+    errors,
+    buffer: errors.length === 0 ? buffer : null,
+  };
+}
+
+export async function importKittenFilesToOpfs(fileList, deps = {}) {
+  const storageApi = deps.storage || (typeof navigator !== 'undefined' ? navigator.storage : null);
+  const onProgress = typeof deps.onProgress === 'function' ? deps.onProgress : () => {};
+  const confirmOverwrite =
+    typeof deps.confirmOverwrite === 'function' ? deps.confirmOverwrite : async () => false;
+
+  const files = Array.from(fileList || []);
+  const report = {
+    importedAtIso: new Date().toISOString(),
+    opfsDir: KITTEN_OPFS_DIR,
+    accepted: [],
+    rejected: [],
+    skippedOverwrite: [],
+    written: [],
+    missingAfterImport: [],
+    errors: [],
+  };
+
+  if (files.length === 0) {
+    report.errors.push('Aucun fichier sélectionné.');
+    return report;
+  }
+
+  // Étape 1 : valider tous les fichiers sélectionnés avant toute écriture OPFS
+  for (let i = 0; i < files.length; i += 1) {
+    onProgress(i, files.length, 'Validation : ' + (files[i].name || 'fichier'));
+    const validated = await validateKittenImportFile(files[i]);
+    if (validated.ok) {
+      report.accepted.push(validated);
+    } else {
+      report.rejected.push(validated);
+    }
+  }
+
+  if (report.accepted.length === 0) {
+    report.errors.push('Aucun fichier valide à copier dans OPFS.');
+    return report;
+  }
+
+  if (!storageApi || typeof storageApi.getDirectory !== 'function') {
+    report.errors.push('OPFS (navigator.storage.getDirectory) indisponible dans ce navigateur.');
+    return report;
+  }
+
+  const root = await storageApi.getDirectory();
+  // Étape 2 : vérifier l'existant AVANT création ou remplacement
+  const existingNames = [];
+  let dirExistsBefore = false;
+  try {
+    const existingDir = await root.getDirectoryHandle(KITTEN_OPFS_DIR, { create: false });
+    dirExistsBefore = true;
+    for (let i = 0; i < report.accepted.length; i += 1) {
+      const name = report.accepted[i].name;
+      try {
+        await existingDir.getFileHandle(name, { create: false });
+        existingNames.push(name);
+      } catch {
+        // Fichier absent
+      }
+    }
+  } catch {
+    dirExistsBefore = false;
+  }
+
+  let allowOverwrite = false;
+  if (existingNames.length > 0) {
+    allowOverwrite = Boolean(await confirmOverwrite(existingNames));
+    if (!allowOverwrite) {
+      report.skippedOverwrite = existingNames.slice();
+    }
+  }
+
+  const toWrite = report.accepted.filter(
+    (entry) => allowOverwrite || !existingNames.includes(entry.name)
+  );
+
+  if (toWrite.length > 0 || dirExistsBefore) {
+    const dirHandle =
+      toWrite.length > 0
+        ? await root.getDirectoryHandle(KITTEN_OPFS_DIR, { create: true })
+        : await root.getDirectoryHandle(KITTEN_OPFS_DIR, { create: false });
+
+    for (let i = 0; i < toWrite.length; i += 1) {
+      const item = toWrite[i];
+      onProgress(i, toWrite.length, 'Copie OPFS : ' + item.name);
+      try {
+        const fh = await dirHandle.getFileHandle(item.name, { create: true });
+        const writable = await fh.createWritable();
+        await writable.write(item.buffer);
+        await writable.close();
+        report.written.push(item.name);
+      } catch (writeErr) {
+        report.errors.push(
+          'Échec écriture OPFS pour ' +
+            item.name +
+            ' : ' +
+            ((writeErr && (writeErr.message || String(writeErr))) || 'erreur inconnue')
+        );
+      }
+    }
+
+    // Étape 3 : inventorier les fichiers effectivement présents après import
+    const present = {};
+    if (typeof dirHandle.values === 'function') {
+      for await (const entry of dirHandle.values()) {
+        if (entry && entry.kind === 'file') {
+          const f = await entry.getFile();
+          present[entry.name] = Number(f.size || 0);
+        }
+      }
+    }
+    report.presentFiles = present;
+    report.missingAfterImport = KITTEN_IMPORT_FILENAMES.filter(
+      (n) => typeof present[n] !== 'number'
+    );
+  } else {
+    report.presentFiles = {};
+    report.missingAfterImport = KITTEN_IMPORT_FILENAMES.slice();
+  }
+
+  onProgress(toWrite.length || 1, toWrite.length || 1, 'Importation terminée');
+  return report;
+}
+
+function askOverwriteConfirmationUi(existingNames) {
+  return new Promise((resolve) => {
+    if (!els.overwriteBox || !els.overwriteText || !els.btnConfirmOverwrite || !els.btnCancelOverwrite) {
+      resolve(false);
+      return;
+    }
+    els.overwriteText.textContent =
+      'Ces fichiers existent déjà dans OPFS/' +
+      KITTEN_OPFS_DIR +
+      '/ : ' +
+      existingNames.join(', ') +
+      '. Confirmez-vous leur remplacement ? (Annuler conserve les fichiers existants intacts.)';
+    els.overwriteBox.classList.remove('hidden');
+
+    const cleanup = () => {
+      els.overwriteBox.classList.add('hidden');
+      els.btnConfirmOverwrite.removeEventListener('click', onConfirm);
+      els.btnCancelOverwrite.removeEventListener('click', onCancel);
+    };
+    const onConfirm = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onCancel = () => {
+      cleanup();
+      resolve(false);
+    };
+    els.btnConfirmOverwrite.addEventListener('click', onConfirm);
+    els.btnCancelOverwrite.addEventListener('click', onCancel);
+  });
+}
+
+function formatImportDetails(entry) {
+  if (!entry) return '—';
+  if (entry.errors && entry.errors.length > 0) return entry.errors.join(' | ');
+  const d = entry.details || {};
+  const parts = [];
+  if (d.kind === 'onnx' && d.binaryCheck) parts.push(d.binaryCheck);
+  if (d.kind === 'config') {
+    if (d.modelType) parts.push('type=' + d.modelType);
+    if (d.sampleRate) parts.push(d.sampleRate + ' Hz');
+    if (d.g2pHints) parts.push('G2P : ' + d.g2pHints);
+  }
+  if (d.kind === 'vocab' && typeof d.tokenCount === 'number') {
+    parts.push(d.tokenCount + ' tokens');
+  }
+  if (d.kind === 'npz' && d.npz) {
+    const n = d.npz;
+    if (n.amelieFound) {
+      parts.push(
+        'Amelie détectée (' +
+          (n.amelieEntryName || 'Amelie.npy') +
+          ')' +
+          (n.npyHeaderVerified
+            ? ' · ' + (n.dtype || '?') + ' ' + (n.shape || '?')
+            : ' · en-tête NPY : ' + (n.npyStatus || 'NON VÉRIFIÉ'))
+      );
+      if (Array.isArray(n.voices) && n.voices.length > 0) {
+        parts.push('Voix : ' + n.voices.join(', '));
+      }
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'Validé';
+}
+
+function renderKittenImportTable(report) {
+  if (!els.kittenImportBody) return;
+  const rows = [];
+  for (let i = 0; i < KITTEN_IMPORT_FILENAMES.length; i += 1) {
+    const name = KITTEN_IMPORT_FILENAMES[i];
+    const cachedEntry = state.kittenImportEntries[name] || null;
+    const diskSize =
+      report && report.presentFiles && typeof report.presentFiles[name] === 'number'
+        ? report.presentFiles[name]
+        : state.storageSnapshots.kitten &&
+            state.storageSnapshots.kitten.files &&
+            typeof state.storageSnapshots.kitten.files[name] === 'number'
+          ? state.storageSnapshots.kitten.files[name]
+          : null;
+    const wasSkipped = report && report.skippedOverwrite && report.skippedOverwrite.includes(name);
+    const statusLabel = cachedEntry
+      ? cachedEntry.ok
+        ? wasSkipped
+          ? 'Conservé (non remplacé)'
+          : diskSize !== null
+            ? 'Présent (importé)'
+            : 'Validé'
+        : 'Refusé'
+      : diskSize !== null
+        ? 'Présent (OPFS)'
+        : 'Absent';
+    rows.push({
+      name,
+      status: statusLabel,
+      size: cachedEntry ? fmtBytes(cachedEntry.size) : diskSize !== null ? fmtBytes(diskSize) : '—',
+      sha256: cachedEntry && cachedEntry.sha256 ? cachedEntry.sha256 : 'NON VÉRIFIÉ',
+      notes: cachedEntry ? formatImportDetails(cachedEntry) : diskSize !== null ? 'Présent dans OPFS (non réimporté dans cette session).' : 'Fichier manquant dans OPFS.',
+    });
+  }
+  if (report && Array.isArray(report.rejected)) {
+    for (let i = 0; i < report.rejected.length; i += 1) {
+      const rej = report.rejected[i];
+      if (!KITTEN_IMPORT_FILENAMES.includes(rej.name)) {
+        rows.push({
+          name: rej.name,
+          status: 'Refusé',
+          size: fmtBytes(rej.size),
+          sha256: rej.sha256 || 'NON VÉRIFIÉ',
+          notes: rej.errors.join(' | '),
+        });
+      }
+    }
+  }
+
+  els.kittenImportBody.innerHTML = '';
+  for (let i = 0; i < rows.length; i += 1) {
+    const r = rows[i];
+    const tr = document.createElement('tr');
+    const cells = [r.name, r.status, r.size, r.sha256, r.notes];
+    for (let c = 0; c < cells.length; c += 1) {
+      const td = document.createElement('td');
+      if (c === 3 && r.sha256 !== 'NON VÉRIFIÉ') {
+        td.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+        td.style.fontSize = '0.72rem';
+        td.style.wordBreak = 'break-all';
+      }
+      td.textContent = cells[c];
+      tr.appendChild(td);
+    }
+    els.kittenImportBody.appendChild(tr);
+  }
+}
+
+async function handleKittenFilesSelected(fileList) {
+  clearError();
+  clearWarn();
+  state.busy = true;
+  updateButtons();
+  setStatus('Import Kitten…', 'busy');
+  try {
+    const report = await importKittenFilesToOpfs(fileList, {
+      onProgress: (done, total, label) => setProgress(done, total, label),
+      confirmOverwrite: askOverwriteConfirmationUi,
+    });
+    state.kittenImportReport = {
+      importedAtIso: report.importedAtIso,
+      written: report.written,
+      skippedOverwrite: report.skippedOverwrite,
+      missingAfterImport: report.missingAfterImport,
+      rejected: report.rejected.map((r) => ({ name: r.name, size: r.size, errors: r.errors })),
+      accepted: report.accepted.map((a) => ({
+        name: a.name,
+        size: a.size,
+        sha256: a.sha256,
+        sha256Status: a.sha256Status,
+        details: a.details,
+      })),
+      errors: report.errors,
+    };
+
+    for (let i = 0; i < report.accepted.length; i += 1) {
+      const a = report.accepted[i];
+      if (!report.skippedOverwrite.includes(a.name)) {
+        state.kittenImportEntries[a.name] = a;
+      }
+    }
+    for (let i = 0; i < report.rejected.length; i += 1) {
+      const r = report.rejected[i];
+      if (KITTEN_IMPORT_FILENAMES.includes(r.name) && !state.kittenImportEntries[r.name]) {
+        state.kittenImportEntries[r.name] = r;
+      }
+    }
+
+    const disk = await inspectOpfsDir(KITTEN_OPFS_DIR, KITTEN_IMPORT_FILENAMES);
+    state.storageSnapshots.kitten = disk;
+    renderKittenImportTable(report);
+
+    if (els.storageLine) {
+      const pText = state.storageSnapshots.piper && state.storageSnapshots.piper.exists
+        ? 'Piper OPFS : ' + fmtBytes(state.storageSnapshots.piper.totalBytes)
+        : 'Piper OPFS : non inspecté';
+      const kText = disk.exists
+        ? 'Kitten OPFS : ' + fmtBytes(disk.totalBytes) + ' (' + Object.keys(disk.files).length + ' fichiers)'
+        : 'Kitten OPFS : absent';
+      els.storageLine.textContent = pText + ' · ' + kText;
+    }
+
+    const summaryParts = [];
+    summaryParts.push(report.written.length + ' copié(s)');
+    if (report.skippedOverwrite.length > 0) {
+      summaryParts.push(report.skippedOverwrite.length + ' conservé(s) sans écrasement');
+    }
+    if (report.rejected.length > 0) {
+      summaryParts.push(report.rejected.length + ' refusé(s)');
+    }
+    if (report.missingAfterImport.length > 0) {
+      summaryParts.push('manquants : ' + report.missingAfterImport.join(', '));
+    } else {
+      summaryParts.push('4/4 fichiers présents dans OPFS/' + KITTEN_OPFS_DIR + '/');
+    }
+    if (els.kittenImportSummary) {
+      els.kittenImportSummary.textContent =
+        'Import terminé — ' +
+        summaryParts.join(' · ') +
+        '. Aucun moteur démarré et aucune synthèse lancée.';
+    }
+
+    if (report.rejected.length > 0 || report.errors.length > 0) {
+      const msgs = [];
+      for (let i = 0; i < report.errors.length; i += 1) msgs.push(report.errors[i]);
+      for (let i = 0; i < report.rejected.length; i += 1) {
+        msgs.push(report.rejected[i].name + ' : ' + report.rejected[i].errors.join(' '));
+      }
+      showWarn(msgs.join(' | '));
+    }
+
+    setStatus(
+      report.missingAfterImport.length === 0 ? 'Kitten importé (4/4)' : 'Import partiel Kitten',
+      report.missingAfterImport.length === 0 ? 'ready' : 'busy'
+    );
+    logLine('Import Kitten : ' + summaryParts.join(' · '));
+  } catch (err) {
+    setStatus('Erreur import Kitten', 'error');
+    showError((err && (err.message || String(err))) || 'Échec de l’importation Kitten.');
+  } finally {
+    if (els.inputKittenFiles) els.inputKittenFiles.value = '';
+    setProgress(0, 0);
+    state.busy = false;
+    updateButtons();
   }
 }
 
@@ -646,6 +1398,18 @@ async function handleLoadKitten() {
     state.kittenInferenceReady = Boolean(res.inferenceReady);
     state.storageSnapshots.kitten = res.storage || null;
 
+    if (els.kittenCompatNote) {
+      const meta = res.metadata || {};
+      const metaParts = [];
+      if (meta.modelType) metaParts.push('type=' + meta.modelType);
+      if (meta.sampleRate) metaParts.push(meta.sampleRate + ' Hz');
+      if (typeof meta.tokenCount === 'number') metaParts.push(meta.tokenCount + ' tokens');
+      els.kittenCompatNote.textContent =
+        'Compatibilité ORT 1.20.1 / Opset 21 / DequantizeLinear block_size 128 : SESSION ONNX CHARGÉE' +
+        (metaParts.length > 0 ? ' (' + metaParts.join(', ') + ')' : '') +
+        '. Aucune synthèse lancée tant que la parité G2P française (espeak-ng / vocab.json) et l’extracteur Amelie ne sont pas validés.';
+    }
+
     if (!state.kittenInferenceReady && Array.isArray(res.blockers) && res.blockers.length > 0) {
       setStatus('Kitten ONNX chargé (synthèse bloquée)', 'busy');
       showWarn(res.blockers.join(' '));
@@ -670,6 +1434,10 @@ async function handleLoadKitten() {
     terminateActiveWorker('Kitten non prêt ou incompatible.');
     setStatus('Kitten en attente', 'error');
     const msg = (err && (err.message || String(err))) || 'Échec du chargement de Kitten.';
+    if (els.kittenCompatNote) {
+      els.kittenCompatNote.textContent =
+        'Compatibilité ORT 1.20.1 / Opset 21 / DequantizeLinear block_size 128 : ÉCHEC ou NON VÉRIFIÉ — ' + msg;
+    }
     showError(msg);
     recordResult({
       step: 'Chargement moteur (échec)',
@@ -918,6 +1686,7 @@ function handleExportJson() {
     corpusCount: TEST_CORPUS_30.length,
     corpus: TEST_CORPUS_30,
     storageSnapshots: state.storageSnapshots,
+    kittenImport: state.kittenImportReport,
     knownStaticVendorBytes: KNOWN_ASSET_BYTES,
     results: state.results,
   };
@@ -938,6 +1707,15 @@ function wireEvents() {
   if (els.btnBaseline) els.btnBaseline.addEventListener('click', () => void handleMeasureBaseline());
   if (els.btnLoadPiper) els.btnLoadPiper.addEventListener('click', () => void handleLoadPiper());
   if (els.btnLoadKitten) els.btnLoadKitten.addEventListener('click', () => void handleLoadKitten());
+  if (els.btnImportKitten && els.inputKittenFiles) {
+    els.btnImportKitten.addEventListener('click', () => els.inputKittenFiles.click());
+    els.inputKittenFiles.addEventListener('change', (event) => {
+      const files = event && event.target && event.target.files ? event.target.files : [];
+      if (files.length > 0) {
+        void handleKittenFilesSelected(files);
+      }
+    });
+  }
   if (els.btnSpeakOne) els.btnSpeakOne.addEventListener('click', () => void handleSpeakOne());
   if (els.btnRun10) els.btnRun10.addEventListener('click', () => void runCorpusBatch(10));
   if (els.btnRun30) els.btnRun30.addEventListener('click', () => void runCorpusBatch(30));
