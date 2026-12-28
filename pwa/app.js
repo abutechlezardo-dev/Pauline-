@@ -31,10 +31,10 @@
     piperReadyHint: false,
     browserVoiceExplicit: false,
     piperNeedsVerification: false,
-    compactionEnabled: false,
+    compactionEnabled: true,
   };
 
-  const USE_MEMORY_CAPSULES = false;
+  const USE_MEMORY_CAPSULES = true;
 
   const OBSOLETE_MODELS = new Set(['gemini-2.5-flash-lite']);
   const DEFAULT_PIPER_VOICE_ID = 'fr_FR-siwis-medium';
@@ -391,6 +391,7 @@
     prenomInput: document.getElementById('prenom-input'),
     geminiKeyInput: document.getElementById('gemini-key-input'),
     modelSelect: document.getElementById('model-select'),
+    capsuleCompilerToggle: document.getElementById('capsule-compiler-toggle'),
     voiceEngineSelect: document.getElementById('voice-engine-select'),
     piperVoiceSelect: document.getElementById('piper-voice-select'),
     piperSpeedRange: document.getElementById('piper-speed-range'),
@@ -672,6 +673,46 @@
       invalidatedIds: invRes.invalidatedIds,
       storageFailed: !savedOk,
     };
+  }
+
+  let capsuleCompiler = null;
+
+  function isCapsuleCompilerBusy() {
+    return Boolean(
+      state.isSending ||
+      state.isFlushingPending ||
+      state.isListening ||
+      state.isSpeaking ||
+      state.pendingExtractionPromise ||
+      isVoiceCallActive() ||
+      (typeof document !== 'undefined' && document.hidden)
+    );
+  }
+
+  function scheduleCapsuleCompiler(delayMs) {
+    if (!capsuleCompiler && window.PaulineCapsuleCompiler && window.PaulineCapsules) {
+      capsuleCompiler = window.PaulineCapsuleCompiler.createCapsuleCompiler({
+        capsulesHelper: window.PaulineCapsules,
+        isEnabled: () => state.settings.compactionEnabled !== false,
+        isBusy: isCapsuleCompilerBusy,
+        getState: () => ({
+          memories: state.memories,
+          capsules: state.memoryCapsules,
+          hasApiKey: Boolean(state.settings.apiKey && state.settings.apiKey.trim()),
+          online: navigator.onLine !== false,
+        }),
+        callGemini: (prompt) => callGemini(prompt, true, { timeoutMs: 30000 }),
+        saveCapsules: (nextCapsules) => {
+          const savedOk = saveMemoryCapsules(nextCapsules);
+          if (savedOk) state.memoryCapsules = nextCapsules.slice();
+          return savedOk;
+        },
+        onError: (err) => {
+          console.warn('Compilation capsule différée :', err && err.message ? err.message : err);
+        },
+      });
+    }
+    if (capsuleCompiler) capsuleCompiler.schedule(delayMs);
   }
 
   function createId() {
@@ -9480,6 +9521,7 @@
         if (state.pendingExtractionPromise === task) {
           state.pendingExtractionPromise = null;
         }
+        scheduleCapsuleCompiler();
       }
     })();
     state.pendingExtractionPromise = task;
@@ -10613,6 +10655,9 @@
       !state.settings.model || OBSOLETE_MODELS.has(state.settings.model)
         ? 'gemini-3.5-flash-lite'
         : state.settings.model;
+    if (els.capsuleCompilerToggle) {
+      els.capsuleCompilerToggle.checked = state.settings.compactionEnabled !== false;
+    }
     if (state.lastStorageError && state.lastStorageError.isQuota) {
       setBackupStatusHint(
         'Stockage local saturé : exporte une sauvegarde JSON maintenant pour sécuriser tes données.',
@@ -11026,6 +11071,7 @@
       nextSettings.userName = els.prenomInput.value.trim();
       nextSettings.apiKey = els.geminiKeyInput.value.trim();
       nextSettings.model = els.modelSelect.value;
+      nextSettings.compactionEnabled = els.capsuleCompilerToggle ? els.capsuleCompilerToggle.checked : true;
       if (els.piperVoiceSelect) {
         const selectedVoiceId = normalizePiperVoiceId(els.piperVoiceSelect.value);
         if (selectedVoiceId !== prevVoiceId) {
@@ -11060,6 +11106,8 @@
       }
 
       state.settings = nextSettings;
+      if (state.settings.compactionEnabled !== false) scheduleCapsuleCompiler();
+      else if (capsuleCompiler) capsuleCompiler.stop();
       if (state.settings.voiceEngine !== prevEngine || state.settings.piperVoiceId !== prevVoiceId) {
         stopSpeaking();
       }
@@ -11225,7 +11273,15 @@
       changed = true;
     }
     if (typeof state.settings.compactionEnabled !== 'boolean') {
-      state.settings.compactionEnabled = false;
+      state.settings.compactionEnabled = true;
+      changed = true;
+    }
+    // Migration unique : l'ancien défaut false n'était pas un choix utilisateur
+    // (aucun interrupteur n'existait). On active le compilateur demandé, puis
+    // le nouvel interrupteur des Paramètres fait foi.
+    if (state.settings.capsuleCompilerV1Enabled !== true) {
+      state.settings.capsuleCompilerV1Enabled = true;
+      state.settings.compactionEnabled = true;
       changed = true;
     }
     if (changed && (!options || options.skipPersist !== true)) {
@@ -11245,6 +11301,7 @@
     safeRun('migrateSettings', () => migrateSettings());
     safeRun('normalizeStoredMessages', () => normalizeStoredMessages());
     safeRun('refreshMemoryCapsulesCache', () => refreshMemoryCapsulesCacheFromStorage());
+    safeRun('scheduleCapsuleCompiler', () => scheduleCapsuleCompiler());
     safeRun('ui', () => {
       updateInstallButtons();
       updateConnectivityBanner();

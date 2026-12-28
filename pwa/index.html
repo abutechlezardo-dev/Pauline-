@@ -348,6 +348,16 @@
             <option value="gemini-2.5-flash">gemini-2.5-flash</option>
           </select>
 
+          <div class="piper-section" id="capsule-compiler-section">
+            <div class="piper-header-row">
+              <span class="field-label">Capsules mémoire automatiques</span>
+            </div>
+            <label class="field-hint" for="capsule-compiler-toggle">
+              <input id="capsule-compiler-toggle" type="checkbox" checked />
+              Compiler les souvenirs anciens par paquets de 20, en arrière-plan et jamais pendant un appel vocal. Les souvenirs originaux sont conservés.
+            </label>
+          </div>
+
           <div class="piper-section" id="piper-section">
             <div class="piper-header-row">
               <div>
@@ -703,6 +713,7 @@
     <script src="pauline-voice-mode.js" defer></script>
     <script src="pauline-gemini-stream.js" defer></script>
     <script src="pauline-capsules.js" defer></script>
+    <script src="pauline-capsule-compiler.js" defer></script>
     <script src="pauline-backup.js" defer></script>
     <script src="app.js" defer></script>
     <script>

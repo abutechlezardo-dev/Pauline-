@@ -23,7 +23,7 @@
   });
 
   const DEFAULT_COMPACTION_CONFIG = Object.freeze({
-    compactionEnabled: false,
+    compactionEnabled: true,
     memoryBatchSize: 20,
     messageBatchSize: 40,
     recentMessagesKeepCount: 30,

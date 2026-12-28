@@ -1012,7 +1012,7 @@
     return score;
   }
 
-  function selectRelevantMemories(userMessage, recentMessages, memories, memoryUsage, nowMsInput) {
+  function selectRelevantMemories(userMessage, recentMessages, memories, memoryUsage, nowMsInput, options = {}) {
     if (!Array.isArray(memories) || memories.length === 0) {
       return { associative: [], recentGeneral: [] };
     }
@@ -1024,7 +1024,13 @@
     const queryKeywords = extractKeywords((userMessage || '') + ' ' + lastTwoBot);
     const queryGroups = computeAssociationGroupsHit(queryKeywords);
 
-    const scored = memories.map((mem) => ({
+    const excludeIds = options && options.excludeMemoryIds instanceof Set
+      ? options.excludeMemoryIds
+      : null;
+    const searchableMemories = excludeIds
+      ? memories.filter((mem) => !excludeIds.has(mem && mem.id))
+      : memories;
+    const scored = searchableMemories.map((mem) => ({
       mem,
       score: scoreMemoryAssociation(mem, queryKeywords, queryGroups, memoryUsage, nowMs),
     }));
@@ -1036,14 +1042,14 @@
       .map((item) => item.mem);
 
     const pickedIds = new Set(associative.map((m) => m.id));
-    const recentGeneral = memories
+    const recentGeneral = searchableMemories
       .filter((m) => !pickedIds.has(m.id))
       .slice(0, 14);
 
     return { associative, recentGeneral };
   }
 
-  const USE_MEMORY_CAPSULES_DEFAULT = false;
+  const USE_MEMORY_CAPSULES_DEFAULT = true;
   const MAX_SUPPORTING_CAPSULES = 2;
   const MAX_SUPPORTING_CAPSULES_TOTAL_CHARS = 1000;
 
@@ -5170,12 +5176,21 @@
     const clock = getRealtimeClockContext(lastMessageAt, now);
 
     const memPerfStart = activePerfCollector ? getPerfNowMs() : 0;
+    const capsuledMemoryIds = new Set();
+    if (useMemoryCapsules === true && Array.isArray(memoryCapsules)) {
+      for (const cap of memoryCapsules) {
+        if (cap && cap.stale !== true && Array.isArray(cap.sourceMemoryIds)) {
+          for (const id of cap.sourceMemoryIds) capsuledMemoryIds.add(id);
+        }
+      }
+    }
     const { associative, recentGeneral } = selectRelevantMemories(
       userMessage,
       messages,
       memories,
       memoryUsage,
-      clock.nowMs
+      clock.nowMs,
+      { excludeMemoryIds: capsuledMemoryIds }
     );
     const supportingCapsules =
       useMemoryCapsules === true
