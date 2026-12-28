@@ -114,7 +114,7 @@
     }
 
     if (words.length >= 8) {
-      return { delayMs: 1150, isFinal: true, category: 'final long' };
+      return { delayMs: 850, isFinal: true, category: 'final long' };
     }
 
     return { delayMs: 1300, isFinal: true, category: 'final standard' };

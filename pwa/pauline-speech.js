@@ -1134,12 +1134,12 @@
     const AFTER_SHORT_MAX_CHARS = 84;
 
     const FIRST_SEG_SHORT_MAX_CHARS = 26;
-    const FIRST_SEG_MERGE_MAX_CHARS = 75;
-    const FIRST_SEG_CLAUSE_PREFERRED_CHARS = 70;
-    const FIRST_SEG_CLAUSE_MAX_CHARS = 75;
-    const SECOND_SEG_MERGE_MAX_CHARS = 85;
-    const SECOND_SEG_CLAUSE_PREFERRED_CHARS = 85;
-    const SECOND_SEG_CLAUSE_MAX_CHARS = 90;
+    const FIRST_SEG_MERGE_MAX_CHARS = 54;
+    const FIRST_SEG_CLAUSE_PREFERRED_CHARS = 48;
+    const FIRST_SEG_CLAUSE_MAX_CHARS = 54;
+    const SECOND_SEG_MERGE_MAX_CHARS = 110;
+    const SECOND_SEG_CLAUSE_PREFERRED_CHARS = 100;
+    const SECOND_SEG_CLAUSE_MAX_CHARS = 110;
     const MIN_NATURAL_SPLIT_PREFIX_CHARS = 26;
     const MIN_NATURAL_SPLIT_TAIL_CHARS = 16;
 
@@ -1192,6 +1192,32 @@
           const part = remainingText.slice(0, cut).trim();
           const rest = remainingText.slice(cut).trim();
           if (part && rest) {
+            return { part, rest, isFinal: false };
+          }
+        }
+        // RTF Piper mesuré > 1 sur Redmi : sans virgule exploitable, couper le
+        // premier segment à une frontière de mot (idéalement avant un mot-outil)
+        // plutôt que synthétiser 100-160 caractères avant le premier son.
+        const firstWindow = remainingText.slice(0, FIRST_SEG_CLAUSE_MAX_CHARS + 1);
+        const functionWordRe = /\s+(?=(?:que|qui|quand|comme|avec|pour|dans|sur|chez|sans|vers|après|avant|pendant|parce|mais|alors|donc|puis|et)\b)/giu;
+        let wordCut = -1;
+        let wm;
+        while ((wm = functionWordRe.exec(firstWindow)) !== null) {
+          if (wm.index >= 30) wordCut = wm.index;
+        }
+        if (wordCut < 0) {
+          let spaceCut = firstWindow.lastIndexOf(' ', FIRST_SEG_CLAUSE_MAX_CHARS);
+          while (spaceCut >= 34) {
+            const tailWord = firstWindow.slice(0, spaceCut).trim().split(/\s+/).pop().toLowerCase();
+            if (!/^(?:ce|cet|cette|le|la|les|de|des|du|au|aux|un|une|mon|ma|mes|ton|ta|tes|son|sa|ses|notre|votre|leur|leurs)$/.test(tailWord)) break;
+            spaceCut = firstWindow.lastIndexOf(' ', spaceCut - 1);
+          }
+          if (spaceCut >= 34) wordCut = spaceCut;
+        }
+        if (wordCut > 0) {
+          const part = remainingText.slice(0, wordCut).trim();
+          const rest = remainingText.slice(wordCut).trim();
+          if (part && rest.length >= 12) {
             return { part, rest, isFinal: false };
           }
         }

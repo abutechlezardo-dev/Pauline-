@@ -793,7 +793,7 @@ test('2. Résultat final simple : catégories exactes et correspondance stricte 
     { transcript: 'Ça marche !', expectedDelay: 950, expectedCategory: 'final ponctué' },
     {
       transcript: 'Je suis vraiment content de rentrer plus tôt aujourd’hui',
-      expectedDelay: 1150,
+      expectedDelay: 850,
       expectedCategory: 'final long',
     },
     { transcript: 'Je rentre ce soir', expectedDelay: 1300, expectedCategory: 'final standard' },

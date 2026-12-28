@@ -184,10 +184,7 @@ test('05. Fragment UTF-8 binaire coupé au milieu d’un caractère accentué', 
     "C'est déjà l'été à Saint-Pierre-des-Corps, il fait très beau aujourd'hui !"
   );
   assert.equal(st.firstPhraseReady, true);
-  assert.equal(
-    st.firstPhrase,
-    "C'est déjà l'été à Saint-Pierre-des-Corps, il fait très beau aujourd'hui !"
-  );
+  assert.equal(st.firstPhrase, "C'est déjà l'été à Saint-Pierre-des-Corps,");
   assert.equal(st.replyText.includes('\uFFFD'), false);
 });
 
@@ -261,7 +258,7 @@ test('09. Paires de substituts Unicode (\\uD83D\\uDE0A) et emoji UTF-8 multi-oct
   assert.equal(st.replyText, "Je suis tellement heureuse de t'entendre 😊 ! Tu me manquais beaucoup.");
 });
 
-test('10. Virgules internes dans une phrase longue : aucune coupure prématurée avant la fin de phrase', () => {
+test('10. Virgule de clause stable : démarrage anticipé dès 34 caractères', () => {
   const session = createGeminiStreamSession();
   session.pushChunk(
     makeSsePayload('{"emotion":"neutre","reply":"Ce matin, ')
@@ -269,17 +266,17 @@ test('10. Virgules internes dans une phrase longue : aucune coupure prématurée
   session.pushChunk(
     makeSsePayload("après avoir bu mon café sur le balcon, j'ai écouté un peu de jazz, ")
   );
-  assert.equal(session.getState().firstPhraseReady, false);
+  assert.equal(session.getState().firstPhraseReady, true);
+  assert.equal(
+    session.getState().firstPhrase,
+    'Ce matin, après avoir bu mon café sur le balcon,'
+  );
 
   session.pushChunk(
     makeSsePayload('puis je suis partie travailler. ')
   );
   const mid = session.getState();
   assert.equal(mid.firstPhraseReady, true);
-  assert.equal(
-    mid.firstPhrase,
-    "Ce matin, après avoir bu mon café sur le balcon, j'ai écouté un peu de jazz, puis je suis partie travailler."
-  );
 
   session.pushChunk(makeSsePayload('Et toi ?"}') + makeStopSse());
   const st = session.finish();
@@ -658,10 +655,7 @@ test('26. Ponctuation décimale et abréviations françaises : aucune fausse cou
     { isReplyComplete: false, emotionComplete: true, emotionValid: true }
   );
   assert.equal(abbrRes.ready, true);
-  assert.equal(
-    abbrRes.firstPhrase,
-    "J'ai croisé M. Dupont devant le cabinet du Dr. Martin, etc. dans le quartier."
-  );
+  assert.equal(abbrRes.firstPhrase, "J'ai croisé M. Dupont devant le cabinet du Dr. Martin,");
 });
 
 test('27. Flux sans finishReason STOP (ex. HTTP 200 fermé prématurément) refusé', () => {

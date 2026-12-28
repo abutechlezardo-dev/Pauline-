@@ -329,9 +329,9 @@ test('1. Règles computeSilenceDelayMs() : final vs provisoire vs incertain', ()
   assert.equal(calc('Tu viens ?', { isFinal: true }), 950);
   assert.equal(calc('Je suis rentré tôt ce soir.', { isFinal: true }), 950);
 
-  // Résultat final >= 8 mots sans ponctuation ni hésitation : 1150 ms
-  assert.equal(calc('Je suis vraiment content de rentrer tôt ce soir', { isFinal: true }), 1150);
-  assert.equal(calc('Il fait très beau aujourd’hui sur les bords de Loire', { isFinal: true }), 1150);
+  // Résultat final >= 8 mots sans ponctuation ni hésitation : 850 ms
+  assert.equal(calc('Je suis vraiment content de rentrer tôt ce soir', { isFinal: true }), 850);
+  assert.equal(calc('Il fait très beau aujourd’hui sur les bords de Loire', { isFinal: true }), 850);
 
   // Résultat final de 3 à 7 mots sans ponctuation ni hésitation : 1300 ms
   assert.equal(calc('Je rentre ce soir', { isFinal: true }), 1300);
@@ -341,7 +341,7 @@ test('1. Règles computeSilenceDelayMs() : final vs provisoire vs incertain', ()
   assert.equal(calc('Oui', { isFinal: true }), 2050);
   assert.equal(calc('Merci beaucoup', { isFinal: true }), 2050);
 
-  // Résultat provisoire uniquement : >= 1650 ms (jamais 950 / 1150 / 1300)
+  // Résultat provisoire uniquement : >= 1650 ms (jamais 950 / 850 / 1300)
   assert.equal(calc('D’accord.', { isFinal: false }), 1650);
   assert.equal(calc('Je suis vraiment content de rentrer tôt ce soir', { isFinal: false }), 1650);
   assert.equal(calc('Je rentre ce soir', { isFinal: false }), 1650);
@@ -391,7 +391,7 @@ test('2. Phrase courte avec ponctuation terminale (isFinal=true) envoie exacteme
   h.PaulineVoiceMode.close();
 });
 
-test('3. Phrase longue >= 8 mots avec résultat final sans ponctuation ni hésitation envoie à 1150 ms', async () => {
+test('3. Phrase longue >= 8 mots avec résultat final sans ponctuation ni hésitation envoie à 850 ms', async () => {
   const h = createPhase6bHarness();
   await h.openAndReachListening();
 
@@ -402,14 +402,14 @@ test('3. Phrase longue >= 8 mots avec résultat final sans ponctuation ni hésit
     makeSpeechResultEvent([{ transcript: 'Je suis rentré du travail plus tôt aujourd’hui', isFinal: true }])
   );
 
-  assert.equal(h.PaulineVoiceMode.getState().lastScheduledSilenceDelayMs, 1150);
+  assert.equal(h.PaulineVoiceMode.getState().lastScheduledSilenceDelayMs, 850);
 
-  await h.advanceTime(1149);
+  await h.advanceTime(849);
   assert.equal(h.sentTurns.length, 0);
 
   await h.advanceTime(1);
   assert.equal(h.sentTurns.length, 1);
-  assert.equal(h.sentTurns[0].sentAtMs - tResult, 1150);
+  assert.equal(h.sentTurns[0].sentAtMs - tResult, 850);
 
   h.PaulineVoiceMode.close();
 });
@@ -442,7 +442,7 @@ test('5. Résultat provisoire uniquement (y compris mixte final+interim) conserv
   const rec = h.getCurrentRec();
   const t1 = h.getNowMs();
   rec.onspeechstart();
-  // Même si le texte provisoire contient 9 mots et un point, isFinal=false interdit 950/1150 ms
+  // Même si le texte provisoire contient 9 mots et un point, isFinal=false interdit 950/850 ms
   rec.onresult(
     makeSpeechResultEvent([
       { transcript: 'Je suis vraiment content de rentrer très tôt ce soir.', isFinal: false },
@@ -453,7 +453,7 @@ test('5. Résultat provisoire uniquement (y compris mixte final+interim) conserv
   assert.equal(h.PaulineVoiceMode.getState().lastScheduledSilenceDelayMs, 1650);
 
   await h.advanceTime(1150);
-  assert.equal(h.sentTurns.length, 0, 'Ne doit pas partir à 950 ou 1150 ms sur du provisoire');
+  assert.equal(h.sentTurns.length, 0, 'Ne doit pas partir à 950 ou 850 ms sur du provisoire');
 
   await h.advanceTime(499);
   assert.equal(h.sentTurns.length, 0);

@@ -2646,13 +2646,21 @@
         ...splitOversizedSpeechClause(sentences[i], 210).filter((c) => /[\p{L}\p{N}]/u.test(c))
       );
     }
-    if (clauses.length <= 1) return clauses;
+    if (clauses.length <= 1) {
+      return clauses.length === 1 && clauses[0].length > 54
+        ? splitOversizedSpeechClause(clauses[0], 54)
+        : clauses;
+    }
+    if (clauses[0].length > 54) {
+      const firstParts = splitOversizedSpeechClause(clauses[0], 54);
+      clauses.splice(0, 1, ...firstParts);
+    }
 
     const chunks = [];
     // Keep the first spoken chunk short for fast time-to-first-audio; only merge tiny openers.
     let current = clauses[0];
     let index = 1;
-    if (current.length < 35 && current.length + 1 + clauses[1].length <= 95) {
+    if (current.length < 35 && current.length + 1 + clauses[1].length <= 54) {
       current = current + ' ' + clauses[1];
       index = 2;
     }
@@ -4716,8 +4724,8 @@
     els.voiceDelayDiagBox.textContent = formatVoiceDelayReport();
   }
 
-  const SPECULATIVE_SEG0_MIN_CHARS = 29;
-  const SPECULATIVE_SEG0_MAX_CHARS = 75;
+  const SPECULATIVE_SEG0_MIN_CHARS = 24;
+  const SPECULATIVE_SEG0_MAX_CHARS = 54;
   const SPECULATIVE_MARKDOWN_OR_URL_RE = /[*_`~#\[\]<>]|https?:\/\/|www\./i;
   const SPECULATIVE_EMOJI_RE = /[\p{Extended_Pictographic}\uFE0F\u200D]/u;
   const SPECULATIVE_TRAILING_ABBREV_RE =
@@ -4929,9 +4937,8 @@
     if (normalizedFirst.length < SPECULATIVE_SEG0_MIN_CHARS) {
       return { eligible: false, reason: 'too_short_merge_risk' };
     }
-    if (normalizedFirst.length > SPECULATIVE_SEG0_MAX_CHARS) {
-      return { eligible: false, reason: 'exceeds_seg0_max_chars' };
-    }
+    // Ne pas rejeter sur la longueur de la première phrase entière : seul le
+    // segment 0 réellement synthétisé compte (contrôlé juste après).
 
     if (
       !window.PaulineSpeech ||

@@ -77,6 +77,9 @@
   const PHASE4_SHORT_OPENER_MAX_CHARS = 26;
   const EARLY_FIRST_PHRASE_MIN_CHARS = 30;
   const EARLY_FIRST_PHRASE_MIN_WORDS = 4;
+  const EARLY_CLAUSE_MIN_CHARS = 34;
+  const EARLY_CLAUSE_MAX_CHARS = 54;
+  const EARLY_CLAUSE_MIN_WORDS = 6;
   const SHORT_PREAMBLE_MAX_CHARS = 32;
 
   const NON_BREAKING_ABBREVIATIONS = new Set([
@@ -1518,6 +1521,31 @@
         mode: null,
         reason: !emotionComplete ? 'waiting_emotion' : 'invalid_emotion',
       };
+    }
+
+    // Clause stable en cours de flux : une virgule suivie d'espace fige le
+    // préfixe déjà reçu. Démarrer la spéculation Piper dessus évite d'attendre
+    // la fin de la première phrase puis la réponse complète.
+    if (!isReplyComplete) {
+      const clauseWindow = text.slice(0, EARLY_CLAUSE_MAX_CHARS + 1);
+      let clauseCut = -1;
+      for (let i = EARLY_CLAUSE_MIN_CHARS - 1; i < clauseWindow.length - 1; i += 1) {
+        const ch = clauseWindow[i];
+        if ((ch === ',' || ch === ':') && /\s/.test(clauseWindow[i + 1])) {
+          clauseCut = i + 1;
+        }
+      }
+      if (clauseCut >= EARLY_CLAUSE_MIN_CHARS) {
+        const candidate = text.slice(0, clauseCut).trim();
+        if (countWords(candidate) >= EARLY_CLAUSE_MIN_WORDS) {
+          return {
+            ready: true,
+            firstPhrase: candidate,
+            mode: 'early_clause',
+            reason: 'clause_boundary_ready',
+          };
+        }
+      }
     }
 
     const endIndices = findSentenceEndIndices(text, isReplyComplete);

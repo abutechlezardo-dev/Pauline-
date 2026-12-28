@@ -568,7 +568,7 @@ test('App.js VM integration: Vitesse de parole persists across reload and sends 
     'neutre'
   )[0].scales;
   const slowScales = app2.synthCalls[0].scales;
-  assert.equal(slowScales.lengthScale, 1.136);
+  assert.equal(slowScales.lengthScale, Number((baselineNeutreScales.lengthScale / 0.88).toFixed(3)));
   assert.equal(slowScales.noiseScale, baselineNeutreScales.noiseScale);
   assert.equal(slowScales.noiseW, baselineNeutreScales.noiseW);
 
@@ -581,7 +581,7 @@ test('App.js VM integration: Vitesse de parole persists across reload and sends 
   await new Promise((r) => setTimeout(r, 50));
   assert.ok(app2.synthCalls.length > prevCalls);
   const fastScales = app2.synthCalls[prevCalls].scales;
-  assert.equal(fastScales.lengthScale, 0.926);
+  assert.equal(fastScales.lengthScale, Number((baselineNeutreScales.lengthScale / 1.08).toFixed(3)));
   assert.equal(fastScales.noiseScale, baselineNeutreScales.noiseScale);
   assert.equal(fastScales.noiseW, baselineNeutreScales.noiseW);
 });
