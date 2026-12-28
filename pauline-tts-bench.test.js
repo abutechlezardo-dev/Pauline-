@@ -864,3 +864,115 @@ test('13. Import OPFS (groupé/successif), fichiers manquants, protection écras
   assert.equal(posted[0].result.storage.metadata.phonemizerHints.phonemizer, 'espeak-ng');
 });
 
+test('14. Alias Firefox Android config.json.txt / vocab.json.txt : noms canoniques OPFS, octets intacts, SHA-256, collisions et écrasement', async () => {
+  const api = loadBenchImportHelpers();
+  const opfs = createMemoryOpfs();
+
+  const configStr = JSON.stringify({
+    type: 'KITTEN2_TINY',
+    sample_rate: 24000,
+    language: 'fr',
+  });
+  const vocabStr = JSON.stringify({ a: 1, b: 2, e: 3, ' ': 4, o: 5 });
+  const configBuf = Buffer.from(configStr, 'utf8');
+  const vocabBuf = Buffer.from(vocabStr, 'utf8');
+  const expectedConfigSha = crypto.createHash('sha256').update(configBuf).digest('hex');
+  const expectedVocabSha = crypto.createHash('sha256').update(vocabBuf).digest('hex');
+
+  // 1. config.json.txt et vocab.json.txt valides -> enregistrés comme config.json et vocab.json (octets identiques + SHA-256 réel)
+  const resValid = await api.importKittenFilesToOpfs(
+    [makeFakeFile('config.json.txt', configBuf), makeFakeFile('vocab.json.txt', vocabBuf)],
+    {
+      storage: opfs.storage,
+      confirmOverwrite: async () => false,
+    }
+  );
+  assert.deepEqual(Array.from(resValid.written).sort(), ['config.json', 'vocab.json']);
+  assert.deepEqual(Array.from(resValid.rejected), []);
+  assert.equal(resValid.accepted.length, 2);
+
+  const accConfig = resValid.accepted.find((a) => a.canonicalName === 'config.json');
+  const accVocab = resValid.accepted.find((a) => a.canonicalName === 'vocab.json');
+  assert.equal(accConfig.originalName, 'config.json.txt');
+  assert.equal(accConfig.usedAlias, true);
+  assert.equal(accConfig.sha256, expectedConfigSha);
+  assert.equal(accVocab.originalName, 'vocab.json.txt');
+  assert.equal(accVocab.usedAlias, true);
+  assert.equal(accVocab.sha256, expectedVocabSha);
+  assert.equal(accVocab.details.tokenCount, 5);
+  assert.deepEqual(opfs.dirs.get('kitten-tts-pico-fr').get('config.json'), configBuf);
+  assert.deepEqual(opfs.dirs.get('kitten-tts-pico-fr').get('vocab.json'), vocabBuf);
+  assert.equal(opfs.dirs.get('kitten-tts-pico-fr').has('config.json.txt'), false);
+  assert.equal(opfs.dirs.get('kitten-tts-pico-fr').has('vocab.json.txt'), false);
+
+  // 2. Contenus invalides sur .json.txt refusés (JSON cassé, vide, tableau [], texte brut)
+  for (const [fname, content] of [
+    ['config.json.txt', '{sample_rate: invalide}   '],
+    ['vocab.json.txt', '                         '],
+    ['config.json.txt', '["pas", "un", "objet", 123]'],
+    ['vocab.json.txt', 'ceci est du texte brut non json'],
+  ]) {
+    const rBad = await api.validateKittenImportFile(makeFakeFile(fname, content));
+    assert.equal(rBad.ok, false, fname + ' invalide aurait dû être refusé');
+  }
+
+  // 3. Extensions / variantes / chemins inattendus refusés
+  for (const badName of [
+    'kitten_tts_2_pico_fr_int4.onnx.txt',
+    'voices_fr.npz.txt',
+    'config.txt',
+    'vocab.txt',
+    'config.json.bak',
+    '../config.json.txt',
+    'CONFIG.JSON.TXT',
+    'VOCAB.JSON.TXT',
+  ]) {
+    const rExt = await api.validateKittenImportFile(makeFakeFile(badName, configBuf));
+    assert.equal(rExt.ok, false, 'Nom interdit aurait dû être refusé : ' + badName);
+  }
+
+  // 4. Collision dans la même sélection (config.json + config.json.txt) -> refus des deux sans écriture ambiguë
+  const collisionRes = await api.importKittenFilesToOpfs(
+    [
+      makeFakeFile('config.json', JSON.stringify({ type: 'A', sample_rate: 24000 })),
+      makeFakeFile('config.json.txt', JSON.stringify({ type: 'B', sample_rate: 24000 })),
+    ],
+    {
+      storage: opfs.storage,
+      confirmOverwrite: async () => true,
+    }
+  );
+  assert.deepEqual(Array.from(collisionRes.written), []);
+  assert.equal(collisionRes.rejected.length, 2);
+  assert.match(collisionRes.rejected[0].errors.join(' '), /Collision/);
+  assert.deepEqual(opfs.dirs.get('kitten-tts-pico-fr').get('config.json'), configBuf);
+
+  // 5. Protection contre l'écrasement conservée pour config.json.txt face à un config.json existant
+  const updatedConfigBuf = Buffer.from(JSON.stringify({ type: 'UPDATED', sample_rate: 24000 }), 'utf8');
+  let capturedLabels = [];
+  const rRefused = await api.importKittenFilesToOpfs([makeFakeFile('config.json.txt', updatedConfigBuf)], {
+    storage: opfs.storage,
+    confirmOverwrite: async (names, labels) => {
+      assert.deepEqual(Array.from(names), ['config.json']);
+      capturedLabels = Array.from(labels || []);
+      return false;
+    },
+  });
+  assert.deepEqual(Array.from(rRefused.written), []);
+  assert.deepEqual(Array.from(rRefused.skippedOverwrite), ['config.json']);
+  assert.match(capturedLabels[0] || '', /config\.json\.txt/);
+  assert.deepEqual(opfs.dirs.get('kitten-tts-pico-fr').get('config.json'), configBuf);
+
+  const rAccepted = await api.importKittenFilesToOpfs([makeFakeFile('config.json.txt', updatedConfigBuf)], {
+    storage: opfs.storage,
+    confirmOverwrite: async () => true,
+  });
+  assert.deepEqual(Array.from(rAccepted.written), ['config.json']);
+  assert.deepEqual(opfs.dirs.get('kitten-tts-pico-fr').get('config.json'), updatedConfigBuf);
+
+  // 6. Vérification d'aide UI dans pwa/tts-bench.html
+  assert.match(BENCH_HTML, /config\.json\.txt/);
+  assert.match(BENCH_HTML, /vocab\.json\.txt/);
+});
+
+

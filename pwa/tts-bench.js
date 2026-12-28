@@ -23,6 +23,11 @@ export const KITTEN_IMPORT_ALLOWED_FILES = Object.freeze({
   'vocab.json': Object.freeze({ kind: 'vocab', minBytes: 20 }),
   'voices_fr.npz': Object.freeze({ kind: 'npz', minBytes: 100 }),
 });
+// Alias stricts ajoutés par Firefox Android lors du téléchargement depuis Hugging Face
+export const KITTEN_IMPORT_NAME_ALIASES = Object.freeze({
+  'config.json.txt': 'config.json',
+  'vocab.json.txt': 'vocab.json',
+});
 const KITTEN_IMPORT_FILENAMES = Object.keys(KITTEN_IMPORT_ALLOWED_FILES);
 
 // Corpus figé de exactement 30 phrases françaises identiques pour les deux moteurs
@@ -654,6 +659,9 @@ export async function validateKittenImportFile(fileLike) {
     return {
       ok: false,
       name: rawName || '(sans nom)',
+      originalName: rawName || '(sans nom)',
+      canonicalName: null,
+      usedAlias: false,
       size: Number((fileLike && fileLike.size) || 0),
       sha256: null,
       sha256Status: 'NON VÉRIFIÉ',
@@ -662,19 +670,28 @@ export async function validateKittenImportFile(fileLike) {
       buffer: null,
     };
   }
-  const spec = Object.prototype.hasOwnProperty.call(KITTEN_IMPORT_ALLOWED_FILES, rawName)
-    ? KITTEN_IMPORT_ALLOWED_FILES[rawName]
+  const canonicalName = Object.prototype.hasOwnProperty.call(KITTEN_IMPORT_NAME_ALIASES, rawName)
+    ? KITTEN_IMPORT_NAME_ALIASES[rawName]
+    : rawName;
+  const usedAlias = canonicalName !== rawName;
+  const spec = Object.prototype.hasOwnProperty.call(KITTEN_IMPORT_ALLOWED_FILES, canonicalName)
+    ? KITTEN_IMPORT_ALLOWED_FILES[canonicalName]
     : null;
   if (!spec) {
     return {
       ok: false,
       name: rawName,
+      originalName: rawName,
+      canonicalName: null,
+      usedAlias: false,
       size: Number((fileLike && fileLike.size) || 0),
       sha256: null,
       sha256Status: 'NON VÉRIFIÉ',
       details: {},
       errors: [
-        'Fichier non autorisé. Fichiers attendus : ' + KITTEN_IMPORT_FILENAMES.join(', ') + '.',
+        'Fichier non autorisé. Fichiers attendus : ' +
+          KITTEN_IMPORT_FILENAMES.join(', ') +
+          ' (alias JSON Firefox Android acceptés : config.json.txt, vocab.json.txt).',
       ],
       buffer: null,
     };
@@ -753,7 +770,10 @@ export async function validateKittenImportFile(fileLike) {
   const hashInfo = await computeSha256Hex(buffer);
   return {
     ok: errors.length === 0,
-    name: rawName,
+    name: canonicalName,
+    originalName: rawName,
+    canonicalName,
+    usedAlias,
     size,
     sha256: hashInfo.sha256,
     sha256Status: hashInfo.status,
@@ -787,15 +807,49 @@ export async function importKittenFilesToOpfs(fileList, deps = {}) {
   }
 
   // Étape 1 : valider tous les fichiers sélectionnés avant toute écriture OPFS
+  const acceptedByCanonical = new Map();
   for (let i = 0; i < files.length; i += 1) {
     onProgress(i, files.length, 'Validation : ' + (files[i].name || 'fichier'));
     const validated = await validateKittenImportFile(files[i]);
     if (validated.ok) {
-      report.accepted.push(validated);
+      const bucket = acceptedByCanonical.get(validated.canonicalName) || [];
+      bucket.push(validated);
+      acceptedByCanonical.set(validated.canonicalName, bucket);
     } else {
       report.rejected.push(validated);
     }
   }
+
+  // Rejeter toute collision ambiguë dans la même sélection (ex. config.json + config.json.txt)
+  acceptedByCanonical.forEach((bucket, canonicalName) => {
+    if (bucket.length === 1) {
+      report.accepted.push(bucket[0]);
+      return;
+    }
+    const origNames = bucket.map((b) => b.originalName).join(', ');
+    for (let i = 0; i < bucket.length; i += 1) {
+      const dup = bucket[i];
+      report.rejected.push({
+        ok: false,
+        name: dup.originalName,
+        originalName: dup.originalName,
+        canonicalName,
+        usedAlias: dup.usedAlias,
+        size: dup.size,
+        sha256: dup.sha256,
+        sha256Status: dup.sha256Status,
+        details: dup.details,
+        errors: [
+          'Collision dans la sélection pour ' +
+            canonicalName +
+            ' (' +
+            origNames +
+            ') : importez un seul de ces fichiers.',
+        ],
+        buffer: null,
+      });
+    }
+  });
 
   if (report.accepted.length === 0) {
     report.errors.push('Aucun fichier valide à copier dans OPFS.');
@@ -808,17 +862,22 @@ export async function importKittenFilesToOpfs(fileList, deps = {}) {
   }
 
   const root = await storageApi.getDirectory();
-  // Étape 2 : vérifier l'existant AVANT création ou remplacement
+  // Étape 2 : vérifier l'existant AVANT création ou remplacement (par nom canonique)
   const existingNames = [];
+  const existingLabels = [];
   let dirExistsBefore = false;
   try {
     const existingDir = await root.getDirectoryHandle(KITTEN_OPFS_DIR, { create: false });
     dirExistsBefore = true;
     for (let i = 0; i < report.accepted.length; i += 1) {
-      const name = report.accepted[i].name;
+      const entry = report.accepted[i];
+      const name = entry.canonicalName;
       try {
         await existingDir.getFileHandle(name, { create: false });
         existingNames.push(name);
+        existingLabels.push(
+          entry.usedAlias ? name + ' (depuis ' + entry.originalName + ')' : name
+        );
       } catch {
         // Fichier absent
       }
@@ -829,7 +888,7 @@ export async function importKittenFilesToOpfs(fileList, deps = {}) {
 
   let allowOverwrite = false;
   if (existingNames.length > 0) {
-    allowOverwrite = Boolean(await confirmOverwrite(existingNames));
+    allowOverwrite = Boolean(await confirmOverwrite(existingNames, existingLabels));
     if (!allowOverwrite) {
       report.skippedOverwrite = existingNames.slice();
     }
@@ -887,17 +946,19 @@ export async function importKittenFilesToOpfs(fileList, deps = {}) {
   return report;
 }
 
-function askOverwriteConfirmationUi(existingNames) {
+function askOverwriteConfirmationUi(existingNames, existingLabels) {
   return new Promise((resolve) => {
     if (!els.overwriteBox || !els.overwriteText || !els.btnConfirmOverwrite || !els.btnCancelOverwrite) {
       resolve(false);
       return;
     }
+    const labels =
+      Array.isArray(existingLabels) && existingLabels.length > 0 ? existingLabels : existingNames;
     els.overwriteText.textContent =
       'Ces fichiers existent déjà dans OPFS/' +
       KITTEN_OPFS_DIR +
       '/ : ' +
-      existingNames.join(', ') +
+      labels.join(', ') +
       '. Confirmez-vous leur remplacement ? (Annuler conserve les fichiers existants intacts.)';
     els.overwriteBox.classList.remove('hidden');
 
@@ -924,6 +985,9 @@ function formatImportDetails(entry) {
   if (entry.errors && entry.errors.length > 0) return entry.errors.join(' | ');
   const d = entry.details || {};
   const parts = [];
+  if (entry.usedAlias && entry.originalName && entry.canonicalName) {
+    parts.push('Alias Firefox : ' + entry.originalName + ' → ' + entry.canonicalName);
+  }
   if (d.kind === 'onnx' && d.binaryCheck) parts.push(d.binaryCheck);
   if (d.kind === 'config') {
     if (d.modelType) parts.push('type=' + d.modelType);
@@ -978,8 +1042,12 @@ function renderKittenImportTable(report) {
       : diskSize !== null
         ? 'Présent (OPFS)'
         : 'Absent';
+    const displayName =
+      cachedEntry && cachedEntry.usedAlias && cachedEntry.originalName
+        ? name + ' (' + cachedEntry.originalName + ')'
+        : name;
     rows.push({
-      name,
+      name: displayName,
       status: statusLabel,
       size: cachedEntry ? fmtBytes(cachedEntry.size) : diskSize !== null ? fmtBytes(diskSize) : '—',
       sha256: cachedEntry && cachedEntry.sha256 ? cachedEntry.sha256 : 'NON VÉRIFIÉ',
@@ -989,9 +1057,10 @@ function renderKittenImportTable(report) {
   if (report && Array.isArray(report.rejected)) {
     for (let i = 0; i < report.rejected.length; i += 1) {
       const rej = report.rejected[i];
-      if (!KITTEN_IMPORT_FILENAMES.includes(rej.name)) {
+      const rejLabel = rej.originalName || rej.name;
+      if (!KITTEN_IMPORT_FILENAMES.includes(rejLabel)) {
         rows.push({
-          name: rej.name,
+          name: rejLabel,
           status: 'Refusé',
           size: fmtBytes(rej.size),
           sha256: rej.sha256 || 'NON VÉRIFIÉ',
@@ -1036,9 +1105,19 @@ async function handleKittenFilesSelected(fileList) {
       written: report.written,
       skippedOverwrite: report.skippedOverwrite,
       missingAfterImport: report.missingAfterImport,
-      rejected: report.rejected.map((r) => ({ name: r.name, size: r.size, errors: r.errors })),
+      rejected: report.rejected.map((r) => ({
+        name: r.name,
+        originalName: r.originalName || r.name,
+        canonicalName: r.canonicalName || null,
+        usedAlias: Boolean(r.usedAlias),
+        size: r.size,
+        errors: r.errors,
+      })),
       accepted: report.accepted.map((a) => ({
         name: a.name,
+        originalName: a.originalName || a.name,
+        canonicalName: a.canonicalName || a.name,
+        usedAlias: Boolean(a.usedAlias),
         size: a.size,
         sha256: a.sha256,
         sha256Status: a.sha256Status,
@@ -1049,14 +1128,15 @@ async function handleKittenFilesSelected(fileList) {
 
     for (let i = 0; i < report.accepted.length; i += 1) {
       const a = report.accepted[i];
-      if (!report.skippedOverwrite.includes(a.name)) {
-        state.kittenImportEntries[a.name] = a;
+      if (!report.skippedOverwrite.includes(a.canonicalName)) {
+        state.kittenImportEntries[a.canonicalName] = a;
       }
     }
     for (let i = 0; i < report.rejected.length; i += 1) {
       const r = report.rejected[i];
-      if (KITTEN_IMPORT_FILENAMES.includes(r.name) && !state.kittenImportEntries[r.name]) {
-        state.kittenImportEntries[r.name] = r;
+      const targetKey = r.canonicalName || r.name;
+      if (KITTEN_IMPORT_FILENAMES.includes(targetKey) && !state.kittenImportEntries[targetKey]) {
+        state.kittenImportEntries[targetKey] = r;
       }
     }
 
