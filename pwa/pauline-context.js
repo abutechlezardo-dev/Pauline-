@@ -662,6 +662,98 @@
     };
   }
 
+  function getParisCalendarDaysDiff(fromMs, toMs) {
+    if (!isValidEpochMs(fromMs) || !isValidEpochMs(toMs) || toMs < fromMs) return null;
+    const fromP = getParisParts(new Date(fromMs));
+    const toP = getParisParts(new Date(toMs));
+    const fromDayUtc = Date.UTC(fromP.year, fromP.month - 1, fromP.day);
+    const toDayUtc = Date.UTC(toP.year, toP.month - 1, toP.day);
+    return Math.round((toDayUtc - fromDayUtc) / 86400000);
+  }
+
+  /**
+   * Classe le délai depuis le dernier véritable échange selon 6 régimes cohérents
+   * avec le temps réellement écoulé et les dates Europe/Paris :
+   * - immediate : échange immédiat (< 2 min)
+   * - intermediate_pause : pause intermédiaire (2 min à < 2 h, même avec passage de minuit)
+   * - several_hours : pause de plusieurs heures (>= 2 h, même jour)
+   * - next_day : retour le lendemain après une pause de plusieurs heures (>= 2 h et changement de jour)
+   * - one_day_plus : retour après au moins une journée (>= 24 h réellement écoulées)
+   * - multi_day : retour après plusieurs jours (>= 48 h réellement écoulées ou >= 3 jours calendaires)
+   */
+  function classifyElapsedTimeRegime(clock) {
+    if (
+      !clock ||
+      typeof clock !== 'object' ||
+      !isValidEpochMs(clock.lastExchangeMs) ||
+      !isValidEpochMs(clock.nowMs) ||
+      typeof clock.elapsedMs !== 'number' ||
+      !Number.isFinite(clock.elapsedMs) ||
+      clock.elapsedMs < 0
+    ) {
+      return null;
+    }
+
+    const deltaMs = clock.elapsedMs;
+    const dayDiff = getParisCalendarDaysDiff(clock.lastExchangeMs, clock.nowMs);
+    const TWO_MIN_MS = 2 * 60 * 1000;
+    const TWO_HOURS_MS = 2 * 60 * 60 * 1000;
+    const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+    const TWO_DAYS_MS = 48 * 60 * 60 * 1000;
+
+    if (deltaMs >= TWO_DAYS_MS || (dayDiff !== null && dayDiff >= 3)) {
+      return {
+        regime: 'multi_day',
+        dayDiff: dayDiff || 0,
+        guidance:
+          '- Attitude temporelle (retour après plusieurs jours) : accueille-le avec un peu plus de chaleur et d’attention, sans reproche, sans culpabilisation et sans réciter mécaniquement la durée exacte.',
+      };
+    }
+
+    if (deltaMs >= ONE_DAY_MS) {
+      return {
+        regime: 'one_day_plus',
+        dayDiff: dayDiff || 0,
+        guidance:
+          '- Attitude temporelle (retour après au moins une journée) : accueille-le chaleureusement en tenant naturellement compte de cette pause d’au moins une journée, sans reproche et sans réciter mécaniquement la durée exacte.',
+      };
+    }
+
+    if (deltaMs < TWO_MIN_MS) {
+      return {
+        regime: 'immediate',
+        dayDiff: dayDiff || 0,
+        guidance:
+          '- Attitude temporelle (échange immédiat) : reste dans la continuité directe de la conversation en cours, sans resaluer ni commenter le délai.',
+      };
+    }
+
+    if (deltaMs < TWO_HOURS_MS) {
+      return {
+        regime: 'intermediate_pause',
+        dayDiff: dayDiff || 0,
+        guidance:
+          '- Attitude temporelle (pause intermédiaire) : reprends naturellement le fil de la conversation en tenant compte avec légèreté du temps réellement écoulé, sans dramatiser ni commenter inutilement la pause.',
+      };
+    }
+
+    if (dayDiff !== null && dayDiff >= 1) {
+      return {
+        regime: 'next_day',
+        dayDiff,
+        guidance:
+          '- Attitude temporelle (retour le lendemain après une pause de plusieurs heures) : adapte naturellement ton accueil au nouveau jour sans faire comme si la conversation venait de se terminer à l’instant.',
+      };
+    }
+
+    return {
+      regime: 'several_hours',
+      dayDiff: dayDiff || 0,
+      guidance:
+        '- Attitude temporelle (pause de plusieurs heures) : reprends naturellement avec fluidité, avec une éventuelle attention discrète au temps passé uniquement si cela s’y prête.',
+    };
+  }
+
   function buildOpenMeteoUrl() {
     const { latitude, longitude, timezone } = SAINT_PIERRE_DES_CORPS_COORDS;
     return (
@@ -4987,10 +5079,7 @@
         let intervalNote = '';
         if (prevValidMs !== null && msgMs >= prevValidMs) {
           const deltaMs = msgMs - prevValidMs;
-          intervalNote =
-            deltaMs < 60000
-              ? ' (+moins d’1 min)'
-              : ' (+' + formatExactDurationFrench(deltaMs) + ')';
+          intervalNote = ' (+' + formatExactDurationFrench(deltaMs) + ')';
         }
         prevValidMs = msgMs;
         if (!isTechnicalOrInterruptedMessage(m)) {
@@ -5026,16 +5115,17 @@
       if (lastSubstantialMs !== null && safeClock.nowMs >= lastSubstantialMs) {
         const subDelta = safeClock.nowMs - lastSubstantialMs;
         gapParts.push(
-          '+' +
-            (subDelta < 60000 ? 'moins d’1 min' : formatExactDurationFrench(subDelta)) +
-            ' depuis le dernier véritable échange'
+          '+' + formatExactDurationFrench(subDelta) + ' depuis le dernier véritable échange'
         );
       } else if (prevValidMs !== null && safeClock.nowMs >= prevValidMs) {
         const deltaNow = safeClock.nowMs - prevValidMs;
         gapParts.push(
-          '+' +
-            (deltaNow < 60000 ? 'moins d’1 min' : formatExactDurationFrench(deltaNow)) +
-            ' depuis le message précédent'
+          '+' + formatExactDurationFrench(deltaNow) + ' depuis le message précédent'
+        );
+      } else if (isValidEpochMs(safeClock.lastExchangeMs) && safeClock.nowMs >= safeClock.lastExchangeMs) {
+        const fallbackDelta = safeClock.nowMs - safeClock.lastExchangeMs;
+        gapParts.push(
+          '+' + formatExactDurationFrench(fallbackDelta) + ' depuis le dernier échange connu'
         );
       }
       if (lastGreetingMs !== null && (!lastSubstantialMs || lastGreetingMs > lastSubstantialMs)) {
@@ -5189,6 +5279,7 @@
     const lastExchangeLine = clock.lastExchangeTimeStr
       ? clock.lastExchangeTimeStr + ' (temps exact écoulé jusqu’à maintenant : ' + clock.elapsedExactLabel + ')'
       : 'aucun horodatage précédent connu';
+    const elapsedRegime = classifyElapsedTimeRegime(clock);
 
     return [
       buildPersonaCoreBlock(firstName),
@@ -5199,9 +5290,10 @@
       '- Heure locale exacte actuelle : ' + clock.timeStr + ' (' + clock.timeZone + ' — ' + clock.dstLabel + ')',
       '- Moment de la journée : ' + clock.period,
       '- Dernier échange horodaté : ' + lastExchangeLine,
+      elapsedRegime ? elapsedRegime.guidance : null,
       timeMoodGuidance,
       '- RÈGLE ANTI-CONFUSION TEMPORELLE : L’heure actuelle (' + clock.timeStr + ') vaut UNIQUEMENT pour la réponse présente. N’attribue JAMAIS l’heure actuelle à un ancien message, et n’invente aucune heure pour un ancien message marqué « Horodatage inconnu ».',
-      '- RÈGLE ANTI-RÉPÉTITION HORAIRE : Ne répète JAMAIS mécaniquement l’heure qu’il est (évite « Il est 14 h 05… » à chaque message). Utilise les heures et les durées écoulées silencieusement ou naturellement.',
+      '- RÈGLE DE DISCRÉTION TEMPORELLE : Utilise le temps écoulé de façon implicite et naturelle. N’annonce JAMAIS mécaniquement une durée exacte (évite « Cela fait exactement 3 heures que tu es parti » ou « Il est 14 h 05… ») et ne commente pas systématiquement l’heure ou le délai.',
       lifeBlock ? '' : null,
       lifeBlock,
       '',
@@ -5298,6 +5390,7 @@
       }
     };
 
+    let lastHeaderDateIso = '';
     const recentHistory = Array.isArray(messages) ? messages.slice(-24) : [];
     for (let i = 0; i < recentHistory.length; i += 1) {
       const m = recentHistory[i];
@@ -5317,17 +5410,12 @@
             msgMs !== null
               ? (() => {
                   const gp = getParisParts(new Date(msgMs));
-                  return (
-                    '[' +
-                    gp.isoDate +
-                    ' (' +
-                    gp.weekday +
-                    ') · ' +
-                    gp.timeStr +
-                    ' ' +
-                    PARIS_TIME_ZONE +
-                    ' · appel vocal] '
-                  );
+                  const datePart =
+                    gp.isoDate !== lastHeaderDateIso
+                      ? gp.isoDate + ' (' + gp.weekday + ') · '
+                      : '';
+                  lastHeaderDateIso = gp.isoDate;
+                  return '[' + datePart + gp.timeStr + ' · appel vocal] ';
                 })()
               : '[appel vocal] ';
           pushMergedTurn('user', greetingPrefix + '(Ton compagnon vient de lancer un appel vocal et tu décroches.)');
@@ -5339,12 +5427,17 @@
         pushMergedTurn('model', JSON.stringify(payloadObj));
       } else if (msgMs !== null) {
         const mp = getParisParts(new Date(msgMs));
+        const datePart =
+          mp.isoDate !== lastHeaderDateIso
+            ? mp.isoDate + ' (' + mp.weekday + ') · '
+            : '';
+        lastHeaderDateIso = mp.isoDate;
         const channelTag =
           m.channel === 'voice' ? ' · appel vocal' : m.channel === 'sms' ? ' · SMS' : '';
         const interruptTag = m.interruptedBeforeReply
           ? ' — message interrompu avant réponse de Pauline'
           : '';
-        const stamp = '[' + mp.isoDate + ' (' + mp.weekday + ') · ' + mp.timeStr + ' ' + PARIS_TIME_ZONE + channelTag + interruptTag + '] ';
+        const stamp = '[' + datePart + mp.timeStr + channelTag + interruptTag + '] ';
         pushMergedTurn('user', stamp + String(m.text).trim());
       } else {
         const channelTag =
@@ -5360,30 +5453,27 @@
     const refElapsedMs = lastSubstantialHistoryMs !== null ? lastSubstantialHistoryMs : lastValidHistoryMs;
     if (refElapsedMs !== null && clock.nowMs >= refElapsedMs) {
       const deltaMs = clock.nowMs - refElapsedMs;
-      const labelSuffix =
-        lastSubstantialHistoryMs !== null && lastValidHistoryMs !== null && lastSubstantialHistoryMs < lastValidHistoryMs
+      const labelSuffix = isVoiceGreeting
+        ? ' depuis le dernier échange'
+        : lastSubstantialHistoryMs !== null && lastValidHistoryMs !== null && lastSubstantialHistoryMs < lastValidHistoryMs
           ? ' depuis le dernier véritable échange'
           : ' depuis le dernier message';
-      elapsedNote =
-        deltaMs < 60000
-          ? ' · +moins d’1 min' + labelSuffix
-          : ' · +' + formatExactDurationFrench(deltaMs) + labelSuffix;
+      elapsedNote = ' · +' + formatExactDurationFrench(deltaMs) + labelSuffix;
     }
 
     const currentChannelTag = isVoiceGreeting
-      ? ''
+      ? ' · APPEL VOCAL'
       : isVoiceMode
         ? ' · APPEL VOCAL EN DIRECT'
         : ' · SMS';
+    const currentDatePart =
+      clock.isoDate !== lastHeaderDateIso
+        ? clock.isoDate + ' (' + clock.weekday + ') · '
+        : '';
     const currentHeader =
       '[' +
-      clock.isoDate +
-      ' (' +
-      clock.weekday +
-      ') · ' +
+      currentDatePart +
       clock.timeStr +
-      ' ' +
-      clock.timeZone +
       ' — MAINTENANT' +
       elapsedNote +
       currentChannelTag +
@@ -5414,49 +5504,20 @@
       messages,
       params && params.previousExchangeAt
     );
-    const clock = getRealtimeClockContext(lastSubstantialAt, params && params.now);
-    let lastValidHistoryMs = null;
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      const m = messages[i];
-      if (!m || isTechnicalOrInterruptedMessage(m)) continue;
-      const ms = resolveMessageEpochMs(m);
-      if (ms !== null) {
-        lastValidHistoryMs = ms;
-        break;
-      }
-    }
-    if (lastValidHistoryMs === null) {
-      lastValidHistoryMs = lastSubstantialAt;
-    }
-    let elapsedNote = '';
-    if (lastValidHistoryMs !== null && clock.nowMs >= lastValidHistoryMs) {
-      const deltaMs = clock.nowMs - lastValidHistoryMs;
-      elapsedNote =
-        deltaMs < 60000
-          ? ' · +moins d’1 min depuis le dernier échange'
-          : ' · +' + formatExactDurationFrench(deltaMs) + ' depuis le dernier échange';
-    }
     const greetingTriggerText =
-      '[' +
-      clock.isoDate +
-      ' (' +
-      clock.weekday +
-      ') · ' +
-      clock.timeStr +
-      ' ' +
-      clock.timeZone +
-      elapsedNote +
-      '] (Ton compagnon vient d’appuyer pour t’appeler de vive voix. Tu décroches le téléphone maintenant : commence naturellement par « Allô ? » selon ton humeur, le moment de la journée et votre histoire.)';
+      '(Ton compagnon vient d’appuyer pour t’appeler de vive voix. Tu décroches le téléphone maintenant : commence naturellement par « Allô ? » selon ton humeur, le moment de la journée et votre histoire.)';
 
     return withPerfCollector(params && params._perf, () => ({
       systemInstruction: buildPaulineSystemInstruction({
         ...(params || {}),
+        previousExchangeAt: lastSubstantialAt,
         userMessage: '',
         voiceMode: true,
         voiceGreeting: true,
       }),
       contents: buildPaulineConversationContents({
         ...(params || {}),
+        previousExchangeAt: lastSubstantialAt,
         userMessage: greetingTriggerText,
         voiceMode: true,
         voiceGreeting: true,
@@ -6398,6 +6459,7 @@
     formatMessageTimestampParis,
     formatChronologicalTimelineForPrompt,
     getRealtimeClockContext,
+    classifyElapsedTimeRegime,
     fetchWeatherForSaintPierre,
     ensureFreshWeather,
     parseOpenMeteoResponse,

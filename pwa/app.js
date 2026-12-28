@@ -9013,10 +9013,14 @@
       window.PaulineContext &&
       typeof window.PaulineContext.resolveLastSubstantialExchangeMs === 'function'
     ) {
-      return window.PaulineContext.resolveLastSubstantialExchangeMs(
+      const fromHistory = window.PaulineContext.resolveLastSubstantialExchangeMs(
         priorMessages,
-        Array.isArray(priorMessages) && priorMessages.length === 0 ? state.lastExchangeAt : null
+        null
       );
+      if (fromHistory !== null) {
+        return fromHistory;
+      }
+      return resolveMsgEpochMs(state.lastExchangeAt);
     }
     if (Array.isArray(priorMessages) && priorMessages.length > 0) {
       for (let i = priorMessages.length - 1; i >= 0; i -= 1) {
@@ -9035,7 +9039,6 @@
           return candidateMs;
         }
       }
-      return null;
     }
     return resolveMsgEpochMs(state.lastExchangeAt);
   }
