@@ -418,9 +418,17 @@
             </tbody>
           </table>
         </div>
+        <div class="row-inline">
+          <button type="button" id="btn-extract-amelie" class="accent">
+            Extraire Amelie (amelie.voice.bin)
+          </button>
+          <span id="kitten-amelie-status" class="hint" style="margin: 0;">
+            Extraction <code>voices_fr.npz → amelie.voice.bin</code> (510 × 256 Float32 = 522 240 o) non effectuée.
+          </span>
+        </div>
         <p id="kitten-compat-note" class="hint">
-          Compatibilité ORT 1.20.1 / Opset 21 / <code>DequantizeLinear</code> block_size 128 : NON VÉRIFIÉ tant que la session ONNX n’a pas été testée sur le fichier réel.
-          Synthèse française maintenue bloquée tant que la parité G2P (<code>espeak-ng</code> / <code>vocab.json</code>) n’est pas validée.
+          ORT 1.20.1 avec contournement ciblé <code>GatherSliceToSplitFusion</code> (Phase 2E) : prêt pour inspection de session et des noms d’entrées/sorties ONNX.
+          Parité G2P française (<code>espeak-ng</code> / <code>g2p/</code> / <code>vocab.json</code>) et contrat exact du graphe : <strong>NON VÉRIFIÉ</strong> — synthèse française maintenue bloquée.
         </p>
       </section>
 

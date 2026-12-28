@@ -508,6 +508,8 @@ function loadBenchImportHelpers(overrides = {}) {
     inspectVoicesNpz: sandbox.inspectVoicesNpz,
     validateKittenImportFile: sandbox.validateKittenImportFile,
     importKittenFilesToOpfs: sandbox.importKittenFilesToOpfs,
+    extractAmelieVoiceBuffer: sandbox.extractAmelieVoiceBuffer,
+    extractAndSaveAmelieToOpfs: sandbox.extractAndSaveAmelieToOpfs,
   };
 }
 
@@ -1081,3 +1083,180 @@ test('15. Contournement ciblé GatherSliceToSplitFusion dans le Worker Kitten et
   assert.equal(sha256('pwa/vendor/ort/ort-wasm-simd-threaded.mjs'), '745eb7c0ce6f18a6aa521971b2877babc7ffb27eecb58ab3bc6e5ef4692672e8');
   assert.equal(sha256('pwa/vendor/ort/ort-wasm-simd-threaded.wasm'), '207d02be4591c156b0a98f024f3d58005b5b04c92274d759fb390338c63559ea');
 });
+
+test('16. Extraction stricte amelie.npy (510×256 Float32) → amelie.voice.bin, garde écrasement et blocage G2P conservé', async () => {
+  const api = loadBenchImportHelpers();
+
+  function buildAmelieNpy(opts = {}) {
+    const rows = opts.rows ?? 510;
+    const cols = opts.cols ?? 256;
+    const descr = opts.descr ?? '<f4';
+    const fortran = opts.fortran === true ? 'True' : 'False';
+    const dict = `{'descr': '${descr}', 'fortran_order': ${fortran}, 'shape': (${rows}, ${cols}), }`;
+    let paddedLen = dict.length + 1;
+    while ((10 + paddedLen) % 64 !== 0) paddedLen += 1;
+    const headerBuf = Buffer.from(dict.padEnd(paddedLen - 1, ' ') + '\n', 'ascii');
+    const elemBytes = descr === '<f2' ? 2 : 4;
+    const dataLen = opts.truncateBytes != null ? opts.truncateBytes : rows * cols * elemBytes;
+    const dataBuf = Buffer.alloc(dataLen);
+    if (descr === '<f4' && !opts.allZero && dataLen >= 16) {
+      dataBuf.writeFloatLE(0.5, 0);
+      dataBuf.writeFloatLE(-0.25, 4);
+      if (dataLen >= (509 * 256 + 1) * 4) {
+        dataBuf.writeFloatLE(0.75, 509 * 256 * 4);
+      }
+      if (opts.injectNaN) dataBuf.writeFloatLE(NaN, 12);
+    }
+    const magic = Buffer.from([0x93, 0x4e, 0x55, 0x4d, 0x50, 0x59, 0x01, 0x00]);
+    const lenBuf = Buffer.alloc(2);
+    lenBuf.writeUInt16LE(headerBuf.length, 0);
+    return { npy: Buffer.concat([magic, lenBuf, headerBuf, dataBuf]), rawData: dataBuf };
+  }
+
+  // 1. Extraction valide (ZIP stored et deflate-raw) -> 522 240 o exacts + SHA-256 vérifié
+  const valid = buildAmelieNpy();
+  const expectedSha = crypto.createHash('sha256').update(valid.rawData).digest('hex');
+  for (const method of [0, 8]) {
+    const zip = buildSyntheticZip([{ name: 'amelie.npy', data: valid.npy, method }]);
+    const res = await api.extractAmelieVoiceBuffer(zip);
+    assert.equal(res.ok, true);
+    assert.equal(res.rows, 510);
+    assert.equal(res.cols, 256);
+    assert.equal(res.floatCount, 510 * 256);
+    assert.equal(res.byteLength, 522240);
+    assert.equal(res.nonFiniteCount, 0);
+    assert.equal(res.sha256, expectedSha);
+    assert.deepEqual(Buffer.from(res.buffer), valid.rawData);
+  }
+
+  // 2. Refus stricts (aucune conversion implicite, aucun embedding invalide)
+  const badCases = [
+    ['wrong_dtype', buildAmelieNpy({ descr: '<f2' }).npy],
+    ['fortran_order', buildAmelieNpy({ fortran: true }).npy],
+    ['wrong_shape', buildAmelieNpy({ rows: 400, cols: 256 }).npy],
+    ['truncated', buildAmelieNpy({ truncateBytes: 1000 }).npy],
+    ['nan_value', buildAmelieNpy({ injectNaN: true }).npy],
+    ['all_zero', buildAmelieNpy({ allZero: true }).npy],
+  ];
+  for (const [label, npyBuf] of badCases) {
+    const zip = buildSyntheticZip([{ name: 'amelie.npy', data: npyBuf, method: 0 }]);
+    const rBad = await api.extractAmelieVoiceBuffer(zip);
+    assert.equal(rBad.ok, false, 'Cas invalide aurait dû être refusé : ' + label);
+    assert.equal(rBad.buffer, null);
+  }
+
+  // 3. Sauvegarde OPFS + protection écrasement
+  const opfs = createMemoryOpfs();
+  const dir = await opfs.storage.getDirectory().then((r) => r.getDirectoryHandle('kitten-tts-pico-fr', { create: true }));
+  const writeFile = async (name, buf) => {
+    const fh = await dir.getFileHandle(name, { create: true });
+    const w = await fh.createWritable();
+    await w.write(buf);
+    await w.close();
+  };
+  await writeFile('voices_fr.npz', buildSyntheticZip([{ name: 'amelie.npy', data: valid.npy, method: 8 }]));
+  await writeFile('kitten_tts_2_pico_fr_int4.onnx', Buffer.alloc(128, 1));
+  await writeFile('config.json', Buffer.from(JSON.stringify({ type: 'KITTEN2_TINY', sample_rate: 24000, g2p_dir: 'g2p' }), 'utf8'));
+  await writeFile('vocab.json', Buffer.from(JSON.stringify({ '$': 0, a: 1, b: 2 }), 'utf8'));
+
+  const save1 = await api.extractAndSaveAmelieToOpfs({ storage: opfs.storage, confirmOverwrite: async () => false });
+  assert.equal(save1.ok, true);
+  assert.equal(save1.written, true);
+  assert.equal(save1.byteLength, 522240);
+  assert.equal(opfs.dirs.get('kitten-tts-pico-fr').get('amelie.voice.bin').length, 522240);
+
+  // Refus d'écrasement -> conserve l'existant
+  const sentinel = Buffer.alloc(522240, 0x01);
+  opfs.dirs.get('kitten-tts-pico-fr').set('amelie.voice.bin', sentinel);
+  const saveRefused = await api.extractAndSaveAmelieToOpfs({ storage: opfs.storage, confirmOverwrite: async () => false });
+  assert.equal(saveRefused.ok, true);
+  assert.equal(saveRefused.written, false);
+  assert.equal(saveRefused.skippedOverwrite, true);
+  assert.deepEqual(opfs.dirs.get('kitten-tts-pico-fr').get('amelie.voice.bin'), sentinel);
+
+  // Acceptation d'écrasement -> restaure le vrai buffer
+  const saveOver = await api.extractAndSaveAmelieToOpfs({ storage: opfs.storage, confirmOverwrite: async () => true });
+  assert.equal(saveOver.ok, true);
+  assert.equal(saveOver.written, true);
+  assert.deepEqual(opfs.dirs.get('kitten-tts-pico-fr').get('amelie.voice.bin'), valid.rawData);
+
+  // 4. Vérification dans le Worker isolé (validation amelie.voice.bin, selectStyleRow, contrat ONNX et blocage G2P)
+  const posted = [];
+  let messageHandler = null;
+  const workerSandbox = {
+    URL,
+    Date,
+    Math,
+    Number,
+    String,
+    Boolean,
+    Array,
+    Object,
+    JSON,
+    Promise,
+    Error,
+    RegExp,
+    Uint8Array,
+    ArrayBuffer,
+    Float32Array,
+    Infinity,
+    performance: { now: () => 1 },
+    self: {
+      navigator: { storage: opfs.storage },
+      postMessage: (m) => posted.push(m),
+      addEventListener: (t, fn) => {
+        if (t === 'message') messageHandler = fn;
+      },
+    },
+    __mockOrt: {
+      InferenceSession: {
+        create: async () => ({
+          inputNames: ['input_ids', 'style', 'speed'],
+          outputNames: ['waveform'],
+          release: async () => {},
+        }),
+      },
+    },
+  };
+  vm.runInNewContext(
+    BENCH_WORKER.replace(/import\.meta\.url/g, "'https://abutechlezardo-dev.github.io/Pauline-/tts-bench-worker.js'"),
+    workerSandbox,
+    { filename: 'tts-bench-worker.js' }
+  );
+  vm.runInContext('workerState.ortModule = __mockOrt;', workerSandbox);
+
+  await messageHandler({ data: { id: 1, type: 'inspectAmelieBin' } });
+  assert.equal(posted[0].ok, true);
+  assert.equal(posted[0].result.validation.ok, true);
+  assert.equal(posted[0].result.validation.byteLength, 522240);
+
+  await messageHandler({ data: { id: 2, type: 'init' } });
+  assert.equal(posted[1].ok, true);
+  assert.equal(posted[1].result.loaded, true);
+  assert.equal(posted[1].result.inferenceReady, false, 'Synthèse doit rester strictement bloquée sans parité G2P');
+  assert.equal(posted[1].result.onnxContract.contractMatchesCandidates, true);
+  assert.equal(posted[1].result.metadata.g2pDir, 'g2p');
+  assert.equal(posted[1].result.metadata.zeroTokenKey, '$');
+  assert.equal(
+    posted[1].result.blockers.some((b) => /Extraire Amelie/i.test(b)),
+    false,
+    'Le blocker extracteur Amelie ne doit plus apparaître une fois amelie.voice.bin valide'
+  );
+  assert.equal(
+    posted[1].result.blockers.some((b) => /Phonémiseur|G2P|parité/i.test(b)),
+    true,
+    'Le blocker G2P doit rester actif'
+  );
+
+  // Vérifier selectStyleRow (clamping sûr [0, 509])
+  workerSandbox.__binBuf = valid.rawData.buffer.slice(valid.rawData.byteOffset, valid.rawData.byteOffset + valid.rawData.byteLength);
+  const clampedRow = vm.runInContext('selectStyleRow(__binBuf, 999)', workerSandbox);
+  assert.equal(clampedRow.rowIndex, 509);
+  assert.equal(clampedRow.style.length, 256);
+  assert.equal(clampedRow.style[0], 0.75);
+
+  // 5. UI HTML présente
+  assert.match(BENCH_HTML, /id="btn-extract-amelie"/);
+  assert.match(BENCH_HTML, /id="kitten-amelie-status"/);
+});
+

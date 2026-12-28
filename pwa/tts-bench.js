@@ -30,6 +30,11 @@ export const KITTEN_IMPORT_NAME_ALIASES = Object.freeze({
 });
 const KITTEN_IMPORT_FILENAMES = Object.keys(KITTEN_IMPORT_ALLOWED_FILES);
 
+export const KITTEN_VOICE_BIN_NAME = 'amelie.voice.bin';
+export const KITTEN_VOICE_EXPECTED_ROWS = 510;
+export const KITTEN_VOICE_EXPECTED_COLS = 256;
+export const KITTEN_VOICE_EXPECTED_BYTES = KITTEN_VOICE_EXPECTED_ROWS * KITTEN_VOICE_EXPECTED_COLS * 4;
+
 // Corpus figé de exactement 30 phrases françaises identiques pour les deux moteurs
 export const TEST_CORPUS_30 = [
   // Courtes (1–4)
@@ -95,6 +100,7 @@ const state = {
   baselineCaptured: false,
   kittenImportReport: null,
   kittenImportEntries: {},
+  kittenAmelieExtraction: null,
 };
 
 const els = {
@@ -112,6 +118,8 @@ const els = {
   btnCancelOverwrite: document.getElementById('btn-cancel-overwrite'),
   kittenImportSummary: document.getElementById('kitten-import-summary'),
   kittenImportBody: document.getElementById('kitten-import-body'),
+  btnExtractAmelie: document.getElementById('btn-extract-amelie'),
+  kittenAmelieStatus: document.getElementById('kitten-amelie-status'),
   kittenCompatNote: document.getElementById('kitten-compat-note'),
   btnSpeakOne: document.getElementById('btn-speak-one'),
   btnRun10: document.getElementById('btn-run-10'),
@@ -295,6 +303,7 @@ function updateButtons() {
   if (els.btnLoadPiper) els.btnLoadPiper.disabled = state.busy;
   if (els.btnLoadKitten) els.btnLoadKitten.disabled = state.busy;
   if (els.btnImportKitten) els.btnImportKitten.disabled = state.busy;
+  if (els.btnExtractAmelie) els.btnExtractAmelie.disabled = state.busy;
   if (els.btnSpeakOne) els.btnSpeakOne.disabled = !canSynth;
   if (els.btnRun10) els.btnRun10.disabled = !canSynth;
   if (els.btnRun30) els.btnRun30.disabled = !canSynth;
@@ -523,12 +532,25 @@ export function parseNpyHeader(inputBytes) {
   }
   const headerText = decodeUtf8(bytes.subarray(headerStart, headerStart + headerLen));
   const descrMatch = headerText.match(/'descr'\s*:\s*'([^']+)'/);
+  const fortranMatch = headerText.match(/'fortran_order'\s*:\s*(True|False)/);
   const shapeMatch = headerText.match(/'shape'\s*:\s*\(([^)]*)\)/);
+  let shapeDims = null;
+  if (shapeMatch) {
+    const rawParts = shapeMatch[1]
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (rawParts.length > 0 && rawParts.every((p) => /^\d+$/.test(p))) {
+      shapeDims = rawParts.map((p) => Number(p));
+    }
+  }
   return {
     ok: true,
     version: major + '.' + minor,
     descr: descrMatch ? descrMatch[1] : null,
+    fortranOrder: fortranMatch ? fortranMatch[1] === 'True' : null,
     shape: shapeMatch ? '(' + shapeMatch[1].trim() + ')' : null,
+    shapeDims,
     dataOffset: headerStart + headerLen,
     dataBytes: bytes.byteLength - (headerStart + headerLen),
   };
@@ -635,9 +657,278 @@ export async function inspectVoicesNpz(inputBytes) {
     npyStatus: 'OK',
     npyVersion: npy.version,
     dtype: npy.descr,
+    fortranOrder: npy.fortranOrder,
     shape: npy.shape,
+    shapeDims: npy.shapeDims,
     dataBytes: npy.dataBytes,
     compressionMethod: amelieEntry.compressionMethod,
+  };
+}
+
+export async function extractAmelieVoiceBuffer(inputBytes, options = {}) {
+  const expectedRows = Number(options.expectedRows || KITTEN_VOICE_EXPECTED_ROWS);
+  const expectedCols = Number(options.expectedCols || KITTEN_VOICE_EXPECTED_COLS);
+  const expectedBytes = expectedRows * expectedCols * 4;
+  const errors = [];
+
+  const bytes = inputBytes instanceof Uint8Array ? inputBytes : new Uint8Array(inputBytes);
+  const dir = parseNpzDirectory(bytes);
+  if (!dir.ok) {
+    return { ok: false, errors: [dir.error], buffer: null };
+  }
+  const amelieEntry = dir.entries.find((e) => /^amelie\.npy$/i.test(e.name.split('/').pop()));
+  if (!amelieEntry) {
+    return { ok: false, errors: ['Entrée amelie.npy introuvable dans voices_fr.npz.'], buffer: null };
+  }
+  const extracted = await extractZipEntryBytes(bytes, amelieEntry);
+  if (!extracted.ok) {
+    return { ok: false, errors: [extracted.error || 'Échec extraction ZIP de amelie.npy.'], buffer: null };
+  }
+  const npy = parseNpyHeader(extracted.bytes);
+  if (!npy.ok) {
+    return { ok: false, errors: [npy.error], buffer: null };
+  }
+  if (npy.descr !== '<f4') {
+    errors.push(
+      'Type numérique non conforme : ' +
+        String(npy.descr) +
+        ' (attendu : <f4 Float32 little-endian, aucune conversion implicite appliquée).'
+    );
+  }
+  if (npy.fortranOrder !== false) {
+    errors.push(
+      'Ordre des données non conforme (fortran_order=' +
+        String(npy.fortranOrder) +
+        ' ; ordre C ligne-majeur requis).'
+    );
+  }
+  const dims = Array.isArray(npy.shapeDims) ? npy.shapeDims : [];
+  if (dims.length !== 2 || dims[0] !== expectedRows || dims[1] !== expectedCols) {
+    errors.push(
+      'Dimensions inattendues : ' +
+        String(npy.shape || 'inconnue') +
+        ' (attendu : (' +
+        expectedRows +
+        ', ' +
+        expectedCols +
+        ')).'
+    );
+  }
+  if (npy.dataBytes !== expectedBytes) {
+    errors.push(
+      'Taille brute inattendue : ' +
+        npy.dataBytes +
+        ' o (attendu : ' +
+        expectedBytes +
+        ' o = ' +
+        expectedRows +
+        ' × ' +
+        expectedCols +
+        ' × 4).'
+    );
+  }
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      amelieEntryName: amelieEntry.name,
+      npyVersion: npy.version,
+      descr: npy.descr,
+      fortranOrder: npy.fortranOrder,
+      shape: npy.shape,
+      dataBytes: npy.dataBytes,
+      errors,
+      buffer: null,
+    };
+  }
+
+  // Copie exacte octet pour octet dans un ArrayBuffer aligné sur 4 octets (aucune transformation numérique)
+  const rawView = extracted.bytes.subarray(npy.dataOffset, npy.dataOffset + expectedBytes);
+  const outBuf = new ArrayBuffer(expectedBytes);
+  const outBytes = new Uint8Array(outBuf);
+  outBytes.set(rawView);
+
+  const floats = new Float32Array(outBuf);
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  let sumSq = 0;
+  let nonFiniteCount = 0;
+  let allZero = true;
+  for (let i = 0; i < floats.length; i += 1) {
+    const v = floats[i];
+    if (!Number.isFinite(v)) {
+      nonFiniteCount += 1;
+      continue;
+    }
+    if (v !== 0) allZero = false;
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+    sumSq += v * v;
+  }
+  if (nonFiniteCount > 0) {
+    return {
+      ok: false,
+      amelieEntryName: amelieEntry.name,
+      nonFiniteCount,
+      errors: [nonFiniteCount + ' valeur(s) non finie(s) (NaN / Inf) détectée(s) dans amelie.npy.'],
+      buffer: null,
+    };
+  }
+  if (allZero) {
+    return {
+      ok: false,
+      amelieEntryName: amelieEntry.name,
+      errors: ['Toutes les valeurs de amelie.npy sont nulles (embedding invalide).'],
+      buffer: null,
+    };
+  }
+
+  const hashInfo = await computeSha256Hex(outBuf);
+  return {
+    ok: true,
+    outputFileName: KITTEN_VOICE_BIN_NAME,
+    amelieEntryName: amelieEntry.name,
+    npyVersion: npy.version,
+    descr: npy.descr,
+    fortranOrder: npy.fortranOrder,
+    rows: expectedRows,
+    cols: expectedCols,
+    floatCount: floats.length,
+    byteLength: outBuf.byteLength,
+    min: Number(minVal.toFixed(6)),
+    max: Number(maxVal.toFixed(6)),
+    l2Norm: Number(Math.sqrt(sumSq).toFixed(4)),
+    nonFiniteCount: 0,
+    sha256: hashInfo.sha256,
+    sha256Status: hashInfo.status,
+    errors: [],
+    buffer: outBuf,
+  };
+}
+
+export async function extractAndSaveAmelieToOpfs(deps = {}) {
+  const storageApi = deps.storage || (typeof navigator !== 'undefined' ? navigator.storage : null);
+  const confirmOverwrite =
+    typeof deps.confirmOverwrite === 'function' ? deps.confirmOverwrite : async () => false;
+
+  if (!storageApi || typeof storageApi.getDirectory !== 'function') {
+    return {
+      ok: false,
+      written: false,
+      skippedOverwrite: false,
+      errors: ['OPFS (navigator.storage.getDirectory) indisponible dans ce navigateur.'],
+    };
+  }
+
+  let dirHandle;
+  try {
+    const root = await storageApi.getDirectory();
+    dirHandle = await root.getDirectoryHandle(KITTEN_OPFS_DIR, { create: false });
+  } catch {
+    return {
+      ok: false,
+      written: false,
+      skippedOverwrite: false,
+      errors: ['Dossier OPFS/' + KITTEN_OPFS_DIR + '/ introuvable. Importez d’abord voices_fr.npz.'],
+    };
+  }
+
+  let npzFile;
+  try {
+    const npzHandle = await dirHandle.getFileHandle('voices_fr.npz', { create: false });
+    npzFile = await npzHandle.getFile();
+  } catch {
+    return {
+      ok: false,
+      written: false,
+      skippedOverwrite: false,
+      errors: ['Fichier voices_fr.npz introuvable dans OPFS/' + KITTEN_OPFS_DIR + '/.'],
+    };
+  }
+
+  const npzBuffer = await npzFile.arrayBuffer();
+  const extracted = await extractAmelieVoiceBuffer(npzBuffer);
+  if (!extracted.ok) {
+    return {
+      ok: false,
+      written: false,
+      skippedOverwrite: false,
+      errors: extracted.errors,
+    };
+  }
+
+  let existsAlready = false;
+  try {
+    await dirHandle.getFileHandle(KITTEN_VOICE_BIN_NAME, { create: false });
+    existsAlready = true;
+  } catch {
+    existsAlready = false;
+  }
+
+  if (existsAlready) {
+    const allow = Boolean(await confirmOverwrite([KITTEN_VOICE_BIN_NAME], [KITTEN_VOICE_BIN_NAME]));
+    if (!allow) {
+      return {
+        ok: true,
+        written: false,
+        skippedOverwrite: true,
+        outputFileName: KITTEN_VOICE_BIN_NAME,
+        byteLength: extracted.byteLength,
+        rows: extracted.rows,
+        cols: extracted.cols,
+        floatCount: extracted.floatCount,
+        min: extracted.min,
+        max: extracted.max,
+        l2Norm: extracted.l2Norm,
+        sha256: extracted.sha256,
+        sha256Status: extracted.sha256Status,
+        errors: [],
+      };
+    }
+  }
+
+  const outHandle = await dirHandle.getFileHandle(KITTEN_VOICE_BIN_NAME, { create: true });
+  const writable = await outHandle.createWritable();
+  await writable.write(extracted.buffer);
+  await writable.close();
+
+  const savedFile = await outHandle.getFile();
+  const savedSize = Number(savedFile.size || 0);
+  if (savedSize !== extracted.byteLength) {
+    return {
+      ok: false,
+      written: false,
+      skippedOverwrite: false,
+      errors: [
+        'Vérification post-écriture échouée : ' +
+          savedSize +
+          ' o écrits au lieu de ' +
+          extracted.byteLength +
+          ' o.',
+      ],
+    };
+  }
+
+  return {
+    ok: true,
+    extractedAtIso: new Date().toISOString(),
+    written: true,
+    skippedOverwrite: false,
+    outputFileName: KITTEN_VOICE_BIN_NAME,
+    amelieEntryName: extracted.amelieEntryName,
+    npyVersion: extracted.npyVersion,
+    descr: extracted.descr,
+    fortranOrder: extracted.fortranOrder,
+    rows: extracted.rows,
+    cols: extracted.cols,
+    floatCount: extracted.floatCount,
+    byteLength: savedSize,
+    min: extracted.min,
+    max: extracted.max,
+    l2Norm: extracted.l2Norm,
+    nonFiniteCount: 0,
+    sha256: extracted.sha256,
+    sha256Status: extracted.sha256Status,
+    errors: [],
   };
 }
 
@@ -1199,6 +1490,64 @@ async function handleKittenFilesSelected(fileList) {
   }
 }
 
+async function handleExtractAmelie() {
+  clearError();
+  clearWarn();
+  state.busy = true;
+  updateButtons();
+  setStatus('Extraction Amelie…', 'busy');
+  try {
+    const res = await extractAndSaveAmelieToOpfs({
+      confirmOverwrite: askOverwriteConfirmationUi,
+    });
+    state.kittenAmelieExtraction = res;
+    if (!res.ok) {
+      const msg = (res.errors || []).join(' | ') || 'Échec extraction Amelie.';
+      if (els.kittenAmelieStatus) els.kittenAmelieStatus.textContent = 'Échec : ' + msg;
+      showError(msg);
+      setStatus('Erreur extraction Amelie', 'error');
+      return;
+    }
+    const disk = await inspectOpfsDir(KITTEN_OPFS_DIR, KITTEN_IMPORT_FILENAMES.concat([KITTEN_VOICE_BIN_NAME]));
+    state.storageSnapshots.kitten = disk;
+    if (res.skippedOverwrite) {
+      if (els.kittenAmelieStatus) {
+        els.kittenAmelieStatus.textContent =
+          KITTEN_VOICE_BIN_NAME + ' déjà présent et conservé (remplacement annulé).';
+      }
+      setStatus('Amelie conservé', 'ready');
+      logLine('Extraction Amelie annulée : fichier existant conservé intact.');
+      return;
+    }
+    const summary =
+      KITTEN_VOICE_BIN_NAME +
+      ' extrait et vérifié (' +
+      res.rows +
+      '×' +
+      res.cols +
+      ' Float32, ' +
+      res.byteLength +
+      ' o, min=' +
+      res.min +
+      ', max=' +
+      res.max +
+      ', SHA-256=' +
+      (res.sha256 ? res.sha256.slice(0, 16) + '…' : 'NON VÉRIFIÉ') +
+      '). Synthèse toujours bloquée tant que la parité G2P n’est pas validée.';
+    if (els.kittenAmelieStatus) els.kittenAmelieStatus.textContent = summary;
+    setStatus('Amelie extrait (522 240 o)', 'ready');
+    logLine(summary);
+  } catch (err) {
+    const msg = (err && (err.message || String(err))) || 'Erreur extraction Amelie.';
+    if (els.kittenAmelieStatus) els.kittenAmelieStatus.textContent = 'Échec : ' + msg;
+    showError(msg);
+    setStatus('Erreur extraction Amelie', 'error');
+  } finally {
+    state.busy = false;
+    updateButtons();
+  }
+}
+
 function rejectAllPendingWorkerCalls(reason) {
   state.workerPending.forEach((entry) => {
     try {
@@ -1484,10 +1833,16 @@ async function handleLoadKitten() {
       if (meta.modelType) metaParts.push('type=' + meta.modelType);
       if (meta.sampleRate) metaParts.push(meta.sampleRate + ' Hz');
       if (typeof meta.tokenCount === 'number') metaParts.push(meta.tokenCount + ' tokens');
+      if (res.onnxContract && Array.isArray(res.onnxContract.inputNames)) {
+        metaParts.push('inputs=[' + res.onnxContract.inputNames.join(', ') + ']');
+      }
+      if (res.onnxContract && Array.isArray(res.onnxContract.outputNames)) {
+        metaParts.push('outputs=[' + res.onnxContract.outputNames.join(', ') + ']');
+      }
       els.kittenCompatNote.textContent =
-        'Compatibilité ORT 1.20.1 / Opset 21 / DequantizeLinear block_size 128 : SESSION ONNX CHARGÉE' +
+        'ORT 1.20.1 (GatherSliceToSplitFusion désactivé) : SESSION ONNX CHARGÉE' +
         (metaParts.length > 0 ? ' (' + metaParts.join(', ') + ')' : '') +
-        '. Aucune synthèse lancée tant que la parité G2P française (espeak-ng / vocab.json) et l’extracteur Amelie ne sont pas validés.';
+        '. Aucune synthèse lancée tant que la parité G2P française (espeak-ng / g2p/ / vocab.json) n’est pas validée.';
     }
 
     if (!state.kittenInferenceReady && Array.isArray(res.blockers) && res.blockers.length > 0) {
@@ -1767,6 +2122,7 @@ function handleExportJson() {
     corpus: TEST_CORPUS_30,
     storageSnapshots: state.storageSnapshots,
     kittenImport: state.kittenImportReport,
+    kittenAmelieExtraction: state.kittenAmelieExtraction,
     knownStaticVendorBytes: KNOWN_ASSET_BYTES,
     results: state.results,
   };
@@ -1796,6 +2152,7 @@ function wireEvents() {
       }
     });
   }
+  if (els.btnExtractAmelie) els.btnExtractAmelie.addEventListener('click', () => void handleExtractAmelie());
   if (els.btnSpeakOne) els.btnSpeakOne.addEventListener('click', () => void handleSpeakOne());
   if (els.btnRun10) els.btnRun10.addEventListener('click', () => void runCorpusBatch(10));
   if (els.btnRun30) els.btnRun30.addEventListener('click', () => void runCorpusBatch(30));

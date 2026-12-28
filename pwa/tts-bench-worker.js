@@ -17,6 +17,10 @@ const KITTEN_EXPECTED_FILES = {
   voiceCandidates: ['amelie.voice.bin', 'amelie.voice.json', 'voices_fr.npz'],
   phonemizerManifest: 'g2p_fr_compat.json',
 };
+const KITTEN_VOICE_BIN_NAME = 'amelie.voice.bin';
+const KITTEN_VOICE_ROWS = 510;
+const KITTEN_VOICE_COLS = 256;
+const KITTEN_VOICE_BYTES = KITTEN_VOICE_ROWS * KITTEN_VOICE_COLS * 4;
 
 const workerState = {
   startedAtMs: Date.now(),
@@ -119,6 +123,33 @@ async function inspectOpfsKittenFiles() {
     missing.push(KITTEN_EXPECTED_FILES.voiceCandidates.join(' ou '));
   }
   const phonemizerManifestFound = typeof files[KITTEN_EXPECTED_FILES.phonemizerManifest] === 'number';
+  let amelieBinStatus = {
+    present: typeof files[KITTEN_VOICE_BIN_NAME] === 'number',
+    valid: false,
+    byteLength: typeof files[KITTEN_VOICE_BIN_NAME] === 'number' ? files[KITTEN_VOICE_BIN_NAME] : null,
+    expectedBytes: KITTEN_VOICE_BYTES,
+    error: null,
+  };
+  if (amelieBinStatus.present) {
+    try {
+      const fh = await dirHandle.getFileHandle(KITTEN_VOICE_BIN_NAME, { create: false });
+      const buf = await (await fh.getFile()).arrayBuffer();
+      const check = validateAmelieVoiceBin(buf);
+      amelieBinStatus = {
+        present: true,
+        valid: check.ok,
+        byteLength: check.byteLength,
+        expectedBytes: KITTEN_VOICE_BYTES,
+        rows: check.rows || null,
+        cols: check.cols || null,
+        min: typeof check.min === 'number' ? check.min : null,
+        max: typeof check.max === 'number' ? check.max : null,
+        error: check.error || null,
+      };
+    } catch (err) {
+      amelieBinStatus.error = (err && (err.message || String(err))) || 'Lecture impossible.';
+    }
+  }
   let metadata = null;
   if (
     typeof files[KITTEN_EXPECTED_FILES.config] === 'number' ||
@@ -135,8 +166,88 @@ async function inspectOpfsKittenFiles() {
     totalBytes,
     missing,
     voiceFound,
+    amelieBinStatus,
     phonemizerManifestFound,
     metadata,
+  };
+}
+
+function validateAmelieVoiceBin(inputBuffer) {
+  const bytes =
+    inputBuffer instanceof Uint8Array
+      ? inputBuffer
+      : new Uint8Array(inputBuffer || new ArrayBuffer(0));
+  if (bytes.byteLength !== KITTEN_VOICE_BYTES) {
+    return {
+      ok: false,
+      byteLength: bytes.byteLength,
+      error:
+        'Taille amelie.voice.bin invalide : ' +
+        bytes.byteLength +
+        ' o (attendu : ' +
+        KITTEN_VOICE_BYTES +
+        ' o = 510 × 256 × 4 Float32).',
+    };
+  }
+  const alignedBuf =
+    bytes.byteOffset % 4 === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer
+      : bytes.slice().buffer;
+  const floats = new Float32Array(alignedBuf);
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  let allZero = true;
+  for (let i = 0; i < floats.length; i += 1) {
+    const v = floats[i];
+    if (!Number.isFinite(v)) {
+      return {
+        ok: false,
+        byteLength: bytes.byteLength,
+        error: 'Valeur non finie (NaN / Inf) détectée à l’index Float32 ' + i + '.',
+      };
+    }
+    if (v !== 0) allZero = false;
+    if (v < minVal) minVal = v;
+    if (v > maxVal) maxVal = v;
+  }
+  if (allZero) {
+    return {
+      ok: false,
+      byteLength: bytes.byteLength,
+      error: 'amelie.voice.bin ne contient que des zéros.',
+    };
+  }
+  return {
+    ok: true,
+    rows: KITTEN_VOICE_ROWS,
+    cols: KITTEN_VOICE_COLS,
+    floatCount: floats.length,
+    byteLength: bytes.byteLength,
+    min: Number(minVal.toFixed(6)),
+    max: Number(maxVal.toFixed(6)),
+    error: null,
+  };
+}
+
+function selectStyleRow(inputBuffer, tokenCount) {
+  const check = validateAmelieVoiceBin(inputBuffer);
+  if (!check.ok) {
+    throw new Error('[Kitten voix Amelie] ' + check.error);
+  }
+  const bytes =
+    inputBuffer instanceof Uint8Array
+      ? inputBuffer
+      : new Uint8Array(inputBuffer);
+  const alignedBuf =
+    bytes.byteOffset % 4 === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer
+      : bytes.slice().buffer;
+  const floats = new Float32Array(alignedBuf);
+  const idx = Math.max(0, Math.min(Math.floor(Number(tokenCount) || 0), KITTEN_VOICE_ROWS - 1));
+  const offset = idx * KITTEN_VOICE_COLS;
+  return {
+    rowIndex: idx,
+    style: floats.slice(offset, offset + KITTEN_VOICE_COLS),
   };
 }
 
@@ -144,13 +255,21 @@ function summarizeKittenMetadata(modelConfig, vocab) {
   const summary = {
     sampleRate: null,
     modelType: null,
+    g2pDir: null,
+    phonemizer: null,
+    configKeys: [],
     tokenCount: null,
+    zeroTokenKey: null,
+    vocabSample: [],
     phonemizerHints: {},
   };
   if (modelConfig && typeof modelConfig === 'object' && !Array.isArray(modelConfig)) {
     const sr = Number(modelConfig.sample_rate || (modelConfig.audio && modelConfig.audio.sample_rate));
     if (Number.isFinite(sr) && sr > 0) summary.sampleRate = sr;
     if (typeof modelConfig.type === 'string') summary.modelType = modelConfig.type;
+    if (typeof modelConfig.g2p_dir === 'string') summary.g2pDir = modelConfig.g2p_dir;
+    if (typeof modelConfig.phonemizer === 'string') summary.phonemizer = modelConfig.phonemizer;
+    summary.configKeys = Object.keys(modelConfig).slice(0, 40);
     const hintKeys = Object.keys(modelConfig).filter((k) =>
       /phonem|g2p|espeak|lang|frontend|normaliz|text/i.test(k)
     );
@@ -167,7 +286,11 @@ function summarizeKittenMetadata(modelConfig, vocab) {
     }
   }
   if (vocab && typeof vocab === 'object' && !Array.isArray(vocab)) {
-    summary.tokenCount = Object.keys(vocab).length;
+    const keys = Object.keys(vocab);
+    summary.tokenCount = keys.length;
+    summary.vocabSample = keys.slice(0, 20);
+    const zeroKey = keys.find((k) => vocab[k] === 0);
+    if (typeof zeroKey === 'string') summary.zeroTokenKey = zeroKey;
   }
   return summary;
 }
@@ -313,27 +436,52 @@ async function handleInit() {
   // Intentionnellement false tant qu'un phonémiseur français vérifié compatible avec vocab.json n'est pas fourni
   workerState.phonemizerReady = false;
 
+  const inputNames = Array.isArray(ortSession.inputNames) ? ortSession.inputNames.slice() : [];
+  const outputNames = Array.isArray(ortSession.outputNames) ? ortSession.outputNames.slice() : [];
+  const expectedCandidateInputs = ['input_ids', 'style', 'speed'];
+  const contractMatchesCandidates = expectedCandidateInputs.every((n) => inputNames.includes(n));
+
   const sampleRate = Number(modelConfig?.sample_rate || modelConfig?.audio?.sample_rate || 24000);
   const loadMs = Number((performance.now() - t0).toFixed(2));
   const blockers = [];
-  if (storage.voiceFound === 'voices_fr.npz') {
-    blockers.push(
-      'voices_fr.npz détecté : un extracteur NPZ→Float32Array pour la seule voix Amelie (amelie.voice.bin) est requis avant synthèse.'
-    );
+  const amelieBinOk = Boolean(storage.amelieBinStatus && storage.amelieBinStatus.valid);
+  if (!amelieBinOk) {
+    if (storage.amelieBinStatus && storage.amelieBinStatus.present && storage.amelieBinStatus.error) {
+      blockers.push('amelie.voice.bin invalide : ' + storage.amelieBinStatus.error);
+    } else if (storage.voiceFound === 'voices_fr.npz') {
+      blockers.push(
+        'voices_fr.npz détecté : cliquez sur « Extraire Amelie (amelie.voice.bin) » pour produire et valider les 522 240 octets Float32 (510 × 256).'
+      );
+    } else {
+      blockers.push('Fichier de voix Amelie (amelie.voice.bin) absent ou non validé.');
+    }
   }
   if (!storage.phonemizerManifestFound) {
     blockers.push(
-      'Phonémiseur français compatible Kitten non validé : le phonémiseur Piper n’est PAS réutilisé automatiquement sans vérification de parité avec vocab.json.'
+      'Phonémiseur français compatible Kitten non validé : parité IPA entre espeak-ng / ressources g2p/ et vocab.json non démontrée. Synthèse maintenue bloquée.'
+    );
+  }
+  if (!contractMatchesCandidates) {
+    blockers.push(
+      'Contrat d’entrées ONNX inattendu : ' +
+        JSON.stringify(inputNames) +
+        ' (candidats attendus : input_ids, style, speed).'
     );
   }
 
   return {
     loaded: true,
-    inferenceReady: blockers.length === 0 && workerState.phonemizerReady,
+    inferenceReady: false,
     sampleRate,
     loadMs,
-    inputNames: Array.isArray(ortSession.inputNames) ? ortSession.inputNames.slice() : [],
-    outputNames: Array.isArray(ortSession.outputNames) ? ortSession.outputNames.slice() : [],
+    inputNames,
+    outputNames,
+    onnxContract: {
+      inputNames,
+      outputNames,
+      expectedCandidateInputs,
+      contractMatchesCandidates,
+    },
     metadata: summarizeKittenMetadata(modelConfig, vocab),
     storage,
     blockers,
@@ -376,6 +524,18 @@ self.addEventListener('message', async (event) => {
       return;
     }
 
+    if (type === 'inspectAmelieBin') {
+      const f = await readOpfsFile(KITTEN_VOICE_BIN_NAME);
+      const buf = await f.arrayBuffer();
+      const validation = validateAmelieVoiceBin(buf);
+      self.postMessage({
+        id,
+        ok: true,
+        result: { validation, memory: readWorkerJsMemory() },
+      });
+      return;
+    }
+
     if (type === 'init') {
       const result = await handleInit();
       self.postMessage({ id, ok: true, result });
@@ -396,10 +556,10 @@ self.addEventListener('message', async (event) => {
       }
       if (!workerState.phonemizerReady) {
         throw new Error(
-          '[Kitten phonémiseur non validé] La session ONNX est chargée, mais la synthèse est bloquée tant que la parité du phonémiseur français avec vocab.json de Kitten Pico et le format de l’embedding Amelie ne sont pas validés (Phase 2). Aucune fausse audio n’est générée et le phonémiseur Piper n’est pas réutilisé sans vérification.'
+          '[Kitten phonémiseur non validé] La session ONNX est chargée, mais la synthèse est volontairement bloquée tant que la parité du phonémiseur français (espeak-ng / ressources g2p/ ↔ vocab.json) et la validation du contrat exact du graphe sur le modèle réel ne sont pas établies. Aucune fausse audio n’est générée.'
         );
       }
-      throw new Error('[Kitten] Pipeline de synthèse Amelie en attente de validation Phase 2.');
+      throw new Error('[Kitten] Synthèse Amelie non activée.');
     }
 
     throw new Error('[Kitten Worker] Commande inconnue : ' + String(type));
