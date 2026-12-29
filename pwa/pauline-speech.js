@@ -602,6 +602,110 @@
     ],
   };
 
+
+  // 5. Dictionnaire de prononciation Piper Siwis (réversible, A/B par interrupteur)
+  // Constat mesuré avec piper_phonemize.wasm (eSpeak-NG fr) le 29/12/2026 :
+  // les phonèmes sont déjà corrects (bouquet [b u k ɛ] vs bouquin [b u k ɛ̃],
+  // plains [plɛ̃] vs plais [plɛ], plaid [plɛd]). La confusion vient du modèle
+  // acoustique low qui réalise mal la voyelle nasale finale. Une graphie qui
+  // donne les mêmes phonèmes ne change donc RIEN (plaid/plaide/plède = [plɛd]).
+  // Les entrées actives ci-dessous changent réellement la séquence : la nasale
+  // finale devient voyelle orale + /n/ audible, perceptuellement distincte.
+  // Le texte affiché et la mémoire ne sont jamais modifiés : seule la copie
+  // envoyée à la synthèse passe par ce dictionnaire.
+  const PRONUNCIATION_DICTIONARY = [
+    {
+      id: 'pron_bouquin',
+      word: 'bouquin',
+      spoken: 'bouquaine',
+      ipaBefore: 'b u k ɛ̃',
+      ipaAfter: 'b u k ɛ n',
+      enabled: true,
+      note: 'Distingue bouquin de bouquet [b u k ɛ] par un /n/ final audible.',
+    },
+    {
+      id: 'pron_bouquins',
+      word: 'bouquins',
+      spoken: 'bouquaines',
+      ipaBefore: 'b u k ɛ̃',
+      ipaAfter: 'b u k ɛ n',
+      enabled: true,
+      note: 'Pluriel de bouquin.',
+    },
+    {
+      id: 'pron_plains',
+      word: 'plains',
+      spoken: 'plaine',
+      ipaBefore: 'p l ɛ̃',
+      ipaAfter: 'p l ɛ n',
+      enabled: true,
+      note: '« je te plains » distingué de « je te plais » [p l ɛ].',
+    },
+    {
+      id: 'pron_plaint',
+      word: 'plaint',
+      spoken: 'plaine',
+      ipaBefore: 'p l ɛ̃',
+      ipaAfter: 'p l ɛ n',
+      enabled: true,
+      note: '« il se plaint » ; ne touche pas plainte/plaintes.',
+    },
+    {
+      id: 'pron_coquin',
+      word: 'coquin',
+      spoken: 'coquaine',
+      ipaBefore: 'k o k ɛ̃',
+      ipaAfter: 'k o k ɛ n',
+      enabled: false,
+      note: 'En attente de validation A/B à l’oreille avant activation.',
+    },
+    {
+      id: 'pron_plaid',
+      word: 'plaid',
+      spoken: 'plaide',
+      ipaBefore: 'p l ɛ d',
+      ipaAfter: 'p l ɛ d',
+      enabled: false,
+      note: 'Graphie sans effet : phonèmes identiques. Le défaut est acoustique, pas phonémique.',
+    },
+  ];
+
+  const PRONUNCIATION_TEST_PHRASES = [
+    'Je suis sous mon plaid avec une infusion.',
+    'Tu m’offres un bouquet ou un bouquin ?',
+    'Je te plains, mais tu me plais.',
+    'Il se plaint souvent, ce coquin.',
+    'Un bon vin blanc, du pain et du vent.',
+    'Mon bouquin est près du bouquet.',
+  ];
+
+  let lastPronunciationFixes = [];
+
+  function applyPronunciationDictionary(text, options = {}) {
+    const applied = [];
+    if (!text || options.pronunciationFixes === false) {
+      lastPronunciationFixes = applied;
+      return { text: String(text || ''), applied };
+    }
+    let out = String(text);
+    for (const entry of PRONUNCIATION_DICTIONARY) {
+      if (!entry || entry.enabled === false || !entry.word || !entry.spoken) continue;
+      const re = new RegExp('(?<![\\p{L}\\p{N}])' + entry.word + '(?![\\p{L}\\p{N}])', 'giu');
+      out = out.replace(re, (match) => {
+        applied.push(entry.id);
+        if (match[0] === match[0].toUpperCase() && match[0] !== match[0].toLowerCase()) {
+          return entry.spoken[0].toUpperCase() + entry.spoken.slice(1);
+        }
+        return entry.spoken;
+      });
+    }
+    lastPronunciationFixes = applied;
+    if (typeof options.onPronunciationFix === 'function' && applied.length > 0) {
+      try { options.onPronunciationFix(applied.slice()); } catch (_) {}
+    }
+    return { text: out, applied };
+  }
+
   function applyLexiconCategory(rules, text, options) {
     if (!Array.isArray(rules) || rules.length === 0 || !text) return text;
     let out = text;
@@ -824,6 +928,7 @@
     text = applyLexiconCategory(SPEECH_LEXICON.postUnitRules, text, options);
     text = applyLexiconCategory(SPEECH_LEXICON.onomatopoeiaRules, text, options);
     text = applyLexiconCategory(SPEECH_LEXICON.lexicalRules, text, options);
+    text = applyPronunciationDictionary(text, options).text;
 
     // 12. Preserve conversational French punctuation, strip leftover unreadable symbols
     text = text
@@ -1488,6 +1593,10 @@
     ordinalSuffixToFrench,
     timeToFrenchWords,
     normalizeFrenchForSpeech,
+    PRONUNCIATION_DICTIONARY,
+    PRONUNCIATION_TEST_PHRASES,
+    applyPronunciationDictionary,
+    getLastPronunciationFixes: () => lastPronunciationFixes.slice(),
     getEmotionProsodyProfile,
     segmentExpressiveSpeech,
   };

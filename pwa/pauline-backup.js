@@ -15,6 +15,13 @@
     lastExchangeAt: 'pauline_pwa_last_exchange_v1',
     life: 'pauline_pwa_life_v1',
     settings: 'pauline_pwa_settings_v1',
+    initiative: 'pauline_pwa_initiative_v1',
+  });
+
+  // Clés ajoutées après les premières sauvegardes : absentes = anciennes
+  // sauvegardes toujours valides, restauration sans toucher l'existant.
+  const OPTIONAL_STORAGE_KEYS = Object.freeze({
+    initiative: 'pauline_pwa_initiative_v1',
   });
 
   const RESERVED_CAPSULE_KEYS = Object.freeze({
@@ -123,6 +130,7 @@
       lastExchangeAt: knownObj.lastExchangeAt || KNOWN_STORAGE_KEYS.lastExchangeAt,
       life: knownObj.life || KNOWN_STORAGE_KEYS.life,
       settings: knownObj.settings || KNOWN_STORAGE_KEYS.settings,
+      initiative: knownObj.initiative || KNOWN_STORAGE_KEYS.initiative,
     };
     const knownValues = Object.values(knownMap);
     const reservedValues = Object.values(RESERVED_CAPSULE_KEYS);
@@ -341,7 +349,8 @@
       storageKey === knownMap.weather ||
       storageKey === knownMap.memoryUsage ||
       storageKey === knownMap.life ||
-      storageKey === knownMap.settings
+      storageKey === knownMap.settings ||
+      storageKey === knownMap.initiative
     ) {
       if (!isPlainObject(value)) {
         return 'La clé « ' + storageKey + ' » doit être un objet JSON ou null.';
@@ -501,8 +510,10 @@
       }
     }
 
+    const optionalValues = new Set(Object.values(OPTIONAL_STORAGE_KEYS));
     for (let i = 0; i < knownValues.length; i += 1) {
       const requiredKey = knownValues[i];
+      if (optionalValues.has(requiredKey)) continue;
       if (!hasOwn(parsed.keys, requiredKey)) {
         return {
           ok: false,
@@ -876,6 +887,7 @@
     CAPSULE_SCHEMA_VERSION,
     MAX_BACKUP_BYTES,
     KNOWN_STORAGE_KEYS,
+    OPTIONAL_STORAGE_KEYS,
     RESERVED_CAPSULE_KEYS,
     DEFAULT_COMPACTION_CONFIG,
     isQuotaExceededError,

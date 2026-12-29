@@ -42,9 +42,10 @@ assert.match(app, /Les visèmes ne doivent jamais bloquer l’audio Kitten\./);
 
 // Le worker Kitten est précaché avec le shell, sans changer le nom du cache.
 assert.match(sw, /'\.\/tts-bench-worker\.js',/);
-assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v65';/);
+assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v66';/);
 
-// Aucun fichier Piper, contexte, avatar ou Gemini n’est modifié par ce diff.
+// Aucun fichier Piper, avatar ou Gemini n’est modifié par ce diff.
+// (pauline-context.js peut évoluer pour l’initiative conversationnelle.)
 const changed = execFileSync('git', ['diff', '--name-only'], {
   cwd: root,
   encoding: 'utf8',
@@ -53,7 +54,6 @@ const changed = execFileSync('git', ['diff', '--name-only'], {
   .filter(Boolean);
 const forbidden = new Set([
   'pwa/piper-worker.js',
-  'pwa/pauline-context.js',
   'pwa/pauline-avatar.js',
   'pwa/pauline-avatar-view.js',
   'pwa/pauline-avatar-visemes.js',

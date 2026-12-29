@@ -503,7 +503,7 @@ test('double tampon A/B : transitions immédiates, enchaînement automatique, in
 
 test('Service Worker sw.js : aucune vidéo MP4 préchargée en install, cache dédié et réponses Range 206/416', async () => {
   const swSrc = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v65';"));
+  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v66';"));
   assert.ok(swSrc.includes("const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v2';"));
   assert.ok(swSrc.includes("'./pauline-emotion-videos.js'"));
   assert.ok(swSrc.includes("'./assets/emotion-videos/manifest.json'"));

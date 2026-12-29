@@ -10,6 +10,7 @@
     lastExchangeAt: 'pauline_pwa_last_exchange_v1',
     life: 'pauline_pwa_life_v1',
     settings: 'pauline_pwa_settings_v1',
+    initiative: 'pauline_pwa_initiative_v1',
   };
 
   const RESERVED_CAPSULE_KEYS =
@@ -33,6 +34,10 @@
     piperNeedsVerification: false,
     compactionEnabled: true,
     compactVoiceContext: true,
+    pronunciationFixes: true,
+    initiativeEnabled: true,
+    initiativeLevel: 'doux',
+    initiativeSilenceSec: 35,
   };
 
   const USE_MEMORY_CAPSULES = true;
@@ -239,6 +244,16 @@
         ? { ...DEFAULT_SETTINGS, ...loaded }
         : { ...DEFAULT_SETTINGS };
     })(),
+    initiative: (() => {
+      const loaded = loadJson(STORAGE_KEYS.initiative, null);
+      if (window.PaulineInitiative && typeof window.PaulineInitiative.sanitizeState === 'function') {
+        return window.PaulineInitiative.sanitizeState(loaded, Date.now());
+      }
+      return loaded && typeof loaded === 'object' ? loaded : { version: 1, threads: [], journal: [], motifHistory: [], unansweredInitiatives: 0 };
+    })(),
+    initiativeInFlight: false,
+    initiativeNextForActivityMs: 0,
+    initiativeDiag: { reason: 'not_checked', atMs: 0, threadType: null, silenceMs: null },
     isSending: false,
     isFlushingPending: false,
     chatRenderPendingAfterVoiceCall: false,
@@ -394,6 +409,11 @@
     modelSelect: document.getElementById('model-select'),
     capsuleCompilerToggle: document.getElementById('capsule-compiler-toggle'),
     compactVoiceContextToggle: document.getElementById('compact-voice-context-toggle'),
+    pronunciationFixesToggle: document.getElementById('pronunciation-fixes-toggle'),
+    initiativeToggle: document.getElementById('initiative-toggle'),
+    initiativeLevelSelect: document.getElementById('initiative-level-select'),
+    initiativeSilenceRange: document.getElementById('initiative-silence-range'),
+    initiativeSilenceValue: document.getElementById('initiative-silence-value'),
     voiceEngineSelect: document.getElementById('voice-engine-select'),
     piperVoiceSelect: document.getElementById('piper-voice-select'),
     piperSpeedRange: document.getElementById('piper-speed-range'),
@@ -1350,7 +1370,10 @@
   function sanitizeTextForSpeech(rawText, options = {}) {
     if (!rawText) return '';
     if (window.PaulineSpeech && typeof window.PaulineSpeech.normalizeFrenchForSpeech === 'function') {
-      return window.PaulineSpeech.normalizeFrenchForSpeech(rawText, options);
+      return window.PaulineSpeech.normalizeFrenchForSpeech(rawText, {
+        ...options,
+        pronunciationFixes: state.settings.pronunciationFixes !== false,
+      });
     }
     return rawText
       .replace(/[\p{Extended_Pictographic}\uFE0F\u200D]/gu, ' ')
@@ -4595,7 +4618,7 @@
   function formatVoiceDelayReport() {
     const traces = state.voiceDelayTraces;
     if (!traces || traces.length === 0) {
-      return 'Aucune mesure vocale enregistrée pour le moment.';
+      return 'Aucune mesure vocale enregistrée pour le moment.\n' + formatInitiativeDiagLine();
     }
     const activeSpec = getActivePiperVoiceSpec();
     const telSnap = getVoiceTelemetrySnapshot();
@@ -4609,6 +4632,7 @@
       `Appareil/UA : ${navigator.userAgent}\n` +
       `Modèle Piper configuré : ${activeSpec.id} (${activeSpec.sampleRateLabel})\n` +
       `Tours conservés : ${traces.length}/${VOICE_DELAY_TRACE_MAX} (aucun texte ni donnée personnelle)\n` +
+      formatInitiativeDiagLine() + '\n' +
       `----------------------------------------\n`;
     return header + traces.slice().reverse().map(formatSingleVoiceDelayTrace).join('\n\n');
   }
@@ -9640,7 +9664,7 @@
           const raw = await callGemini(prompt, true);
           if (!raw) return;
           const parsed = window.PaulineContext.parseGeminiJsonSafe(raw);
-          const { addedMemories, eventsChanged, usageChanged, lifeChanged } =
+          const { addedMemories, eventsChanged, usageChanged, lifeChanged, openThreads } =
             window.PaulineContext.applyExtractionResult(parsed, state, createId, exchangeNowMs);
 
           if (addedMemories.length > 0) {
@@ -9659,6 +9683,20 @@
           if (lifeChanged) {
             saveJson(STORAGE_KEYS.life, state.paulineLife);
             syncPaulineLifeAndNotify();
+          }
+          if (window.PaulineInitiative && Array.isArray(openThreads) && openThreads.length > 0) {
+            const validThreads = window.PaulineInitiative.sanitizeExtractedOpenThreads(
+              openThreads,
+              exchangeNowMs
+            );
+            if (validThreads.length > 0) {
+              state.initiative.threads = window.PaulineInitiative.upsertThreads(
+                state.initiative.threads,
+                validThreads,
+                exchangeNowMs
+              );
+              saveInitiativeState();
+            }
           }
           return;
         }
@@ -9822,6 +9860,10 @@
 
       state.messages.push(userMsg);
       saveJson(STORAGE_KEYS.messages, state.messages);
+      if (window.PaulineInitiative) {
+        state.initiative = window.PaulineInitiative.recordUserReply(state.initiative, exchangeNow);
+        saveInitiativeState();
+      }
       state.lastExchangeAt = exchangeNow;
       saveJson(STORAGE_KEYS.lastExchangeAt, exchangeNow);
     }
@@ -10066,6 +10108,262 @@
       }
       throw err;
     }
+  }
+
+
+  function saveInitiativeState() {
+    if (window.PaulineInitiative && typeof window.PaulineInitiative.sanitizeState === 'function') {
+      state.initiative = window.PaulineInitiative.sanitizeState(state.initiative, Date.now());
+    }
+    return saveJson(STORAGE_KEYS.initiative, state.initiative, { silent: true });
+  }
+
+  function getInitiativeMotifHistory(nowMs = Date.now()) {
+    const api = window.PaulineInitiative;
+    if (!api) return [];
+    const fromState = Array.isArray(state.initiative.motifHistory) ? state.initiative.motifHistory : [];
+    const fromMessages = [];
+    const scanFloor = Math.max(0, state.messages.length - 160);
+    for (let i = state.messages.length - 1; i >= scanFloor && fromMessages.length < 30; i -= 1) {
+      const msg = state.messages[i];
+      if (!msg || msg.sender !== 'pauline' || !msg.text) continue;
+      const atMs = resolveMsgEpochMs(msg);
+      if (!atMs || nowMs - atMs > 14 * 24 * 3600000) continue;
+      for (const motif of api.detectMotifs(msg.text)) fromMessages.push({ motif, atMs });
+    }
+    return [...fromState, ...fromMessages];
+  }
+
+  function refreshInitiativeDerivedThreads(nowMs = Date.now()) {
+    const api = window.PaulineInitiative;
+    if (!api) return [];
+    const motifHistory = getInitiativeMotifHistory(nowMs);
+    const derived = [
+      ...api.deriveThreadsFromEvents(state.events, nowMs),
+      ...api.deriveThreadsFromLife(state.paulineLife, nowMs, motifHistory),
+      ...api.deriveEvergreenThreads(nowMs),
+    ];
+    const before = JSON.stringify(state.initiative.threads || []);
+    state.initiative.threads = api.upsertThreads(state.initiative.threads, derived, nowMs);
+    if (JSON.stringify(state.initiative.threads) !== before) saveInitiativeState();
+    return derived;
+  }
+
+  function noteInitiativeDiag(reason, decision = null, silenceMs = null) {
+    const prev = state.initiativeDiag || {};
+    const next = {
+      reason: String(reason || 'unknown').slice(0, 60),
+      atMs: Date.now(),
+      threadType: decision && decision.thread ? decision.thread.type : null,
+      silenceMs: typeof silenceMs === 'number' ? Math.round(silenceMs) : null,
+    };
+    if (prev.reason !== next.reason || prev.threadType !== next.threadType) {
+      state.initiativeDiag = next;
+      renderVoiceDelayDiagUI();
+    } else {
+      state.initiativeDiag = { ...prev, atMs: next.atMs, silenceMs: next.silenceMs };
+    }
+  }
+
+  function formatInitiativeDiagLine() {
+    const api = window.PaulineInitiative;
+    const settings = api ? api.normalizeSettings(state.settings) : null;
+    const diag = state.initiativeDiag || {};
+    const today = api ? api.initiativesToday(state.initiative.journal, Date.now()) : 0;
+    return (
+      'Initiative vocale : ' +
+      (settings && settings.enabled ? 'active' : 'inactive') +
+      ' | niveau=' + (settings ? settings.level : 'n/a') +
+      ' | silence=' + (settings ? Math.round(settings.voiceSilenceMs / 1000) + 's' : 'n/a') +
+      ' | aujourd’hui=' + today + '/' + (settings ? settings.maxPerDay : 0) +
+      ' | fils=' + ((state.initiative.threads || []).length) +
+      ' | dernier=' + (diag.reason || 'not_checked') +
+      (diag.threadType ? ' (' + diag.threadType + ')' : '') +
+      ' (aucun contenu)'
+    );
+  }
+
+  async function fetchVoiceInitiative(decision, options = {}) {
+    const api = window.PaulineInitiative;
+    if (!api || !decision || !decision.thread) return null;
+    const signal = options && options.signal ? options.signal : null;
+    if (signal && signal.aborted) throw createTurnAbortError();
+    const turnId = (state.activeTurnId += 1);
+    const isStale = () => turnId !== state.activeTurnId || Boolean(signal && signal.aborted);
+    const exchangeNow = Date.now();
+    const priorMessages = state.messages.slice();
+    const motifHistory = getInitiativeMotifHistory(exchangeNow);
+    const recentMotifs = Array.from(
+      new Set(motifHistory.filter((m) => exchangeNow - m.atMs < 7 * 24 * 3600000).map((m) => m.motif))
+    );
+
+    state.isSending = true;
+    updateSendButtonState();
+    updateStatusLine();
+    try {
+      syncPaulineLifeAndNotify({ now: exchangeNow, skipFlushPending: true });
+      const avail = getEffectiveAvailability();
+      if (avail.state !== 'available') {
+        noteInitiativeDiag('pauline_' + avail.state, decision);
+        return null;
+      }
+
+      const buildPayloadFor = (extraInstruction) =>
+        buildPaulineChatPayload(
+          api.buildInitiativeInstruction(decision, recentMotifs) +
+            (extraInstruction ? '\n' + extraInstruction : ''),
+          {
+            messages: priorMessages,
+            previousExchangeAt: resolvePreviousSubstantialExchangeMs(priorMessages),
+            nowMs: exchangeNow,
+            voiceMode: true,
+            lifeAlreadySynced: true,
+          }
+        );
+
+      const generate = async (extraInstruction) => {
+        const payload = buildPayloadFor(extraInstruction);
+        const useStream =
+          window.PaulineGeminiStream &&
+          typeof window.PaulineGeminiStream.createGeminiStreamSession === 'function';
+        const raw = useStream
+          ? await callGeminiStreaming(payload, window.PaulineContext ? 'chat' : false, {
+              signal,
+              voiceMode: true,
+              turnId,
+            })
+          : await callGemini(payload, window.PaulineContext ? 'chat' : false, { signal });
+        if (isStale()) throw createTurnAbortError();
+        return raw && typeof raw === 'object' && raw.__fromSseStream
+          ? { reply: raw.reply, emotion: raw.emotion }
+          : window.PaulineContext
+            ? window.PaulineContext.parsePaulineChatResponse(raw)
+            : { reply: String(raw || '').trim(), emotion: 'neutre' };
+      };
+
+      let parsed = await generate('');
+      let validation = api.validateInitiativeReply(parsed.reply, motifHistory, Date.now());
+      if (!validation.ok && validation.reason !== 'empty_reply') {
+        noteInitiativeDiag('reply_rejected_' + validation.reason, decision);
+        parsed = await generate(
+          'CORRECTION OBLIGATOIRE : ta formulation précédente a été rejetée pour motif de décor répété. Recommence sans plaid, infusion, tisane, jazz, canapé ni couverture, et centre-toi uniquement sur le sujet de conversation.'
+        );
+        validation = api.validateInitiativeReply(parsed.reply, motifHistory, Date.now());
+      }
+      if (!parsed.reply || !validation.ok) {
+        noteInitiativeDiag('reply_blocked_' + validation.reason, decision);
+        state.initiative.nextAttemptAtMs = Date.now() + 30 * 60000;
+        saveInitiativeState();
+        return null;
+      }
+
+      const replyNow = Date.now();
+      const botMsg = {
+        id: createId(),
+        sender: 'pauline',
+        text: parsed.reply,
+        emotion: parsed.emotion || 'neutre',
+        channel: 'voice',
+        isInitiative: true,
+        ...buildMsgTimestampFields(replyNow),
+      };
+      state.messages.push(botMsg);
+      saveJson(STORAGE_KEYS.messages, state.messages);
+      state.lastExchangeAt = replyNow;
+      saveJson(STORAGE_KEYS.lastExchangeAt, replyNow);
+      state.initiative = api.recordInitiativeSent(state.initiative, decision, parsed.reply, replyNow);
+      saveInitiativeState();
+      noteInitiativeDiag('sent', decision);
+      renderMessages();
+      return { reply: parsed.reply, emotion: parsed.emotion || 'neutre' };
+    } finally {
+      if (turnId === state.activeTurnId) {
+        state.isSending = false;
+        updateSendButtonState();
+        updateStatusLine();
+      }
+    }
+  }
+
+  function checkVoiceInitiative() {
+    const api = window.PaulineInitiative;
+    if (!api || state.initiativeInFlight) return;
+    if (!window.PaulineVoiceMode || typeof window.PaulineVoiceMode.getState !== 'function') return;
+    const voice = window.PaulineVoiceMode.getState();
+    if (!voice.isOpen) return;
+
+    const nowMs = Date.now();
+    const settings = api.normalizeSettings(state.settings);
+    const lastActivityAtMs = Math.max(
+      Number(voice.lastVoiceActivityAtMs) || 0,
+      Number(voice.lastUserSpeechAtMs) || 0,
+      Number(voice.lastPaulineSpeechEndedAtMs) || 0
+    );
+
+    // Fenêtre de prochain essai avec jitter, recalculée à chaque activité.
+    if (lastActivityAtMs && state.initiativeNextForActivityMs !== lastActivityAtMs) {
+      state.initiativeNextForActivityMs = lastActivityAtMs;
+      // RAM uniquement : pas d'écriture locale à chaque activité vocale.
+      state.initiative.nextAttemptAtMs = api.computeNextAttemptAtMs(lastActivityAtMs, settings);
+    }
+
+    const avail = getEffectiveAvailability();
+    const derivedThreads =
+      voice.phase === 'listening' && lastActivityAtMs && nowMs - lastActivityAtMs >= settings.voiceSilenceMs - 5000
+        ? refreshInitiativeDerivedThreads(nowMs)
+        : [];
+    const decision = api.decideInitiative({
+      settings: state.settings,
+      state: state.initiative,
+      derivedThreads,
+      motifHistory: getInitiativeMotifHistory(nowMs),
+      nowMs,
+      localHour:
+        window.PaulineContext && typeof window.PaulineContext.getParisParts === 'function'
+          ? window.PaulineContext.getParisParts(new Date(nowMs)).hour
+          : new Date(nowMs).getHours(),
+      voiceCallActive: voice.isOpen && voice.hasGreetedThisCall && !voice.greetingInFlight,
+      documentHidden: typeof document !== 'undefined' && document.hidden,
+      userIsSpeaking: Boolean(voice.userSpeechActive),
+      hasBufferedTranscript: Boolean(voice.bufferedTranscript),
+      isSpeaking: state.isSpeaking || voice.phase === 'speaking',
+      isSending: state.isSending,
+      turnInFlight: voice.phase === 'thinking' || voice.isSendingTurn || voice.greetingInFlight,
+      ttsInFlight: state.isSpeaking,
+      micMuted: voice.isMicMuted,
+      online: navigator.onLine,
+      hasApiKey: Boolean(state.settings.apiKey && state.settings.apiKey.trim()),
+      availability: avail.state,
+      lastActivityAtMs,
+      nextAttemptAtMs: state.initiative.nextAttemptAtMs,
+    });
+
+    if (!decision.shouldInitiate) {
+      noteInitiativeDiag(decision.reason, decision, decision.silenceMs);
+      return;
+    }
+    if (typeof window.PaulineVoiceMode.dispatchInitiativeTurn !== 'function') {
+      noteInitiativeDiag('dispatch_unavailable', decision, decision.silenceMs);
+      return;
+    }
+    noteInitiativeDiag('triggered', decision, decision.silenceMs);
+    state.initiativeInFlight = true;
+    Promise.resolve(window.PaulineVoiceMode.dispatchInitiativeTurn(decision))
+      .then((result) => {
+        noteInitiativeDiag(result && result.sent ? 'spoken' : 'not_sent_' + ((result && result.reason) || 'unknown'), decision);
+        if (!result || !result.sent) {
+          state.initiative.nextAttemptAtMs = Date.now() + 5 * 60000;
+          saveInitiativeState();
+        }
+      })
+      .catch(() => {
+        noteInitiativeDiag('dispatch_error', decision);
+        state.initiative.nextAttemptAtMs = Date.now() + 5 * 60000;
+        saveInitiativeState();
+      })
+      .finally(() => {
+        state.initiativeInFlight = false;
+      });
   }
 
   async function fetchVoiceCallGreeting(options = {}) {
@@ -10855,6 +11153,22 @@
     if (els.compactVoiceContextToggle) {
       els.compactVoiceContextToggle.checked = state.settings.compactVoiceContext !== false;
     }
+    if (els.pronunciationFixesToggle) {
+      els.pronunciationFixesToggle.checked = state.settings.pronunciationFixes !== false;
+    }
+    if (els.initiativeToggle) {
+      els.initiativeToggle.checked = state.settings.initiativeEnabled !== false;
+    }
+    if (els.initiativeLevelSelect) {
+      els.initiativeLevelSelect.value = ['doux', 'normal', 'vif'].includes(state.settings.initiativeLevel)
+        ? state.settings.initiativeLevel
+        : 'doux';
+    }
+    if (els.initiativeSilenceRange) {
+      const silenceSec = Math.max(20, Math.min(90, Math.round(Number(state.settings.initiativeSilenceSec) || 35)));
+      els.initiativeSilenceRange.value = String(silenceSec);
+      if (els.initiativeSilenceValue) els.initiativeSilenceValue.textContent = String(silenceSec);
+    }
     if (state.lastStorageError && state.lastStorageError.isQuota) {
       setBackupStatusHint(
         'Stockage local saturé : exporte une sauvegarde JSON maintenant pour sécuriser tes données.',
@@ -11258,6 +11572,13 @@
       }
     });
 
+    if (els.initiativeSilenceRange) {
+      els.initiativeSilenceRange.addEventListener('input', () => {
+        if (els.initiativeSilenceValue) {
+          els.initiativeSilenceValue.textContent = String(els.initiativeSilenceRange.value);
+        }
+      });
+    }
     els.settingsForm.addEventListener('submit', (event) => {
       event.preventDefault();
       const prevEngine = state.settings.voiceEngine;
@@ -11270,6 +11591,15 @@
       nextSettings.model = els.modelSelect.value;
       nextSettings.compactionEnabled = els.capsuleCompilerToggle ? els.capsuleCompilerToggle.checked : true;
       nextSettings.compactVoiceContext = els.compactVoiceContextToggle ? els.compactVoiceContextToggle.checked : true;
+      nextSettings.pronunciationFixes = els.pronunciationFixesToggle ? els.pronunciationFixesToggle.checked : true;
+      nextSettings.initiativeEnabled = els.initiativeToggle ? els.initiativeToggle.checked : true;
+      nextSettings.initiativeLevel =
+        els.initiativeLevelSelect && ['doux', 'normal', 'vif'].includes(els.initiativeLevelSelect.value)
+          ? els.initiativeLevelSelect.value
+          : 'doux';
+      nextSettings.initiativeSilenceSec = els.initiativeSilenceRange
+        ? Math.max(20, Math.min(90, Math.round(Number(els.initiativeSilenceRange.value) || 35)))
+        : 35;
       if (els.piperVoiceSelect) {
         const selectedVoiceId = normalizePiperVoiceId(els.piperVoiceSelect.value);
         if (selectedVoiceId !== prevVoiceId) {
@@ -11543,6 +11873,14 @@
         // ignore timer failure
       }
     }, 30 * 1000);
+    safeRun('refreshInitiativeDerivedThreads', () => refreshInitiativeDerivedThreads());
+    setInterval(() => {
+      try {
+        checkVoiceInitiative();
+      } catch {
+        // Une initiative ne doit jamais casser l'appel.
+      }
+    }, 1000);
     bindEvents();
     if (window.PaulineVoiceMode && typeof window.PaulineVoiceMode.init === 'function') {
       window.PaulineVoiceMode.init({
@@ -11574,6 +11912,10 @@
         },
         ensureVoiceReady: (opts) => ensureVoiceAudioReady(opts),
         fetchVoiceGreeting: (opts) => fetchVoiceCallGreeting(opts),
+        sendVoiceInitiative: (decision, opts) => fetchVoiceInitiative(decision, opts),
+        onVoiceActivity: () => {
+          state.initiativeNextForActivityMs = 0;
+        },
         commitVoiceGreeting: (greeting) => commitVoiceCallGreeting(greeting),
         speakReply: (replyText, opts) => {
           const activeTrace =

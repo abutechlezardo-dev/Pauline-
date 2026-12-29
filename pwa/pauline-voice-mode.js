@@ -278,6 +278,10 @@
       consecutiveNoSpeechCount: 0,
       lastErrorWasNoSpeech: false,
       hadListeningSpeechActivity: false,
+      userSpeechActive: false,
+      lastUserSpeechAtMs: 0,
+      lastPaulineSpeechEndedAtMs: 0,
+      lastVoiceActivityAtMs: 0,
       isSendingTurn: false,
       hasGreetedThisCall: false,
       greetingInFlight: false,
@@ -1055,6 +1059,16 @@
         .trim();
     }
 
+    function markVoiceActivity(kind) {
+      const nowMs = Date.now();
+      voiceState.lastVoiceActivityAtMs = nowMs;
+      if (kind === 'user') voiceState.lastUserSpeechAtMs = nowMs;
+      if (kind === 'pauline_ended') voiceState.lastPaulineSpeechEndedAtMs = nowMs;
+      if (bridge && typeof bridge.onVoiceActivity === 'function') {
+        bridge.onVoiceActivity({ kind, atMs: nowMs, phase: voiceState.phase });
+      }
+    }
+
     function resetTranscriptBuffer(seed = '') {
       voiceState.accumulatedTranscript = String(seed || '').trim();
       voiceState.sessionFinalTranscript = '';
@@ -1201,6 +1215,8 @@
       voiceState.consecutiveNoSpeechCount = 0;
       voiceState.lastErrorWasNoSpeech = false;
       voiceState.hadListeningSpeechActivity = Boolean(cleanSeed);
+      voiceState.userSpeechActive = Boolean(cleanSeed);
+      markVoiceActivity('user');
       voiceState.phase = 'listening';
       resetTranscriptBuffer(cleanSeed);
       updateOverlayUI();
@@ -1259,6 +1275,8 @@
         if (voiceState.phase === 'listening') {
           voiceState.consecutiveNoSpeechCount = 0;
           voiceState.hadListeningSpeechActivity = true;
+          voiceState.userSpeechActive = true;
+          markVoiceActivity('user');
         }
         if (voiceState.silenceTimerId !== null) {
           clearTimeout(voiceState.silenceTimerId);
@@ -1270,6 +1288,13 @@
             bridge.onVoiceSilenceTimerCancelled('speech_start');
           }
         }
+      };
+
+      recognition.onspeechend = () => {
+        if (!voiceState.isOpen || voiceState.sessionId !== expectedSessionId) return;
+        if (voiceState.recognition !== recognition) return;
+        voiceState.userSpeechActive = false;
+        if (voiceState.phase === 'listening') markVoiceActivity('user');
       };
 
       recognition.onresult = (event) => {
@@ -1449,6 +1474,8 @@
         voiceState.consecutiveNoSpeechCount = 0;
         voiceState.lastErrorWasNoSpeech = false;
         voiceState.hadListeningSpeechActivity = true;
+        voiceState.userSpeechActive = hasInterimSegment;
+        markVoiceActivity('user');
         voiceState.sessionFinalTranscript = finals;
         voiceState.sessionInterimTranscript = interim;
         voiceState.lastAcceptedResultIsFinal = resolvedFinalStatus;
@@ -1596,6 +1623,8 @@
       const mySessionId = voiceState.sessionId;
       const myTurnId = voiceState.turnId;
       voiceState.isSendingTurn = true;
+      voiceState.userSpeechActive = false;
+      markVoiceActivity('user');
       voiceState.phase = 'thinking';
       clearTimers();
       stopRecognitionInstance(true);
@@ -1657,6 +1686,7 @@
         }
 
         // Speech ended naturally -> protect briefly against trailing room echo, then listen again
+        markVoiceActivity('pauline_ended');
         voiceState.echoGuardUntilMs = Date.now() + 1200;
         const recentSpokenRef = voiceState.activeSpokenText;
         voiceState.echoTailTimerId = setTimeout(() => {
@@ -1702,6 +1732,132 @@
           (err && err.message) || 'Une erreur est survenue pendant la conversation avec Pauline.',
           { allowRetry: true }
         );
+      }
+    }
+
+
+    async function dispatchInitiativeTurn(decision) {
+      if (
+        !voiceState.isOpen ||
+        voiceState.phase !== 'listening' ||
+        voiceState.isSendingTurn ||
+        voiceState.isMicMuted ||
+        voiceState.userSpeechActive ||
+        getCombinedTranscript() ||
+        !bridge ||
+        typeof bridge.sendVoiceInitiative !== 'function'
+      ) {
+        return { sent: false, reason: 'voice_not_idle' };
+      }
+      if (typeof bridge.isOnline === 'function' && !bridge.isOnline()) {
+        return { sent: false, reason: 'offline' };
+      }
+      if (typeof bridge.hasApiKey === 'function' && !bridge.hasApiKey()) {
+        return { sent: false, reason: 'no_api_key' };
+      }
+
+      voiceState.turnId += 1;
+      const mySessionId = voiceState.sessionId;
+      const myTurnId = voiceState.turnId;
+      voiceState.isSendingTurn = true;
+      voiceState.phase = 'thinking';
+      clearTimers();
+      stopRecognitionInstance(true);
+      resetTranscriptBuffer('');
+      updateOverlayUI();
+
+      abortPendingTurnRequest();
+      const abortController = new AbortController();
+      voiceState.activeAbortController = abortController;
+
+      try {
+        const result = await bridge.sendVoiceInitiative(decision, {
+          signal: abortController.signal,
+          voiceMode: true,
+        });
+        if (
+          !voiceState.isOpen ||
+          voiceState.sessionId !== mySessionId ||
+          voiceState.turnId !== myTurnId
+        ) {
+          return { sent: false, reason: 'interrupted' };
+        }
+        voiceState.activeAbortController = null;
+        voiceState.isSendingTurn = false;
+        if (!result || !result.reply) {
+          voiceState.phase = 'listening';
+          updateOverlayUI();
+          if (!voiceState.isMicMuted && !voiceState.recognition) scheduleRecognitionRestart(80);
+          return { sent: false, reason: 'empty_reply' };
+        }
+
+        applyPortrait(result.emotion || 'neutre');
+        voiceState.phase = 'speaking';
+        voiceState.activeSpokenText = result.reply;
+        voiceState.speechStartedAtMs = Date.now();
+        voiceState.echoGuardUntilMs = Date.now() + 60000;
+        voiceState.ignoredInterimEcho = null;
+        voiceState.sawUnfinalizedEchoDuringSpeech = false;
+        voiceState.consecutiveNoSpeechCount = 0;
+        voiceState.lastErrorWasNoSpeech = false;
+        updateOverlayUI();
+        if (!voiceState.useHalfDuplexGuard) scheduleRecognitionRestart(260);
+
+        await bridge.speakReply(result.reply, {
+          emotion: result.emotion,
+          ignoreVoiceToggle: true,
+        });
+        if (
+          !voiceState.isOpen ||
+          voiceState.sessionId !== mySessionId ||
+          voiceState.turnId !== myTurnId
+        ) {
+          return { sent: true, reason: 'spoken_interrupted' };
+        }
+        markVoiceActivity('pauline_ended');
+        voiceState.echoGuardUntilMs = Date.now() + 1200;
+        const recentSpokenRef = voiceState.activeSpokenText;
+        voiceState.echoTailTimerId = setTimeout(() => {
+          voiceState.echoTailTimerId = null;
+          if (voiceState.sessionId === mySessionId && voiceState.activeSpokenText === recentSpokenRef) {
+            voiceState.activeSpokenText = '';
+          }
+        }, 1250);
+        const hadDirtyInterimFromSpeech =
+          Boolean(voiceState.recognition) && voiceState.sawUnfinalizedEchoDuringSpeech;
+        voiceState.sawUnfinalizedEchoDuringSpeech = false;
+        voiceState.phase = 'listening';
+        voiceState.consecutiveNoSpeechCount = 0;
+        voiceState.lastErrorWasNoSpeech = false;
+        resetTranscriptBuffer('');
+        updateOverlayUI();
+        if (voiceState.isMicMuted) {
+          stopRecognitionInstance(true);
+        } else if (hadDirtyInterimFromSpeech) {
+          stopRecognitionInstance(true);
+          scheduleRecognitionRestart(60);
+        } else if (!voiceState.recognition) {
+          scheduleRecognitionRestart(voiceState.useHalfDuplexGuard ? 220 : 80);
+        }
+        return { sent: true, reason: 'spoken' };
+      } catch (err) {
+        if (voiceState.activeAbortController === abortController) {
+          voiceState.activeAbortController = null;
+        }
+        voiceState.isSendingTurn = false;
+        if (
+          !voiceState.isOpen ||
+          voiceState.sessionId !== mySessionId ||
+          voiceState.turnId !== myTurnId ||
+          (err && err.name === 'AbortError')
+        ) {
+          return { sent: false, reason: 'interrupted' };
+        }
+        // Une initiative ratée ne doit jamais casser l'appel : retour en écoute.
+        voiceState.phase = 'listening';
+        updateOverlayUI();
+        if (!voiceState.isMicMuted && !voiceState.recognition) scheduleRecognitionRestart(80);
+        return { sent: false, reason: 'initiative_error' };
       }
     }
 
@@ -1820,6 +1976,7 @@
         }
 
         // Briefly retain echo guard against room tail echo before resuming continuous listening
+        markVoiceActivity('pauline_ended');
         voiceState.echoGuardUntilMs = Date.now() + 1200;
         const recentSpokenRef = voiceState.activeSpokenText;
         voiceState.echoTailTimerId = setTimeout(() => {
@@ -1930,6 +2087,10 @@
       voiceState.consecutiveNoSpeechCount = 0;
       voiceState.lastErrorWasNoSpeech = false;
       voiceState.hadListeningSpeechActivity = false;
+      voiceState.userSpeechActive = false;
+      voiceState.lastUserSpeechAtMs = 0;
+      voiceState.lastPaulineSpeechEndedAtMs = 0;
+      voiceState.lastVoiceActivityAtMs = 0;
       voiceState.concurrentSpeechConflicts = 0;
       voiceState.useHalfDuplexGuard = false;
       resetTranscriptBuffer('');
@@ -2032,6 +2193,7 @@
       voiceState.consecutiveNoSpeechCount = 0;
       voiceState.lastErrorWasNoSpeech = false;
       voiceState.hadListeningSpeechActivity = false;
+      voiceState.userSpeechActive = false;
 
       clearTimers();
       abortPendingTurnRequest();
@@ -2199,6 +2361,7 @@
       close,
       toggleMicMute,
       interruptPauline,
+      dispatchInitiativeTurn,
       retryListening,
       applyPortrait,
       getState: () => ({
@@ -2211,6 +2374,11 @@
         isSendingTurn: voiceState.isSendingTurn,
         hasGreetedThisCall: voiceState.hasGreetedThisCall,
         isMicMuted: voiceState.isMicMuted,
+        userSpeechActive: voiceState.userSpeechActive,
+        lastUserSpeechAtMs: voiceState.lastUserSpeechAtMs,
+        lastPaulineSpeechEndedAtMs: voiceState.lastPaulineSpeechEndedAtMs,
+        lastVoiceActivityAtMs: voiceState.lastVoiceActivityAtMs,
+        greetingInFlight: voiceState.greetingInFlight,
         useHalfDuplexGuard: voiceState.useHalfDuplexGuard,
         consecutiveNoSpeechCount: voiceState.consecutiveNoSpeechCount,
         bufferedTranscript: getCombinedTranscript(),
@@ -2233,6 +2401,7 @@
         resolveEmotionVisual,
         computeIdleRestartDelayMs,
         dispatchUserTurn,
+        dispatchInitiativeTurn,
         handleBargeInSpeech,
         startInitialCallGreeting,
         toggleMicMute,

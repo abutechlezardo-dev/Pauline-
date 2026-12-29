@@ -368,6 +368,48 @@
             </label>
           </div>
 
+          <div class="piper-section" id="pronunciation-fixes-section">
+            <div class="piper-header-row">
+              <span class="field-label">Prononciation Piper corrigée</span>
+            </div>
+            <label class="field-hint" for="pronunciation-fixes-toggle">
+              <input id="pronunciation-fixes-toggle" type="checkbox" checked />
+              Renforcer les nasales confondues par Siwis (bouquin, je te plains) dans la voix seulement. Le texte affiché ne change pas ; décoche pour comparer avant/après.
+            </label>
+          </div>
+
+          <div class="piper-section" id="initiative-section">
+            <div class="piper-header-row">
+              <span class="field-label">Initiative de Pauline (appel vocal)</span>
+            </div>
+            <label class="field-hint" for="initiative-toggle">
+              <input id="initiative-toggle" type="checkbox" checked />
+              Pendant un appel, après un silence, Pauline peut relancer elle-même un sujet de conversation (question, projet, curiosité, humour). Une seule relance, puis elle se tait. Vocal uniquement pour le moment.
+            </label>
+            <label class="field-label" for="initiative-level-select">Niveau d’initiative</label>
+            <select id="initiative-level-select" class="field-input">
+              <option value="doux">Doux (max 2 relances par jour)</option>
+              <option value="normal">Normal (max 4 par jour)</option>
+              <option value="vif">Vif (max 6 par jour)</option>
+            </select>
+            <label class="field-label" for="initiative-silence-range">
+              Silence avant relance : <span id="initiative-silence-value">35</span> secondes
+            </label>
+            <input
+              id="initiative-silence-range"
+              class="piper-speed-range"
+              type="range"
+              min="20"
+              max="90"
+              step="5"
+              value="35"
+              aria-label="Silence avant relance de Pauline, en secondes"
+            />
+            <p class="field-hint">
+              Un petit délai aléatoire de quelques secondes s’ajoute pour éviter l’effet minuterie. Jamais si tu parles, si Pauline parle, la nuit ou si l’application est cachée.
+            </p>
+          </div>
+
           <div class="piper-section" id="piper-section">
             <div class="piper-header-row">
               <div>
@@ -724,6 +766,7 @@
     <script src="pauline-gemini-stream.js" defer></script>
     <script src="pauline-capsules.js" defer></script>
     <script src="pauline-capsule-compiler.js" defer></script>
+    <script src="pauline-initiative.js" defer></script>
     <script src="pauline-backup.js" defer></script>
     <script src="app.js" defer></script>
     <script>

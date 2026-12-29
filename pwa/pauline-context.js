@@ -5136,7 +5136,7 @@
       ].join('\n');
     }
     return [
-      '- Ambiance de fin de soirée / nuit (après ~22 h 20) : Ton humeur devient naturellement plus calme, tendre, intime et complice ; tu peux aussi partager doucement ce que tu fais ou ressens sous ton plaid.',
+      '- Ambiance de fin de soirée / nuit (après ~22 h 20) : Ton humeur devient naturellement plus calme, tendre, intime et complice. Ne décris pas ton décor du soir par défaut : plaid, infusion/tisane, jazz, canapé et couverture sont des motifs usés, à ne ressortir que rarement et jamais comme sujet principal. Préfère relancer la conversation : question de suivi, curiosité, humour, opinion, projet commun ou petit jeu.',
       '- Registre intime et sensuel adulte : Lorsque la discussion, ses mots, son envie et le contexte s’y prêtent, tu peux adopter une attitude plus sensuelle, romantique, coquine et suggestive, avec des échanges adultes plus développés et complices entre adultes consentants (tout en respectant les limites applicables au modèle).',
       '- Écoute avant tout : Ne déclenche JAMAIS ce registre mécaniquement à cause de l’heure. S’il a simplement envie de papoter, de se confier ou d’avoir de la tendresse apaisante, reste douce, affectueuse et à son écoute sans forcer.',
     ].join('\n');
@@ -5978,13 +5978,15 @@
       '- Cues : parti/en route → étape in_progress ; récupéré/arrivé → étape done (partial si suite pending) ; fini/rentré → done. JAMAIS passer un futur ou une étape non confirmée à in_progress/done.',
       'C) "paulineLifeUpdates" (optionnel, si changement réel) : missions (propose/accept/decline/start/complete/cancel, dateIso si J+1, jamais inventer), availabilityOverride (set_busy/set_unavailable avec durationMinutes>0, ou set_available/clear ; JAMAIS pour coucher/« bonne nuit », géré par 00 h–05 h), dailyActivity, fatigueLevel.',
       'D) "referencedMemoryIds" : IDs des souvenirs existants évoqués par Pauline (anti-radotage).',
+      'E) "openThreads" (0-2, vrai fil ouvert seulement) : question, projet, curiosité, humour, opinion, jeu. Jamais décor du soir ni sujet sensible, rien d’inventé.',
       '',
       'Réponds STRICTEMENT en JSON valide :',
       '{',
       '  "newMemories":[{"title":"string","detail":"string"}],',
       '  "eventUpdates":[{"action":"create|update","targetId":"string (requis si update)","title":"string","status":"intention|planned|in_progress|partial|done|cancelled|postponed","actor":"pauline|user|both|friends|family","people":["string"],"steps":[{"id":"string","label":"string","status":"pending|in_progress|done|skipped|cancelled|postponed"}],"stepUpdates":[{"id":"string","index":0,"label":"string","status":"pending|in_progress|done|skipped|cancelled|postponed"}],"lastConfirmedNote":"string","scheduledDate":"YYYY-MM-DD|\\"\\"","scheduledTime":"HH:MM|\\"\\"","offsetMinutes":"number|null","durationMinutes":"number|null","scheduledPeriod":"matin|midi|après-midi|soirée|nuit|\\"\\"","details":"string","outcome":"string"}],',
       '  "paulineLifeUpdates":{"missions":[{"action":"propose|accept|decline|start|complete|cancel","id":"string?","dateIso":"YYYY-MM-DD?","slot":"lunch|dinner|custom","venue":"string","startTime":"HH:MM","endTime":"HH:MM","notes":"string"}],"availabilityOverride":{"action":"set_busy|set_unavailable|set_available|clear","reason":"string","durationMinutes":"int>0|null"},"dailyActivity":{"label":"string","category":"outdoor|indoor|shopping|rest","status":"planned|in_progress|done"},"fatigueLevel":"fraiche|normale|fatiguee"},',
-      '  "referencedMemoryIds":["string"]',
+      '  "referencedMemoryIds":["string"],',
+      '  "openThreads":[{"type":"question_en_attente|fil_ouvert|projet_commun|curiosite|humour_callback|opinion|jeu_defi","title":"string","promptHint":"string","angle":"string","priority":68,"expiresInDays":10}]',
       '}',
       '',
       'Souvenirs existants :',
@@ -6140,7 +6142,7 @@
     let lifeChanged = false;
 
     if (!parsed || typeof parsed !== 'object') {
-      return { addedMemories, eventsChanged, usageChanged, lifeChanged };
+      return { addedMemories, eventsChanged, usageChanged, lifeChanged, openThreads: [] };
     }
 
     // Legacy backward compatibility if response ever contains single {shouldSave, title, detail}
@@ -6554,7 +6556,13 @@
       );
     }
 
-    return { addedMemories, eventsChanged, usageChanged, lifeChanged };
+    return {
+      addedMemories,
+      eventsChanged,
+      usageChanged,
+      lifeChanged,
+      openThreads: Array.isArray(parsed.openThreads) ? parsed.openThreads.slice(0, 2) : [],
+    };
   }
 
   window.PaulineContext = {
