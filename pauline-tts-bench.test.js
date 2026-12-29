@@ -267,7 +267,7 @@ test('7. Préservation stricte (SHA-256) des fichiers protégés et invariants d
 
   // Invariants de sécurité de pwa/sw.js (sans imposer l'ancienne empreinte pré-isolation)
   const swSrc = fs.readFileSync(path.join(PWA_DIR, 'sw.js'), 'utf8');
-  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v64';"), 'CACHE_NAME doit rester pauline-pwa-v64');
+  assert.ok(swSrc.includes("const CACHE_NAME = 'pauline-pwa-v65';"), 'CACHE_NAME doit rester pauline-pwa-v65');
   assert.ok(swSrc.includes("const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';"));
   assert.ok(swSrc.includes("const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';"));
   assert.ok(swSrc.includes("const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v2';"));
@@ -377,7 +377,7 @@ test('8. Isolation Service Worker : tts-bench.html ne met en cache ni ./index.ht
     return res;
   }
 
-  const appCache = makeCache('pauline-pwa-v64');
+  const appCache = makeCache('pauline-pwa-v65');
   await appCache.put('./index.html', makeRes('PAULINE_INDEX_V59', 200));
   const pocketCache = makeCache('pauline-pocket-proto-v1');
   await pocketCache.put('./pocket-test.html', makeRes('POCKET_HTML', 200));

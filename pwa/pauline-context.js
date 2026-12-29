@@ -5022,7 +5022,7 @@
         }
       }
       let output = selected.map((group) => group.header + '\n' + group.lines.join('\n')).join('\n');
-      const maxChars = 6500;
+      const maxChars = 6300; // réserve en-tête de section + ligne d’omission : total mesuré ≤ 6500
       while (output.length > maxChars && selected.length) {
         const lastGroup = selected[selected.length - 1];
         if (lastGroup.lines.length > 1 || selected.length > 1) {

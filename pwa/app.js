@@ -4294,6 +4294,10 @@
         retryFinalStatus: null,
         retryFinalHttpStatus: null,
         retryExhausted: false,
+        watchdogTriggered: false,
+        watchdogDelayMs: null,
+        watchdogAttempt: null,
+        watchdogResult: null,
         errorReason: null,
         quotaMetric: null,
         quotaId: null,
@@ -4544,13 +4548,14 @@
         sseDiag.retryCount > 0 ||
         sseDiag.retryDelayHintMs !== null ||
         sseDiag.retryExhausted ||
+        sseDiag.watchdogTriggered ||
         sseDiag.errorReason ||
         sseDiag.safetyBlocked ||
         (Array.isArray(sseDiag.safetyCategories) && sseDiag.safetyCategories.length > 0) ||
         sseDiag.thoughtPartsIgnored > 0 ||
         sseDiag.thoughtsTokenCount !== null ||
         sseDiag.partialReplyChars > 0)
-        ? `      └─ SSE diag: http=${sseDiag.httpStatus ?? 'null'} | apiStatus=${sseDiag.apiStatus || 'null'} | apiCode=${sseDiag.apiCode ?? 'null'}${sseDiag.fallbackTriggerCode ? ` | fallbackFrom=${sseDiag.fallbackTriggerCode}` : ''}${sseDiag.retryCount > 0 || sseDiag.retryDelayHintMs !== null || sseDiag.retryExhausted ? ` | retry=${sseDiag.retryCount ?? 0} (${sseDiag.retryReasonCode || 'none'}->${sseDiag.retryTransport || 'none'}, wait=${fmtMsOrNull(sseDiag.retryWaitMs, 'null')}, hint=${fmtMsOrNull(sseDiag.retryDelayHintMs, 'null')}, res=${sseDiag.retryFinalStatus || 'null'}/${sseDiag.retryFinalHttpStatus ?? 'null'}, exhausted=${sseDiag.retryExhausted ? 'oui' : 'non'})` : ''}${sseDiag.errorReason ? ` | reason=${sseDiag.errorReason}` : ''} | safetyBlocked=${sseDiag.safetyBlocked ? 'oui' : 'non'} | safetyCats=${Array.isArray(sseDiag.safetyCategories) && sseDiag.safetyCategories.length > 0 ? sseDiag.safetyCategories.join(',') : 'aucune'} | thoughtIgn=${sseDiag.thoughtPartsIgnored ?? 0} | tokP=${sseDiag.promptTokenCount ?? 'null'} | tokC=${sseDiag.candidatesTokenCount ?? 'null'} | tokT=${sseDiag.thoughtsTokenCount ?? 'null'} | partialChars=${sseDiag.partialReplyChars ?? 0}`
+        ? `      └─ SSE diag: http=${sseDiag.httpStatus ?? 'null'} | apiStatus=${sseDiag.apiStatus || 'null'} | apiCode=${sseDiag.apiCode ?? 'null'}${sseDiag.fallbackTriggerCode ? ` | fallbackFrom=${sseDiag.fallbackTriggerCode}` : ''}${sseDiag.retryCount > 0 || sseDiag.retryDelayHintMs !== null || sseDiag.retryExhausted ? ` | retry=${sseDiag.retryCount ?? 0} (${sseDiag.retryReasonCode || 'none'}->${sseDiag.retryTransport || 'none'}, wait=${fmtMsOrNull(sseDiag.retryWaitMs, 'null')}, hint=${fmtMsOrNull(sseDiag.retryDelayHintMs, 'null')}, res=${sseDiag.retryFinalStatus || 'null'}/${sseDiag.retryFinalHttpStatus ?? 'null'}, exhausted=${sseDiag.retryExhausted ? 'oui' : 'non'})` : ''}${sseDiag.watchdogTriggered ? ` | watchdog=oui (delay=${fmtMsOrNull(sseDiag.watchdogDelayMs, 'null')}, attempt=${sseDiag.watchdogAttempt ?? 'null'}, result=${sseDiag.watchdogResult || 'null'})` : ''}${sseDiag.errorReason ? ` | reason=${sseDiag.errorReason}` : ''} | safetyBlocked=${sseDiag.safetyBlocked ? 'oui' : 'non'} | safetyCats=${Array.isArray(sseDiag.safetyCategories) && sseDiag.safetyCategories.length > 0 ? sseDiag.safetyCategories.join(',') : 'aucune'} | thoughtIgn=${sseDiag.thoughtPartsIgnored ?? 0} | tokP=${sseDiag.promptTokenCount ?? 'null'} | tokC=${sseDiag.candidatesTokenCount ?? 'null'} | tokT=${sseDiag.thoughtsTokenCount ?? 'null'} | partialChars=${sseDiag.partialReplyChars ?? 0}`
         : null;
 
     return [
@@ -7854,11 +7859,12 @@
   }
 
   const GEMINI_MAX_ATTEMPTS = 2;
-  const GEMINI_RETRY_BASE_DELAY_MS = 900;
-  const GEMINI_RETRY_MAX_JITTER_MS = 300;
+  const GEMINI_RETRY_BASE_DELAY_MS = 350;
+  const GEMINI_RETRY_MAX_JITTER_MS = 250;
   const GEMINI_RETRY_429_MAX_DELAY_MS = 4000;
   const GEMINI_RETRY_ELAPSED_CUTOFF_MS = 15000;
   const GEMINI_GLOBAL_TIMEOUT_MS = 30000;
+  const GEMINI_FIRST_TOKEN_WATCHDOG_MS = 4000;
 
   function sanitizeGeminiTokenLocal(rawValue, maxLen = 64) {
     if (typeof rawValue !== 'string') return null;
@@ -8331,6 +8337,10 @@
     let retryFinalStatus = null;
     let retryFinalHttpStatus = null;
     let retryExhausted = false;
+    let watchdogTriggered = false;
+    let watchdogDelayMs = null;
+    let watchdogAttempt = null;
+    let watchdogResult = null;
     let attempt1PreservedMeta = null;
 
     if (voiceTrace) {
@@ -8423,6 +8433,10 @@
       voiceTrace.sse.retryFinalStatus = retryFinalStatus;
       voiceTrace.sse.retryFinalHttpStatus = retryFinalHttpStatus;
       voiceTrace.sse.retryExhausted = Boolean(retryExhausted);
+      voiceTrace.sse.watchdogTriggered = Boolean(watchdogTriggered);
+      voiceTrace.sse.watchdogDelayMs = watchdogDelayMs;
+      voiceTrace.sse.watchdogAttempt = watchdogAttempt;
+      voiceTrace.sse.watchdogResult = watchdogResult;
 
       const safetySrc = extra.safetyMeta || d;
       voiceTrace.sse.safetyBlocked = Boolean(
@@ -8620,6 +8634,68 @@
       let hadReceivedAnySseByte = false;
       let hadReadError = false;
       let localResponseStatus = null;
+      let watchdogTimerId = null;
+      let watchdogFired = false;
+      let firstUsefulTextSeen = false;
+      let resolveWatchdog = null;
+      const watchdogEnabled = !isRetryAttempt && attemptSeq === 1 && retryCount === 0;
+      const watchdogPromise = watchdogEnabled
+        ? new Promise((resolve) => {
+            resolveWatchdog = resolve;
+          })
+        : null;
+      const clearFirstTokenWatchdog = () => {
+        if (watchdogTimerId !== null) {
+          clearTimeout(watchdogTimerId);
+          watchdogTimerId = null;
+        }
+      };
+      const raceFirstTokenWatchdog = (promise) => {
+        const guards = [promise];
+        if (watchdogPromise) {
+          guards.push(
+            watchdogPromise.then(() => {
+              const watchdogErr = new Error('Premier token Gemini absent après 4 secondes.');
+              watchdogErr.code = 'FIRST_TOKEN_WATCHDOG';
+              throw watchdogErr;
+            })
+          );
+        }
+        if (externalSignal) {
+          guards.push(
+            new Promise((_, reject) => {
+              if (externalSignal.aborted) {
+                reject(createTurnAbortError());
+                return;
+              }
+              externalSignal.addEventListener(
+                'abort',
+                () => reject(createTurnAbortError()),
+                { once: true }
+              );
+            })
+          );
+        }
+        return guards.length > 1 ? Promise.race(guards) : promise;
+      };
+      const makeWatchdogOutcome = (diag) => ({
+        outcome: 'error',
+        afterStreamStart: false,
+        code: 'FIRST_TOKEN_WATCHDOG',
+        err: new Error('Premier token Gemini absent après 4 secondes.'),
+        meta: {
+          httpStatus: null,
+          apiStatus: null,
+          apiCode: null,
+          retryDelayMs: null,
+          errorReason: null,
+          quotaMetric: null,
+          quotaId: null,
+          isDailyQuota: false,
+        },
+        httpStatus: null,
+        diag: diag || session.getDiagnostics(),
+      });
 
       activeAttemptCanceller = (reason, cancelledByCaller) => {
         try {
@@ -8643,8 +8719,38 @@
         }
       };
 
+      if (watchdogEnabled) {
+        watchdogTimerId = setTimeout(() => {
+          watchdogTimerId = null;
+          if (
+            firstUsefulTextSeen ||
+            externalAborted ||
+            (externalSignal && externalSignal.aborted) ||
+            timedOut ||
+            retryCount > 0
+          ) {
+            return;
+          }
+          watchdogFired = true;
+          watchdogTriggered = true;
+          watchdogDelayMs = GEMINI_FIRST_TOKEN_WATCHDOG_MS;
+          watchdogAttempt = attemptSeq;
+          watchdogResult = 'retrying';
+          if (speculativeTurnId !== null) {
+            invalidateSpeculativePiper('first_token_watchdog', {
+              turnId: speculativeTurnId,
+              voiceTrace,
+            });
+          }
+          if (activeAttemptCanceller) {
+            activeAttemptCanceller('Premier token Gemini absent après 4 secondes.', false);
+          }
+          if (resolveWatchdog) resolveWatchdog();
+        }, GEMINI_FIRST_TOKEN_WATCHDOG_MS);
+      }
+
       try {
-        const response = await fetch(endpoint, {
+        const response = await raceFirstTokenWatchdog(fetch(endpoint, {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -8652,7 +8758,7 @@
           },
           body: JSON.stringify(body),
           signal: attemptController.signal,
-        });
+        }));
         hasHttpResponse = true;
         localResponseStatus = typeof response.status === 'number' ? response.status : null;
 
@@ -8661,6 +8767,9 @@
         }
         if (timedOut) {
           return { outcome: 'timeout', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+        }
+        if (watchdogFired && !firstUsefulTextSeen) {
+          return makeWatchdogOutcome();
         }
 
         if (!response.ok) {
@@ -8677,7 +8786,7 @@
               triggerHttpStatus: response.status,
             };
           }
-          const data = await response.json().catch(() => ({}));
+          const data = await raceFirstTokenWatchdog(response.json().catch(() => ({})));
           const httpMeta = extractGeminiHttpErrorMeta(data, response);
           const msg =
             (data.error && data.error.message) ||
@@ -8736,7 +8845,7 @@
 
             let step;
             try {
-              step = await reader.read();
+              step = await raceFirstTokenWatchdog(reader.read());
             } catch (readErr) {
               hadReadError = true;
               if (externalAborted || (externalSignal && externalSignal.aborted)) {
@@ -8744,6 +8853,9 @@
               }
               if (timedOut) {
                 return { outcome: 'timeout', httpStatus: localResponseStatus, diag: session.getDiagnostics() };
+              }
+              if (watchdogFired && !firstUsefulTextSeen) {
+                return makeWatchdogOutcome();
               }
               return {
                 outcome: 'error',
@@ -8789,6 +8901,10 @@
             }
             if (sseFirstTextPerfMs === null && snap.usefulChunkCount > 0) {
               sseFirstTextPerfMs = chunkPerfMs;
+            }
+            if (snap.usefulChunkCount > 0) {
+              firstUsefulTextSeen = true;
+              clearFirstTokenWatchdog();
             }
             if (snap.errorCode) {
               break;
@@ -8901,6 +9017,9 @@
       } catch (err) {
         const diag =
           typeof session.getDiagnostics === 'function' ? session.getDiagnostics() : session.getState();
+        if (watchdogFired && !firstUsefulTextSeen && !externalAborted && !timedOut) {
+          return makeWatchdogOutcome(diag);
+        }
         if (timedOut && !externalAborted) {
           return { outcome: 'timeout', httpStatus: localResponseStatus, diag };
         }
@@ -8928,6 +9047,7 @@
           diag,
         };
       } finally {
+        clearFirstTokenWatchdog();
         activeAttemptCanceller = null;
         try {
           if (!session.getState().closed) {
@@ -9058,6 +9178,19 @@
       const apiStatus = typeof meta.apiStatus === 'string' ? meta.apiStatus : null;
       const apiCode = meta.apiCode;
 
+      if (code === 'FIRST_TOKEN_WATCHDOG') {
+        const partialChars = Number(diag.partialReplyChars || 0);
+        if (attemptsUsed !== 1 || retryCount > 0 || partialChars > 0) {
+          return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
+        }
+        return {
+          shouldRetry: true,
+          transport: 'sse',
+          waitMs: 0,
+          reasonCode: 'FIRST_TOKEN_WATCHDOG',
+        };
+      }
+
       // Erreurs définitives -> jamais retentées
       if (
         code === 'STREAM_CANCELLED' ||
@@ -9091,7 +9224,8 @@
           return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
         }
         const jitter = Math.floor(Math.random() * (GEMINI_RETRY_MAX_JITTER_MS + 1));
-        const waitMs = GEMINI_RETRY_BASE_DELAY_MS + jitter;
+        const hintMs = typeof meta.retryDelayMs === 'number' && Number.isFinite(meta.retryDelayMs) ? Math.min(meta.retryDelayMs, GEMINI_RETRY_429_MAX_DELAY_MS) : null;
+        const waitMs = Math.max(GEMINI_RETRY_BASE_DELAY_MS + jitter, hintMs || 0);
         if (waitMs >= globalRemainingMs) {
           return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
         }
@@ -9141,7 +9275,8 @@
 
       if (is503 || is500 || isRetriableNet) {
         const jitter = Math.floor(Math.random() * (GEMINI_RETRY_MAX_JITTER_MS + 1));
-        const waitMs = GEMINI_RETRY_BASE_DELAY_MS + jitter;
+        const hintMs = typeof meta.retryDelayMs === 'number' && Number.isFinite(meta.retryDelayMs) ? Math.min(meta.retryDelayMs, GEMINI_RETRY_429_MAX_DELAY_MS) : null;
+        const waitMs = Math.max(GEMINI_RETRY_BASE_DELAY_MS + jitter, hintMs || 0);
         if (waitMs >= globalRemainingMs) {
           return { shouldRetry: false, transport: null, waitMs: null, reasonCode: null };
         }
@@ -9286,6 +9421,7 @@
 
       const retryDecision = evaluateRetryDecision(attempt1);
       if (!retryDecision.shouldRetry) {
+        if (watchdogTriggered) watchdogResult = 'not_retried';
         sseEndPerfMs = getHighResNowMs();
         sseCompletePerfMs = null;
         resolvedStreamEndStatus = 'error';
@@ -9330,11 +9466,13 @@
           resolvedStreamEndStatus = 'timeout';
           retryFinalStatus = 'timeout';
           retryExhausted = true;
+          if (watchdogTriggered) watchdogResult = 'timeout';
           syncSseTrace(diag1, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
           throw waitErr;
         }
         resolvedStreamEndStatus = 'cancelled';
         retryFinalStatus = 'cancelled';
+        if (watchdogTriggered) watchdogResult = 'cancelled';
         retryExhausted = false;
         syncSseTrace(diag1, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
         throw waitErr;
@@ -9380,6 +9518,7 @@
         retryFinalStatus = 'cancelled';
         retryFinalHttpStatus = null;
         retryExhausted = false;
+        if (watchdogTriggered) watchdogResult = 'cancelled';
         syncSseTrace(diag1, 'STREAM_CANCELLED', { streamEndStatus: 'cancelled' });
         throw createTurnAbortError();
       }
@@ -9390,6 +9529,7 @@
         retryFinalStatus = 'timeout';
         retryFinalHttpStatus = null;
         retryExhausted = true;
+        if (watchdogTriggered) watchdogResult = 'timeout';
         syncSseTrace(diag1, 'SSE_TIMEOUT', { streamEndStatus: 'timeout' });
         throw new Error('La réponse de Pauline a expiré (délai réseau dépassé).');
       }
@@ -9400,6 +9540,7 @@
         retryFinalStatus = 'success';
         retryFinalHttpStatus = attempt2.httpStatus ?? 200;
         retryExhausted = false;
+        if (watchdogTriggered) watchdogResult = 'success';
         if (retryTransport === 'rest') {
           const rMeta = attempt2.restMeta || {};
           syncSseTrace(diag1, attempt1.code, {
@@ -9426,6 +9567,7 @@
       retryFinalHttpStatus =
         attempt2.httpStatus !== undefined ? attempt2.httpStatus : null;
       retryExhausted = true;
+      if (watchdogTriggered) watchdogResult = 'error';
       const diag2OrRest = attempt2.diag || attempt2.restMeta || diag1;
       syncSseTrace(diag1, attempt1.code, {
         streamEndStatus: 'error',
@@ -10135,7 +10277,8 @@
 
         if (is503 || is500 || isNetworkError) {
           const jitter = Math.floor(Math.random() * (GEMINI_RETRY_MAX_JITTER_MS + 1));
-          const waitMs = GEMINI_RETRY_BASE_DELAY_MS + jitter;
+          const hintMs = typeof meta.retryDelayMs === 'number' && Number.isFinite(meta.retryDelayMs) ? Math.min(meta.retryDelayMs, GEMINI_RETRY_429_MAX_DELAY_MS) : null;
+          const waitMs = Math.max(GEMINI_RETRY_BASE_DELAY_MS + jitter, hintMs || 0);
           if (waitMs >= globalRemainingMs) {
             return { shouldRetry: false, waitMs: null };
           }

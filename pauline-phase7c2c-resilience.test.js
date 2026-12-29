@@ -762,9 +762,9 @@ function assertNoSensitiveLeak(h, forbiddenFragments = []) {
   }
 }
 
-test('01. HTTP 503 UNAVAILABLE -> attente 900..1200ms -> retry SSE -> succès (plafond 2 requêtes, Piper uniquement après T4)', async () => {
+test('01. HTTP 503 UNAVAILABLE -> attente 350..600ms -> retry SSE -> succès (plafond 2 requêtes, Piper uniquement après T4)', async () => {
   const h = createHarness({
-    mathRandom: () => 0.5, // 900 + floor(0.5 * 301) = 1050ms
+    mathRandom: () => 0.5, // 350 + floor(0.5 * 251) = 475ms
     onChatFetch: ({ reqIndex, url }) => {
       if (reqIndex === 1) {
         return makeRestResponse(
@@ -787,7 +787,7 @@ test('01. HTTP 503 UNAVAILABLE -> attente 900..1200ms -> retry SSE -> succès (p
   assert.equal(reqs.length, 2);
   assert.equal(reqs[0].isSse, true);
   assert.equal(reqs[1].isSse, true);
-  assert.equal(reqs[1].atMs - reqs[0].atMs, 1050);
+  assert.equal(reqs[1].atMs - reqs[0].atMs, 475);
 
   const tr = h.getTraces()[0];
   assert.equal(tr.status, 'completed');
@@ -795,7 +795,7 @@ test('01. HTTP 503 UNAVAILABLE -> attente 900..1200ms -> retry SSE -> succès (p
   assert.equal(tr.sse.retryCount, 1);
   assert.equal(tr.sse.retryReasonCode, 'HTTP_503');
   assert.equal(tr.sse.retryTransport, 'sse');
-  assert.equal(tr.sse.retryWaitMs, 1050);
+  assert.equal(tr.sse.retryWaitMs, 475);
   assert.equal(tr.sse.retryFinalStatus, 'success');
   assert.equal(tr.sse.retryFinalHttpStatus, 200);
   assert.equal(tr.sse.retryExhausted, false);
@@ -811,7 +811,7 @@ test('01. HTTP 503 UNAVAILABLE -> attente 900..1200ms -> retry SSE -> succès (p
 
 test('02. Double HTTP 503 UNAVAILABLE -> arrêt strict à 2 requêtes, message français clair, 0 Piper', async () => {
   const h = createHarness({
-    mathRandom: () => 0, // 900ms
+    mathRandom: () => 0, // 350ms
     onChatFetch: () =>
       makeRestResponse(
         { error: { code: 503, status: 'UNAVAILABLE', message: 'Internal backend overloaded 503' } },
@@ -834,7 +834,7 @@ test('02. Double HTTP 503 UNAVAILABLE -> arrêt strict à 2 requêtes, message f
   assert.equal(tr.milestones.t4PerfMs, null);
   assert.equal(tr.sse.retryCount, 1);
   assert.equal(tr.sse.retryTransport, 'sse');
-  assert.equal(tr.sse.retryWaitMs, 900);
+  assert.equal(tr.sse.retryWaitMs, 350);
   assert.equal(tr.sse.retryFinalStatus, 'error');
   assert.equal(tr.sse.retryFinalHttpStatus, 503);
   assert.equal(tr.sse.retryExhausted, true);
@@ -848,7 +848,7 @@ test('03. Erreur inline 503 après texte partiel -> 1 retry REST, isolation tota
   const finalClean = 'Voici ma vraie réponse complète et toute douce pour toi.';
 
   const h = createHarness({
-    mathRandom: () => 0.25, // 900 + floor(0.25 * 301) = 975ms
+    mathRandom: () => 0.25, // 350 + floor(0.25 * 251) = 412ms
     onChatFetch: ({ reqIndex, url }) => {
       if (reqIndex === 1) {
         assert.equal(url.includes(':streamGenerateContent?alt=sse'), true);
@@ -889,7 +889,7 @@ test('03. Erreur inline 503 après texte partiel -> 1 retry REST, isolation tota
   assert.equal(reqs.length, 2);
   assert.equal(reqs[0].isSse, true);
   assert.equal(reqs[1].url.endsWith(':generateContent'), true);
-  assert.equal(reqs[1].atMs - reqs[0].atMs, 975);
+  assert.equal(reqs[1].atMs - reqs[0].atMs, 412);
 
   const msgs = h.getState().messages.filter((m) => m.sender === 'pauline');
   assert.equal(msgs.length, 2); // 1 greeting vocal + 1 réponse du tour
@@ -1256,14 +1256,14 @@ test('08. 429 avec RetryInfo > 4s, sans RetryInfo, ou quota journalier PerDay ->
 
 test('09. Annulation utilisateur pendant l’attente du retry -> AbortError immédiat, STREAM_CANCELLED, 0 2e requête, 0 Piper', async () => {
   const h = createHarness({
-    mathRandom: () => 0.5, // attente 1050ms
+    mathRandom: () => 0.5, // attente 475ms
     onChatFetch: () =>
       makeRestResponse({ error: { code: 503, status: 'UNAVAILABLE', message: 'Busy' } }, 503),
   });
 
   const ac = new AbortController();
   const turnP = h.callProcessTurn('Tu es là ?', { voiceMode: true, signal: ac.signal });
-  await h.advanceTime(300); // En plein milieu de l'attente 1050ms
+  await h.advanceTime(300); // En plein milieu de l'attente 475ms
   ac.abort();
 
   await assert.rejects(() => turnP, (e) => e && e.name === 'AbortError');
@@ -1479,7 +1479,7 @@ test('14. Formatage rapport diagnostic RETRY sans texte brut ni fuite mémoire',
   await p;
 
   const report = h.getVoiceDelayReport();
-  assert.match(report, /retry=1 \(GEMINI_INLINE_ERROR->rest, wait=900\.0 ms, hint=null, res=success\/200, exhausted=non\)/);
+  assert.match(report, /retry=1 \(GEMINI_INLINE_ERROR->rest, wait=350\.0 ms, hint=null, res=success\/200, exhausted=non\)/);
   assertNoSensitiveLeak(h, ['Fragment confidentiel', 'Réponse finale très claire', 'Secret 503 diagnostic text']);
 });
 
@@ -1499,7 +1499,7 @@ test('15. Phase 8B-1 : Cache sw.js v47 (vendor/pocket conservés) + APP_BUILD_ID
 
 test('16. Phase 7C-2E : Tour vocal HTTP 503 avec corps non JSON -> retry SSE -> succès', async () => {
   const h = createHarness({
-    mathRandom: () => 0.5, // 1050ms
+    mathRandom: () => 0.5, // 475ms
     onChatFetch: ({ reqIndex, url }) => {
       if (reqIndex === 1) {
         return {
@@ -1526,7 +1526,7 @@ test('16. Phase 7C-2E : Tour vocal HTTP 503 avec corps non JSON -> retry SSE -> 
   assert.equal(reqs.length, 2);
   assert.equal(reqs[0].isSse, true);
   assert.equal(reqs[1].isSse, true);
-  assert.equal(reqs[1].atMs - reqs[0].atMs, 1050);
+  assert.equal(reqs[1].atMs - reqs[0].atMs, 475);
 
   const tr = h.getTraces()[0];
   assert.equal(tr.status, 'completed');
@@ -1539,7 +1539,7 @@ test('16. Phase 7C-2E : Tour vocal HTTP 503 avec corps non JSON -> retry SSE -> 
 
 test('17. Phase 7C-2E : Double HTTP 503 en tour vocal -> UI #voice-error-box explicite "après deux tentatives", historique conservé, retour SMS OK', async () => {
   const h = createHarness({
-    mathRandom: () => 0, // 900ms
+    mathRandom: () => 0, // 350ms
     onChatFetch: () =>
       makeRestResponse(
         { error: { code: 503, status: 'UNAVAILABLE', message: 'Internal backend 503' } },
@@ -1573,9 +1573,9 @@ test('17. Phase 7C-2E : Double HTTP 503 en tour vocal -> UI #voice-error-box exp
 });
 
 test('18. Phase 7C-2E : Premier greeting "Allô ?" -> 503 puis 200 (1 seul "Allô ?"), double 503, raccrochage pendant attente, et 403 sans retry', async () => {
-  // Cas A : 1re tentative 503 -> attente 900..1200ms -> 2e tentative 200 -> "Allô ?" prononcé une seule fois
+  // Cas A : 1re tentative 503 -> attente 350..600ms -> 2e tentative 200 -> "Allô ?" prononcé une seule fois
   const hSuccess = createHarness({
-    mathRandom: () => 0.5, // 1050ms
+    mathRandom: () => 0.5, // 475ms
     onGreetingFetch: ({ reqIndex, url }) => {
       assert.equal(url.endsWith(':generateContent'), true);
       if (reqIndex === 1) {
@@ -1594,7 +1594,7 @@ test('18. Phase 7C-2E : Premier greeting "Allô ?" -> 503 puis 200 (1 seul "All�
 
   await hSuccess.openCallAndReachListening();
   assert.equal(hSuccess.greetingRequests().length, 2);
-  assert.equal(hSuccess.greetingRequests()[1].atMs - hSuccess.greetingRequests()[0].atMs, 1050);
+  assert.equal(hSuccess.greetingRequests()[1].atMs - hSuccess.greetingRequests()[0].atMs, 475);
   const greetingMsgs = hSuccess.getState().messages.filter((m) => m.sender === 'pauline' && m.isVoiceGreeting);
   assert.equal(greetingMsgs.length, 1);
   assert.equal(greetingMsgs[0].text, 'Allô ? Je suis là mon cœur !');
@@ -1602,7 +1602,7 @@ test('18. Phase 7C-2E : Premier greeting "Allô ?" -> 503 puis 200 (1 seul "All�
 
   // Cas B : Double 503 au greeting -> arrêt strict après 2 requêtes, erreur explicite, 0 audio, 0 message dans l'historique
   const hDouble503 = createHarness({
-    mathRandom: () => 0, // 900ms
+    mathRandom: () => 0, // 350ms
     onGreetingFetch: () =>
       makeRestResponse({ error: { code: 503, status: 'UNAVAILABLE', message: 'Still 503' } }, 503),
   });
@@ -1619,7 +1619,7 @@ test('18. Phase 7C-2E : Premier greeting "Allô ?" -> 503 puis 200 (1 seul "All�
 
   // Cas C : Raccrochage pendant l'attente après 503 au greeting -> 0 2e requête, 0 audio, 0 erreur affichée
   const hHangup = createHarness({
-    mathRandom: () => 0.5, // 1050ms
+    mathRandom: () => 0.5, // 475ms
     onGreetingFetch: () =>
       makeRestResponse({ error: { code: 503, status: 'UNAVAILABLE', message: 'Wait 503' } }, 503),
   });
@@ -1627,7 +1627,7 @@ test('18. Phase 7C-2E : Premier greeting "Allô ?" -> 503 puis 200 (1 seul "All�
     await hHangup.advanceTime(20);
   }
   hHangup.windowObj.PaulineVoiceMode.open();
-  await hHangup.advanceTime(300); // en pleine attente de 1050ms
+  await hHangup.advanceTime(300); // en pleine attente de 475ms
   assert.equal(hHangup.greetingRequests().length, 1);
   hHangup.windowObj.PaulineVoiceMode.close();
   await hHangup.advanceTime(1500);
@@ -1652,7 +1652,7 @@ test('18. Phase 7C-2E : Premier greeting "Allô ?" -> 503 puis 200 (1 seul "All�
 
   // Cas E : Erreur réseau temporaire au greeting -> 1 retry -> 200
   const hNet = createHarness({
-    mathRandom: () => 0, // 900ms
+    mathRandom: () => 0, // 350ms
     onGreetingFetch: ({ reqIndex }) => {
       if (reqIndex === 1) throw new TypeError('Failed to fetch');
       return makeRestResponse({
@@ -1667,7 +1667,7 @@ test('18. Phase 7C-2E : Premier greeting "Allô ?" -> 503 puis 200 (1 seul "All�
   });
   await hNet.openCallAndReachListening();
   assert.equal(hNet.greetingRequests().length, 2);
-  assert.equal(hNet.greetingRequests()[1].atMs - hNet.greetingRequests()[0].atMs, 900);
+  assert.equal(hNet.greetingRequests()[1].atMs - hNet.greetingRequests()[0].atMs, 350);
 
   // Cas F : 429 au greeting sans RetryInfo (0 retry) vs avec RetryInfo 1.5s (1 retry -> 200)
   const h429NoDelay = createHarness({
@@ -1739,4 +1739,147 @@ test('19. Phase 7C-2E : Régression SMS (:generateContent, 0 SSE, historique pro
   assert.equal(msgs.length, 2);
   assert.equal(msgs[0].channel, 'sms');
   assert.equal(msgs[1].channel, 'sms');
+});
+
+function makeGate() {
+  let release;
+  const promise = new Promise((resolve) => {
+    release = resolve;
+  });
+  return { promise, release };
+}
+
+test('20. Watchdog premier token : silence > 4s -> annulation + 1 relance SSE, réponse unique', async () => {
+  const h = createHarness({
+    onChatFetch: ({ reqIndex }) => {
+      if (reqIndex === 1) return new Promise(() => {});
+      return makeControlledSseResponse([
+        sseTextChunk('{"emotion":"joie","reply":"Me voilà après le watchdog !"}'),
+        sseStopChunk(),
+      ]);
+    },
+  });
+  const turnP = h.callProcessTurn('Tu es là ?', { voiceMode: true });
+  await h.advanceTime(3999);
+  assert.equal(h.chatRequests().length, 1);
+  await h.advanceTime(20);
+  assert.equal(h.chatRequests().length, 2);
+  await h.advanceTime(1500);
+  const res = await turnP;
+  assert.equal(res.reply, 'Me voilà après le watchdog !');
+  assert.equal(h.getState().messages.filter((m) => m.sender === 'pauline').length, 1);
+  const tr = h.getTraces()[0];
+  assert.equal(tr.sse.watchdogTriggered, true);
+  assert.equal(tr.sse.watchdogDelayMs, 4000);
+  assert.equal(tr.sse.watchdogAttempt, 1);
+  assert.equal(tr.sse.watchdogResult, 'success');
+  assert.equal(tr.sse.retryReasonCode, 'FIRST_TOKEN_WATCHDOG');
+  assert.equal(tr.sse.retryWaitMs, 0);
+  assert.match(h.getVoiceDelayReport(), /watchdog=oui \(delay=4000\.0 ms, attempt=1, result=success\)/);
+});
+
+test('21. Watchdog premier token : texte avant 4s -> aucune relance même si la fin traîne', async () => {
+  const gate = makeGate();
+  const h = createHarness({
+    onChatFetch: () =>
+      makeControlledSseResponse([
+        sseTextChunk('{"emotion":"joie","reply":"Je commence tout de suite.'),
+        () => gate.promise.then(() => sseTextChunk(' Je finis après."}')),
+        sseStopChunk(),
+      ]),
+  });
+  const turnP = h.callProcessTurn('Raconte-moi.', { voiceMode: true });
+  await h.advanceTime(5000);
+  assert.equal(h.chatRequests().length, 1);
+  gate.release();
+  await h.advanceTime(1500);
+  const res = await turnP;
+  assert.equal(res.reply, 'Je commence tout de suite. Je finis après.');
+  assert.equal(h.getTraces()[0].sse.watchdogTriggered, false);
+});
+
+test('22. Watchdog premier token : texte partiel reçu -> aucune relance', async () => {
+  const gate = makeGate();
+  const h = createHarness({
+    onChatFetch: () =>
+      makeControlledSseResponse([
+        sseTextChunk('{"emotion":"tendresse","reply":"Fragment déjà reçu'),
+        () => gate.promise.then(() => sseTextChunk(' et complété."}')),
+        sseStopChunk(),
+      ]),
+  });
+  const turnP = h.callProcessTurn('Continue.', { voiceMode: true });
+  await h.advanceTime(6000);
+  assert.equal(h.chatRequests().length, 1);
+  gate.release();
+  await h.advanceTime(1500);
+  assert.equal((await turnP).reply, 'Fragment déjà reçu et complété.');
+  assert.equal(h.getTraces()[0].sse.watchdogTriggered, false);
+});
+
+test('23. Watchdog premier token : interruption utilisateur avant 4s -> aucune relance', async () => {
+  const h = createHarness({
+    onChatFetch: () => new Promise(() => {}),
+  });
+  const ac = new AbortController();
+  const turnP = h.callProcessTurn('Tu es là ?', { voiceMode: true, signal: ac.signal });
+  const rejectP = assert.rejects(() => turnP, (e) => e && e.name === 'AbortError');
+  await h.advanceTime(1000);
+  ac.abort();
+  await h.advanceTime(5000);
+  await rejectP;
+  assert.equal(h.chatRequests().length, 1);
+  assert.equal(h.getTraces()[0].sse.watchdogTriggered, false);
+});
+
+test('24. 503 puis silence sur le retry -> watchdog sans boucle, plafond 2 requêtes', async () => {
+  const gate = makeGate();
+  const h = createHarness({
+    mathRandom: () => 0,
+    onChatFetch: ({ reqIndex }) => {
+      if (reqIndex === 1) {
+        return makeRestResponse(
+          { error: { code: 503, status: 'UNAVAILABLE', message: 'Busy' } },
+          503
+        );
+      }
+      return makeControlledSseResponse([
+        () =>
+          gate.promise.then(() =>
+            sseTextChunk('{"emotion":"joie","reply":"Retry enfin arrivé !"}')
+          ),
+        sseStopChunk(),
+      ]);
+    },
+  });
+  const turnP = h.callProcessTurn('Tu es là ?', { voiceMode: true });
+  await h.advanceTime(6000);
+  assert.equal(h.chatRequests().length, 2);
+  gate.release();
+  await h.advanceTime(1500);
+  assert.equal((await turnP).reply, 'Retry enfin arrivé !');
+  assert.equal(h.chatRequests().length, 2);
+  assert.equal(h.getTraces()[0].sse.watchdogTriggered, false);
+});
+
+test('25. Watchdog puis 503 sur la relance -> arrêt strict, aucune troisième requête', async () => {
+  const h = createHarness({
+    onChatFetch: ({ reqIndex }) => {
+      if (reqIndex === 1) return new Promise(() => {});
+      return makeRestResponse(
+        { error: { code: 503, status: 'UNAVAILABLE', message: 'Still busy' } },
+        503
+      );
+    },
+  });
+  const turnP = h.callProcessTurn('Tu es là ?', { voiceMode: true });
+  const rejectP = assert.rejects(() => turnP, /503|indisponible/i);
+  await h.advanceTime(6000);
+  await rejectP;
+  assert.equal(h.chatRequests().length, 2);
+  const tr = h.getTraces()[0];
+  assert.equal(tr.sse.watchdogTriggered, true);
+  assert.equal(tr.sse.watchdogResult, 'error');
+  assert.equal(tr.sse.retryExhausted, true);
+  assert.equal(h.piperCallEvents.length, 0);
 });
