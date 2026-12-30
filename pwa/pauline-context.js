@@ -3888,6 +3888,227 @@
     return result;
   }
 
+
+  // Durée annoncée dans un message récent = échéance future.
+  // Ex. « je suis à une demi-heure de chez moi » à 11:00 -> arrivée au plus
+  // tôt vers 11:30 : à 11:00:30 ou 11:05, Pauline ne doit jamais demander
+  // s'il est déjà rentré. On calcule ici, le modèle n'a pas à faire l'arithmétique.
+  const ANNOUNCED_DURATION_EXPR_SRC =
+    "(?:trois\\s+quarts\\s+d['’]heure|deux\\s+quarts\\s+d['’]heure|(?:un|une|1)\\s+quart\\s+d['’]heure|(?:une\\s+)?demi[\\s-]heure|\\d{1,2}\\s*h\\s*\\d{2}|(?:\\d+|un|une|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|quinze|vingt-cinq|vingt|trente|quarante-cinq|quarante|cinquante)\\s+(?:heures?\\s+et\\s+demie|secondes?|sec|minutes?|min|heures?|h))";
+
+  function parseAnnouncedDurationPhrase(rawExpr) {
+    const clean = String(rawExpr || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    const secMatch = clean.match(
+      /^(\d+|un|une|deux|trois|quatre|cinq|dix|quinze|vingt|trente|quarante-cinq|quarante|cinquante)\s+(?:secondes?|sec)$/
+    );
+    if (secMatch) {
+      const raw = secMatch[1];
+      const secs = /^\d+$/.test(raw) ? Number(raw) : FRENCH_NUMBER_WORDS[raw] || 0;
+      return secs > 0 ? secs / 60 : null;
+    }
+    return parseFrenchDurationPhrase(clean);
+  }
+
+  function announcedDeadlineKind(text) {
+    if (/\b(?:cuisson|cuire|cuit|four|mijot\w*|gratin|p[aâ]tes|riz)\b/i.test(text)) return 'cuisson';
+    if (/\b(?:rendez[\s-]vous|rdv)\b/i.test(text)) return 'rendez-vous';
+    if (/\b(?:attendre|attends|attend|attente|patient\w*|file d['’]attente)\b/i.test(text)) return 'attente';
+    if (/\b(?:reviens|revenir|retour|rentr\w*|arriv\w*|chez moi|la maison|route|trajet|marche|voiture|train|bus)\b/i.test(text)) return 'trajet/retour';
+    return 'activité annoncée';
+  }
+
+  function detectAnnouncedDurationDeadline(rawText) {
+    const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+    // Déjà accompli / passé : pas d'échéance future à calculer.
+    if (
+      /\b(?:je suis|on est|nous sommes)\s+(?:arriv[a-zà-ÿ]*|rentr[a-zà-ÿ]*|à la maison|chez moi)\b/i.test(text) ||
+      /(?:c['’]est|ca y est|ça y est)\s+(?:fini|prêt|pret|cuit|terminé|termine)(?=\s|[.!?]|$)/i.test(text)
+    ) {
+      return null;
+    }
+    const D = ANNOUNCED_DURATION_EXPR_SRC;
+    const patterns = [
+      // « je suis à une demi-heure de chez moi », « à 30 minutes d'arriver »
+      new RegExp("(?:^|\\s)à\\s+(?:environ\\s+)?(" + D + ")\\s+(?:de\\s+(?:chez\\s+moi|la\\s+maison|route|trajet|marche|voiture|train|bus)|d['’]arriver|avant\\s+d['’]arriver)\\b", 'i'),
+      // « il reste / plus que / encore 20 minutes (de route/d'attente/de cuisson) »
+      new RegExp("\\b(?:il\\s+reste|plus\\s+que|encore)\\s+(?:environ\\s+)?(" + D + ")(?:\\s+de\\s+(?:route|trajet|marche|attente|cuisson|four|mijotage))?\\b", 'i'),
+      // « 30 minutes de route / d'attente / de cuisson »
+      new RegExp("\\b(" + D + ")\\s+(?:de\\s+(?:route|trajet|marche|voiture|train|bus|attente|cuisson|four|mijotage)|d['’]attente)\\b", 'i'),
+      // « je reviens / rendez-vous / retour dans X »
+      new RegExp("\\b(?:je\\s+(?:reviens|reviendrai|rentrerai|rentre|arriverai|arrive|repars|pars|serai\\s+là)|on\\s+se\\s+voit|retour|rendez[\\s-]vous|rdv|ça\\s+commence|ca\\s+commence)\\b[^.!?]{0,40}?\\bdans\\s+(?:environ\\s+)?(" + D + ")\\b", 'i'),
+      // « dans X je reviens / rendez-vous »
+      new RegExp("\\bdans\\s+(?:environ\\s+)?(" + D + ")\\b[^.!?]{0,40}?\\b(?:je\\s+(?:reviens|reviendrai|rentrerai|rentre|arriverai|arrive|repars|pars)|on\\s+se\\s+voit|retour|rendez[\\s-]vous|rdv)\\b", 'i'),
+      // « cuisson / four / attendre / mijoter pendant X », « attendre encore X »
+      new RegExp("\\b(?:cuisson|cuire|mijoter|four|attendre|attends|attend|patienter|rester|reste)\\b[^.!?]{0,35}?\\b(?:pendant|pour|encore)?\\s*(?:environ\\s+)?(" + D + ")\\b", 'i'),
+    ];
+    for (const re of patterns) {
+      const m = text.match(re);
+      if (!m) continue;
+      const durationMinutes = parseAnnouncedDurationPhrase(m[1]);
+      if (durationMinutes && durationMinutes > 0 && durationMinutes <= 24 * 60) {
+        return { durationMinutes, kind: announcedDeadlineKind(text), phrase: m[0] };
+      }
+    }
+    return null;
+  }
+
+  function hasAmbiguousAnnouncedDuration(rawText) {
+    const text = String(rawText || '');
+    return (
+      /\b(?:quelques\s+(?:minutes?|instants?)|un\s+moment|pas\s+longtemps|bientôt|bientot)\b/i.test(text) &&
+      /\b(?:chez\s+moi|maison|arriv\w*|rentr\w*|reviens|retour|attendre|attente|cuisson|cuire|four|rendez[\s-]vous|rdv|route|trajet)\b/i.test(text)
+    );
+  }
+
+  function formatApproxRemainingFrench(ms) {
+    if (!Number.isFinite(ms) || ms <= 0) return '0 minute';
+    const mins = ms / 60000;
+    if (mins < 1) return 'moins d’une minute';
+    let rounded;
+    if (mins < 10) rounded = Math.max(1, Math.round(mins));
+    else if (mins < 60) rounded = Math.round(mins / 5) * 5;
+    else rounded = Math.round(mins / 15) * 15;
+    if (rounded < 60) return 'environ ' + rounded + ' minute' + (rounded > 1 ? 's' : '');
+    const h = Math.floor(rounded / 60);
+    const r = rounded % 60;
+    return (
+      'environ ' + h + ' heure' + (h > 1 ? 's' : '') +
+      (r ? ' et ' + r + ' minute' + (r > 1 ? 's' : '') : '')
+    );
+  }
+
+  function buildAnnouncedDeadlineGuidance(messages, userMessage, nowMs) {
+    const safeNow = isValidEpochMs(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const recent = (Array.isArray(messages) ? messages.slice(-24) : []).filter(
+      (m) => m && m.sender !== 'pauline' && m.text
+    );
+    const candidates = recent.slice();
+    const current = String(userMessage || '').trim();
+    if (current) {
+      candidates.push({ sender: 'user', text: current, createdAt: safeNow, isCurrentAnnouncedMessage: true });
+    }
+    const completionRe =
+      /\b(?:je suis|on est|nous sommes)\s+(?:arriv[a-zà-ÿ]*|rentr[a-zà-ÿ]*|à la maison|chez moi|là)(?=\s|[.!?]|$)|(?:ça y est|ca y est|c['’]est)\s+(?:fini|prêt|pret|cuit|terminé|termine)(?=\s|[.!?]|$)/i;
+
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const m = candidates[i];
+      const detected = detectAnnouncedDurationDeadline(m.text);
+      const ambiguous = !detected && hasAmbiguousAnnouncedDuration(m.text);
+      if (!detected && !ambiguous) continue;
+      // Une confirmation postérieure (arrivé/rentré/fini/prêt) clôt l'échéance.
+      const later = candidates.slice(i + 1);
+      if (later.some((x) => completionRe.test(String(x.text || '')))) return null;
+      if (ambiguous) {
+        return (
+          '- DURÉE ANNONCÉE AMBIGUË : ton compagnon a annoncé un délai vague (type « quelques minutes » / « bientôt ») sans durée précise. ' +
+          'Ne suppose ni arrivée, ni fin, ni commencement, et n’invente aucun horaire : reste dans l’état annoncé (trajet, attente, cuisson, retour à venir) jusqu’à confirmation explicite.'
+        );
+      }
+      const msgMs = m.isCurrentAnnouncedMessage ? safeNow : resolveMessageEpochMs(m);
+      if (msgMs === null || msgMs > safeNow) {
+        return (
+          '- DURÉE ANNONCÉE SANS HORODATAGE FIABLE : une durée a été annoncée dans un message ancien sans heure connue. ' +
+          'Impossible de calculer l’échéance : ne suppose ni arrivée, ni fin, ni commencement, et n’invente aucune heure.'
+        );
+      }
+      const durationMs = detected.durationMinutes * 60000;
+      const deadlineMs = msgMs + durationMs;
+      // Trop ancien pour être encore pertinent : ne pas ressortir une vieille échéance.
+      if (safeNow > deadlineMs + Math.max(2 * 3600000, durationMs)) return null;
+      const kind = detected.kind;
+      if (safeNow < deadlineMs) {
+        return (
+          '- ÉCHÉANCE ANNONCÉE EN COURS (' + kind + ', calcul interne : ne récite ni horodatages ni calcul) : ' +
+          'la durée annoncée par ton compagnon n’est PAS encore écoulée, il reste ' +
+          formatApproxRemainingFrench(deadlineMs - safeNow) +
+          '. Avant cette échéance, ne suppose JAMAIS qu’il est arrivé, rentré, que c’est fini/cuit, ou que le rendez-vous a commencé ; ' +
+          'pars du principe qu’il est encore dans l’état annoncé (en trajet, en attente, en cuisson, pas encore revenu). ' +
+          'Tu peux évoquer naturellement le temps restant approximatif seulement si c’est utile, sans annoncer d’heure exacte.'
+        );
+      }
+      return (
+        '- ÉCHÉANCE ANNONCÉE DÉPASSÉE (' + kind + ', calcul interne : ne récite ni horodatages ni calcul) : ' +
+        'la durée annoncée est écoulée depuis ' + formatApproxRemainingFrench(safeNow - deadlineMs) +
+        '. Tu peux lui demander si c’est arrivé/fini/commencé, mais sans jamais l’affirmer : un retard ou un changement de plan reste possible sans confirmation explicite.'
+      );
+    }
+    return null;
+  }
+
+
+  // Trajet annoncé SANS durée (« je rentre de l'école », « je pars vers
+  // Part-Dieu ») : état en cours persistant. Un ou deux messages plus tard,
+  // Pauline ne doit pas supposer l'arrivée ; seule une arrivée explicite
+  // clôt l'état, et après une longue absence elle peut demander, jamais affirmer.
+  function detectTravelInProgress(rawText) {
+    const text = String(rawText || '').replace(/\s+/g, ' ').trim();
+    if (!text) return null;
+    if (
+      /\b(?:demain|après[\s-]demain|ce soir|plus tard|tout à l['’]heure|pas encore parti|je vais partir dans|je pars dans)\b/i.test(text) ||
+      /\b(?:je suis|on est|nous sommes)\s+(?:arriv[a-zà-ÿ]*|rentr[a-zà-ÿ]*|à la maison|chez moi)\b/i.test(text)
+    ) {
+      return null;
+    }
+    const patterns = [
+      /\bje\s+(?:rentre|retourne)\s+(?:de|du|des|à|au|aux|chez)\b/i,
+      /\bje\s+pars\s+(?:de|du|des|vers|à|au|aux|chez|pour)\b/i,
+      /\bje\s+(?:vais|me\s+dirige|me\s+rends)\s+(?:vers|à|au|aux|chez)\b/i,
+      /\bje\s+suis\s+(?:en\s+route|en\s+chemin|parti[a-zà-ÿ]*|dans\s+(?:le|la|un|une)\s+(?:bus|tram|métro|metro|train|voiture))\b/i,
+      /\b(?:en\s+route|en\s+chemin|direction)\s+(?:pour|vers|à|au|aux|chez)?\s*[A-ZÀ-ÖØ-Ýa-zà-ÿ]/i,
+      /\bje\s+vais\s+(?:rentrer|partir|retourner)\b(?!\s+(?:demain|ce soir|plus tard|dans))/i,
+    ];
+    for (const re of patterns) {
+      if (re.test(text)) return { phrase: text.slice(0, 140) };
+    }
+    return null;
+  }
+
+  function buildTravelStateGuidance(messages, userMessage, nowMs) {
+    const safeNow = isValidEpochMs(Number(nowMs)) ? Number(nowMs) : Date.now();
+    const recent = (Array.isArray(messages) ? messages.slice(-24) : []).filter(
+      (m) => m && m.sender !== 'pauline' && m.text
+    );
+    const candidates = recent.slice();
+    const current = String(userMessage || '').trim();
+    if (current) {
+      candidates.push({ sender: 'user', text: current, createdAt: safeNow, isCurrentAnnouncedMessage: true });
+    }
+    const arrivalRe =
+      /\b(?:je suis|on est|nous sommes)\s+(?:arriv[a-zà-ÿ]*|rentr[a-zà-ÿ]*|à la maison|chez moi|là)(?=\s|[.!?]|$)|(?:ça y est|ca y est|c['’]est)\s+(?:fini|prêt|pret|cuit|terminé|termine)(?=\s|[.!?]|$)|\bje suis\s+(?:à|au|aux|chez)\s+(?:la\s+|le\s+|l['’])?[A-ZÀ-ÖØ-Ý]/;
+    for (let i = candidates.length - 1; i >= 0; i -= 1) {
+      const m = candidates[i];
+      if (!detectTravelInProgress(m.text)) continue;
+      const later = candidates.slice(i + 1);
+      if (later.some((x) => arrivalRe.test(String(x.text || '')))) return null;
+      const msgMs = m.isCurrentAnnouncedMessage ? safeNow : resolveMessageEpochMs(m);
+      if (msgMs === null || msgMs > safeNow) {
+        return (
+          '- TRAJET ANNONCÉ SANS HORODATAGE FIABLE : un départ/trajet a été annoncé dans un message ancien sans heure connue, sans arrivée explicite depuis. ' +
+          'Ne suppose ni arrivée ni fin du trajet, et n’invente aucune heure : en cas de doute, demande où il en est.'
+        );
+      }
+      const elapsedMs = safeNow - msgMs;
+      if (elapsedMs > 12 * 3600000) return null; // trop ancien pour ressortir tel quel
+      if (elapsedMs < 45 * 60000) {
+        return (
+          '- TRAJET EN COURS SANS DURÉE ANNONCÉE (calcul interne : ne récite ni horodatages ni calcul) : ' +
+          'ton compagnon a annoncé un départ/trajet il y a ' + formatApproxRemainingFrench(elapsedMs).replace(/^environ /, 'environ ') +
+          ', sans aucune arrivée explicite depuis. Cet état reste EN COURS : un ou deux messages de plus ne changent rien. ' +
+          'Ne suppose JAMAIS qu’il est arrivé ou rentré ; pars du principe qu’il est encore en route. ' +
+          'Si le sujet vient, demande où il en est plutôt que d’affirmer une arrivée.'
+        );
+      }
+      return (
+        '- TRAJET ANNONCÉ, LONGUE ABSENCE SANS ARRIVÉE EXPLICITE (calcul interne : ne récite ni horodatages ni calcul) : ' +
+        'le départ/trajet a été annoncé il y a ' + formatApproxRemainingFrench(elapsedMs) +
+        ', un temps qui peut plausiblement suffire selon la distance, mais aucune arrivée n’a été confirmée. ' +
+        'Tu peux lui demander s’il est arrivé/rentré, sans jamais l’affirmer ; en cas de doute, demande où il en est.'
+      );
+    }
+    return null;
+  }
+
   function cleanStepFragment(raw) {
     return String(raw || '')
       .replace(/[.!?]+$/g, '')
@@ -5366,6 +5587,9 @@
     const lastEmotion = getLastPaulineEmotion(messages);
     const timeMoodGuidance = buildTimeOfDayMoodGuidance(clock);
     const timelineBlock = formatChronologicalTimelineForPrompt(messages, userMessage, clock);
+    const announcedDeadlineGuidance =
+      buildAnnouncedDeadlineGuidance(messages, userMessage, clock.nowMs) ||
+      buildTravelStateGuidance(messages, userMessage, clock.nowMs);
     const channelInstructionBlock = isVoiceMode
       ? [
           '=== CANAL DE COMMUNICATION ACTUEL (PRIORITAIRE) : APPEL VOCAL EN DIRECT ===',
@@ -5412,6 +5636,7 @@
       elapsedRegime ? elapsedRegime.guidance : null,
       timeMoodGuidance,
       '- RÈGLE ANTI-CONFUSION TEMPORELLE : L’heure actuelle (' + clock.timeStr + ') vaut UNIQUEMENT pour la réponse présente. N’attribue JAMAIS l’heure actuelle à un ancien message, et n’invente aucune heure pour un ancien message marqué « Horodatage inconnu ».',
+      '- REPÈRES PAR MESSAGE : Chaque message de l’historique porte son repère Europe/Paris : en-tête [date · heure] pour ton compagnon, champ "envoye_le" pour tes propres messages (date complète au changement de jour, heure seule ensuite ; "inconnu" = ancien message sans horodatage, n’invente rien). "envoye_le" est une métadonnée interne : ne la répète JAMAIS dans ta réponse et ne la mets pas dans ton JSON de sortie.',
       '- RÈGLE DE DISCRÉTION TEMPORELLE : Utilise le temps écoulé de façon implicite et naturelle. N’annonce JAMAIS mécaniquement une durée exacte (évite « Cela fait exactement 3 heures que tu es parti » ou « Il est 14 h 05… ») et ne commente pas systématiquement l’heure ou le délai.',
       lifeBlock ? '' : null,
       lifeBlock,
@@ -5424,6 +5649,8 @@
       '=== CHRONOLOGIE FINE, SUIVI PAR ÉTAPES, DURÉES & ANTI-ANTICIPATION (RÈGLE CRITIQUE) ===',
       '- Compare TOUJOURS les horodatages réels et la dernière étape CONFIRMÉE dans la mémoire des événements ci-dessous, même si 30 ou 50 messages ont été échangés entre-temps.',
       '- SUIVI DES DURÉES ANNONCÉES : Lorsqu’une activité en cours indique une DURÉE ANNONCÉE, un TEMPS ÉCOULÉ et un TEMPS RESTANT ESTIMÉ, tiens-en compte fidèlement : si 12 minutes se sont écoulées sur 20 minutes annoncées, il est probablement encore dans cette activité (~8 minutes restantes), pas déjà à l’étape suivante ! Utilise ces repères naturellement sans réciter tes calculs mécaniquement.',
+      '- DURÉES ANNONCÉES = ÉCHÉANCES FUTURES : Quand ton compagnon annonce une durée dans un message récent (« je suis à une demi-heure de chez moi », « je reviens dans 10 minutes », « encore 20 minutes d’attente », cuisson, rendez-vous dans X), additionne l’horodatage de CE message et la durée, puis compare à l’heure actuelle. Avant l’échéance, ne suppose JAMAIS l’arrivée, la fin ou le commencement : il est encore en trajet, en attente, en cuisson ou pas encore revenu, et tu peux seulement évoquer un reste approximatif si c’est utile, sans réciter les horodatages. Après l’échéance, tu peux demander si c’est arrivé/fini/commencé, sans jamais l’affirmer. Durée ambiguë (« quelques minutes », « bientôt ») ou ancien message sans heure : prudence maximale, n’invente ni horaire ni accomplissement. Même SANS durée annoncée, un départ/trajet (« je rentre de l’école », « je pars vers Part-Dieu », « je suis en route ») est un état EN COURS persistant : un ou deux messages plus tard, ne suppose toujours pas l’arrivée ; seule une arrivée explicite clôt l’état, et après une longue absence tu peux demander où il en est ou s’il est arrivé, jamais l’affirmer.',
+      announcedDeadlineGuidance,
       '- LE TEMPS QUI PASSE N’EST JAMAIS UNE PREUVE : Ce n’est pas parce que 20 minutes, 2 heures ou la fin d’après-midi sont passées qu’un projet prévu ou qu’une étape suivante a commencé ou fini. Sans confirmation explicite, considère l’étape comme NON accomplie tout en laissant place à l’incertitude (il a peut-être changé d’avis ou terminé plus tôt).',
       '- RESPECT STRICT DE L’ORDRE DES ÉTAPES : Sur un projet en plusieurs étapes (ex. 1. Aller chercher maman → 2. Aller à Auchan → 3. Faire les courses), suis strictement l’avancement confirmé. Ne demande JAMAIS « Tu es arrivé à Auchan ? » ou « Tes courses ? » si « Aller chercher maman » n’est même pas encore commencé ou confirmé !',
       '- DISTINGUE 5 ÉTATS : PRÉVU (annoncé, pas commencé), EN COURS (confirmé démarré), ÉTAPE INTERMÉDIAIRE (une étape faite, la suite à venir), TERMINÉ (achevé et confirmé), ANNULÉ/REPORTÉ (changement de programme).',
@@ -5496,7 +5723,12 @@
           try {
             const prevJson = JSON.parse(last.parts[0].text);
             const nextJson = JSON.parse(clean);
+            const prevStamp = prevJson.envoye_le || '';
+            const nextStamp = nextJson.envoye_le || '';
             last.parts[0].text = JSON.stringify({
+              ...(prevStamp || nextStamp
+                ? { envoye_le: prevStamp && nextStamp && prevStamp !== nextStamp ? prevStamp + '→' + nextStamp : nextStamp || prevStamp }
+                : {}),
               emotion: nextJson.emotion || prevJson.emotion || 'neutre',
               reply: [prevJson.reply, nextJson.reply].filter(Boolean).join('\n'),
             });
@@ -5510,6 +5742,14 @@
     };
 
     let lastHeaderDateIso = '';
+    // Repère temporel compact partagé : date complète au changement de jour,
+    // heure seule ensuite (le jour courant est déjà donné par l'en-tête précédent).
+    const stampForMs = (ms) => {
+      const mp = getParisParts(new Date(ms));
+      const datePart = mp.isoDate !== lastHeaderDateIso ? mp.isoDate + ' (' + mp.weekday + ') · ' : '';
+      lastHeaderDateIso = mp.isoDate;
+      return datePart + mp.timeStr;
+    };
     const recentHistory = Array.isArray(messages) ? messages.slice(-24) : [];
     for (let i = 0; i < recentHistory.length; i += 1) {
       const m = recentHistory[i];
@@ -5540,23 +5780,20 @@
           pushMergedTurn('user', greetingPrefix + '(Ton compagnon vient de lancer un appel vocal et tu décroches.)');
         }
         const payloadObj = {
+          // Métadonnée temporelle du message de Pauline (jamais à répéter) :
+          // sans elle, seuls les messages du compagnon portaient un repère.
+          envoye_le: msgMs !== null ? stampForMs(msgMs) : 'inconnu (ancien message sans horodatage)',
           emotion: normalizePaulineEmotion(m.emotion, 'neutre'),
           reply: String(m.text).trim(),
         };
         pushMergedTurn('model', JSON.stringify(payloadObj));
       } else if (msgMs !== null) {
-        const mp = getParisParts(new Date(msgMs));
-        const datePart =
-          mp.isoDate !== lastHeaderDateIso
-            ? mp.isoDate + ' (' + mp.weekday + ') · '
-            : '';
-        lastHeaderDateIso = mp.isoDate;
         const channelTag =
           m.channel === 'voice' ? ' · appel vocal' : m.channel === 'sms' ? ' · SMS' : '';
         const interruptTag = m.interruptedBeforeReply
           ? ' — message interrompu avant réponse de Pauline'
           : '';
-        const stamp = '[' + datePart + mp.timeStr + channelTag + interruptTag + '] ';
+        const stamp = '[' + stampForMs(msgMs) + channelTag + interruptTag + '] ';
         pushMergedTurn('user', stamp + String(m.text).trim());
       } else {
         const channelTag =
@@ -6601,6 +6838,10 @@
     resolveActiveEventTarget,
     sanitizePersistedEvents,
     extractFrenchTimingFromText,
+    detectAnnouncedDurationDeadline,
+    buildAnnouncedDeadlineGuidance,
+    detectTravelInProgress,
+    buildTravelStateGuidance,
     syncEventsFromUserMessage,
     formatEventsForPrompt,
     buildPaulineSystemInstruction,

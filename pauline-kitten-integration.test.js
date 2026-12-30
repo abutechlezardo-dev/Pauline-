@@ -42,7 +42,7 @@ assert.match(app, /Les visèmes ne doivent jamais bloquer l’audio Kitten\./);
 
 // Le worker Kitten est précaché avec le shell, sans changer le nom du cache.
 assert.match(sw, /'\.\/tts-bench-worker\.js',/);
-assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v66';/);
+assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v68';/);
 
 // Aucun fichier Piper, avatar ou Gemini n’est modifié par ce diff.
 // (pauline-context.js peut évoluer pour l’initiative conversationnelle.)
