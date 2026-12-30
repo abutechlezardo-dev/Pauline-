@@ -410,6 +410,23 @@
             </p>
           </div>
 
+
+          <div class="piper-section" id="news-section">
+            <div class="piper-header-row">
+              <span class="field-label">Actualités du jour (flux RSS gratuits)</span>
+            </div>
+            <label class="field-hint" for="news-toggle">
+              <input id="news-toggle" type="checkbox" checked />
+              Pauline lit quelques titres récents (OL/Lyon, Ligue 1, un peu de politique, science, jazz, métal) pour pouvoir en parler et débattre. Récupérés en arrière-plan, jamais pendant un appel ; elle ne récite pas les infos.
+            </label>
+            <label class="field-hint"><input type="checkbox" data-news-category="ol" checked /> OL / Lyon</label>
+            <label class="field-hint"><input type="checkbox" data-news-category="ligue1" checked /> Ligue 1</label>
+            <label class="field-hint"><input type="checkbox" data-news-category="politique" checked /> Politique (mesurée)</label>
+            <label class="field-hint"><input type="checkbox" data-news-category="science" checked /> Science</label>
+            <label class="field-hint"><input type="checkbox" data-news-category="jazz" checked /> Jazz</label>
+            <label class="field-hint"><input type="checkbox" data-news-category="metal" checked /> Métal</label>
+          </div>
+
           <div class="piper-section" id="piper-section">
             <div class="piper-header-row">
               <div>
@@ -767,6 +784,7 @@
     <script src="pauline-capsules.js" defer></script>
     <script src="pauline-capsule-compiler.js" defer></script>
     <script src="pauline-initiative.js" defer></script>
+    <script src="pauline-news.js" defer></script>
     <script src="pauline-backup.js" defer></script>
     <script src="app.js" defer></script>
     <script>

@@ -83,5 +83,5 @@ test('spéculation réponse complète autorisée et raisons seg0 détaillées', 
   assert.match(app, /reason: 'seg0_too_short'/);
   assert.match(app, /reason: 'seg0_missing_scales'/);
   assert.match(app, /compactVoiceContext: state\.settings\.compactVoiceContext !== false/);
-  assert.match(fs.readFileSync(path.join(__dirname, 'pwa/sw.js'), 'utf8'), /pauline-pwa-v69/);
+  assert.match(fs.readFileSync(path.join(__dirname, 'pwa/sw.js'), 'utf8'), /pauline-pwa-v70/);
 });

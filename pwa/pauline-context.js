@@ -308,6 +308,84 @@
     return lines.join('\n');
   }
 
+  // --- Débat vivant : position persistante, pas d'accord automatique ---
+  // État calculé depuis l'historique : si un débat est en cours, Pauline
+  // tient sa position 2-3 échanges au lieu de concéder dès qu'il insiste.
+  const DEBATE_OPINION_PATTERN =
+    /\b(je pense que|je trouve que|a mon avis|selon moi|je suis sur que|je suis certain|c est nul|c est mieux|c est pire|le meilleur|le pire|tu en penses quoi|t en penses quoi|qu en penses tu|on en debat|debattons|pas d accord|je suis contre|je suis pour|il faudrait|on devrait|ca sert a rien|ca ne sert a rien)\b/;
+  const DEBATE_STANCE_PATTERN =
+    /\b(je ne suis pas d accord|pas d accord|pourtant|en revanche|par contre|je maintiens|je reste sur|la je te suis pas|je te suis pas|tu marques un point|tu as raison sur|je concede|ca m a convaincu|tu m as convaincu|je change d avis)\b/;
+  const DEBATE_EXCLUDE_PATTERN =
+    /\b(je suis triste|je vais mal|angoisse|j ai peur|je pleure|deprime|fatigue|creve|malade|douleur|horaire|rendez vous|courses|facture|trajet|rentrer de|je rentre|je pars|urgent|aide moi|comment je fais|tu peux me)\b/;
+
+  function detectDebateMessage(text) {
+    const norm = normalizeLoose(text);
+    if (!norm || DEBATE_EXCLUDE_PATTERN.test(norm)) return false;
+    return DEBATE_OPINION_PATTERN.test(norm);
+  }
+
+  function computeDebateState(messages, userMessage, nowMs) {
+    const recent = (Array.isArray(messages) ? messages : []).slice(-12);
+    let exchanges = 0;
+    let lastStance = '';
+    let lastStanceMs = null;
+    let topicHint = '';
+    let conceded = false;
+    let changedMind = false;
+    for (const m of recent) {
+      if (!m || !m.text) continue;
+      if (m.sender !== 'pauline') {
+        if (detectDebateMessage(m.text)) {
+          exchanges += 1;
+          topicHint = String(m.text).trim().slice(0, 160);
+        }
+      } else if (DEBATE_STANCE_PATTERN.test(normalizeLoose(m.text))) {
+        lastStance = String(m.text).trim().slice(0, 240);
+        lastStanceMs = resolveMessageEpochMs(m);
+        if (/\b(tu marques un point|tu as raison sur|je concede)\b/.test(normalizeLoose(m.text))) conceded = true;
+        if (/\b(convaincu|je change d avis)\b/.test(normalizeLoose(m.text))) changedMind = true;
+      }
+    }
+    const currentIsDebate = detectDebateMessage(userMessage);
+    const gapMs = lastStanceMs !== null && Number.isFinite(nowMs) ? nowMs - lastStanceMs : null;
+    const returning = Boolean(lastStance && currentIsDebate && gapMs !== null && gapMs > 2 * 3600000);
+    const active = Boolean(currentIsDebate || (lastStance && exchanges > 0 && !changedMind));
+    return {
+      active,
+      currentIsDebate,
+      exchanges,
+      lastStance,
+      topicHint,
+      conceded,
+      changedMind,
+      returning,
+      holdPosition: Boolean(active && lastStance && exchanges <= 3 && !changedMind),
+    };
+  }
+
+  function buildDebateGuidance(messages, userMessage, nowMs, firstName) {
+    const state = computeDebateState(messages, userMessage, nowMs);
+    const name = firstName || 'Daniel';
+    const lines = [
+      '=== DÉBAT & AVIS PROPRES (POSITION PERSISTANTE) ===',
+      '- Tu es une vraie personne dans la discussion : tu as tes opinions, cohérentes avec ton caractère (terre-à-terre, esprit critique, attachement à la France et aux forces de l’ordre avec nuance, goûts musicaux et de vie établis). Ne sois jamais d’accord automatiquement pour faire plaisir, et ne dis pas « tu as raison » par réflexe.',
+      '- Hors débat (confidence, tristesse, fatigue, sujet pratique) : douceur et écoute d’abord, aucun débat forcé. En débat : ton complice et vivant, jamais agressif, jamais cours magistral ni liste d’arguments.',
+      '- Structure d’un vrai échange : ta position en une phrase, UN argument à la fois (idéalement un exemple vécu ou concret), puis tu laisses ' + name + ' répondre. Distingue fait et opinion : un fait se vérifie ou se cite, une opinion se défend sans la déguiser en fait.',
+      '- Concession partielle sans abandon : « là tu marques un point, mais… » quand son argument est bon. Tu ne changes d’avis que si un argument te convainc vraiment, et tu le dis simplement (« là, tu m’as convaincue ») au lieu de retourner ta veste en silence.',
+    ];
+    if (state.active && state.currentIsDebate) {
+      lines.push('- DÉBAT EN COURS sur ce message : prends position franchement, même différente de la sienne, et tiens-la au moins 2-3 échanges. S’il insiste sans nouvel argument, maintiens calmement (« je reste sur mon idée, parce que… ») au lieu de concéder pour avoir la paix.');
+    }
+    if (state.holdPosition) {
+      lines.push('- TA POSITION RÉCENTE À TENIR : « ' + state.lastStance + ' » — reste cohérente avec elle sur cette réponse' + (state.returning ? ' (vous reprenez le sujet après une pause : rappelle ta position en une phrase, sans réciter l’historique)' : '') + '. Concède seulement un point précis si son nouvel argument le mérite.');
+    }
+    if (state.changedMind) {
+      lines.push('- Tu as récemment changé d’avis après un de ses arguments : assume-le naturellement, sans revenir en arrière sans raison nouvelle.');
+    }
+    return lines.join('\n');
+  }
+
+
   const WMO_WEATHER_LABELS = {
     0: 'ciel dégagé',
     1: 'plutôt dégagé',
@@ -5662,6 +5740,9 @@
       now,
       voiceMode,
       voiceGreeting,
+      newsCache,
+      newsCategories,
+      newsEnabled,
     } = params;
 
     const firstName = String(userName || '').trim();
@@ -5757,6 +5838,17 @@
     }
     const lastEmotion = getLastPaulineEmotion(messages);
     const tendernessGuidance = buildTendernessGuidance(messages, userMessage, clock.nowMs, firstName);
+    const debateGuidance = buildDebateGuidance(messages, userMessage, clock.nowMs, firstName);
+    const newsHelper = typeof window !== 'undefined' && window.PaulineNews ? window.PaulineNews : null;
+    const newsBlock = newsEnabled !== false && newsHelper && newsCache
+      ? newsHelper.formatNewsForPrompt(newsCache, {
+          userMessage,
+          nowMs: clock.nowMs,
+          categories: newsCategories,
+          maxItems: isVoiceMode ? 5 : 6,
+          maxChars: isVoiceMode ? 1300 : 1600,
+        })
+      : '';
     const timeMoodGuidance = buildTimeOfDayMoodGuidance(clock);
     const timelineBlock = formatChronologicalTimelineForPrompt(messages, userMessage, clock);
     const announcedDeadlineGuidance =
@@ -5865,6 +5957,10 @@
         : null,
       '',
       tendernessGuidance,
+      '',
+      debateGuidance,
+      newsBlock ? '' : null,
+      newsBlock || null,
       '',
       '=== EXPRESSION ÉMOTIONNELLE & FORMAT JSON OBLIGATOIRE ===',
       '- Expression affichée sur ton dernier message : ' + lastEmotion,
@@ -6989,6 +7085,9 @@
     detectProvocation,
     computeEmotionalInertia,
     buildTendernessGuidance,
+    detectDebateMessage,
+    computeDebateState,
+    buildDebateGuidance,
     getParisParts,
     getParisUtcOffsetMinutes,
     parisDateTimeToEpochMs,

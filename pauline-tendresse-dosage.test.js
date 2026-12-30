@@ -139,7 +139,7 @@ test('parse : le nettoyage s’applique selon l’allocation calculée, sans ré
   assert.match(parsed.reply, /Va te faire un truc simple/);
 });
 
-test('cache v69', () => {
+test('cache v70', () => {
   const sw = fs.readFileSync(path.join(__dirname, 'pwa/sw.js'), 'utf8');
-  assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v69';/);
+  assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v70';/);
 });

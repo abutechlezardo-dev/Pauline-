@@ -16,12 +16,14 @@
     life: 'pauline_pwa_life_v1',
     settings: 'pauline_pwa_settings_v1',
     initiative: 'pauline_pwa_initiative_v1',
+    news: 'pauline_pwa_news_v1',
   });
 
   // Clés ajoutées après les premières sauvegardes : absentes = anciennes
   // sauvegardes toujours valides, restauration sans toucher l'existant.
   const OPTIONAL_STORAGE_KEYS = Object.freeze({
     initiative: 'pauline_pwa_initiative_v1',
+    news: 'pauline_pwa_news_v1',
   });
 
   const RESERVED_CAPSULE_KEYS = Object.freeze({

@@ -11,6 +11,7 @@
     life: 'pauline_pwa_life_v1',
     settings: 'pauline_pwa_settings_v1',
     initiative: 'pauline_pwa_initiative_v1',
+    news: 'pauline_pwa_news_v1',
   };
 
   const RESERVED_CAPSULE_KEYS =
@@ -38,6 +39,8 @@
     initiativeEnabled: true,
     initiativeLevel: 'doux',
     initiativeSilenceSec: 35,
+    newsEnabled: true,
+    newsCategories: { ol: true, ligue1: true, politique: true, science: true, jazz: true, metal: true },
   };
 
   const USE_MEMORY_CAPSULES = true;
@@ -251,6 +254,8 @@
       }
       return loaded && typeof loaded === 'object' ? loaded : { version: 1, threads: [], journal: [], motifHistory: [], unansweredInitiatives: 0 };
     })(),
+    news: (() => { const loaded = loadJson(STORAGE_KEYS.news, null); return window.PaulineNews ? window.PaulineNews.sanitizeCache(loaded, Date.now()) : (loaded && typeof loaded === 'object' ? loaded : { version: 1, fetchedAtMs: null, items: [] }); })(),
+    newsRefreshInFlight: false,
     initiativeInFlight: false,
     initiativeNextForActivityMs: 0,
     initiativeDiag: { reason: 'not_checked', atMs: 0, threadType: null, silenceMs: null },
@@ -414,6 +419,8 @@
     initiativeLevelSelect: document.getElementById('initiative-level-select'),
     initiativeSilenceRange: document.getElementById('initiative-silence-range'),
     initiativeSilenceValue: document.getElementById('initiative-silence-value'),
+    newsToggle: document.getElementById('news-toggle'),
+    newsCategoryToggles: Array.from(document.querySelectorAll('[data-news-category]')),
     voiceEngineSelect: document.getElementById('voice-engine-select'),
     piperVoiceSelect: document.getElementById('piper-voice-select'),
     piperSpeedRange: document.getElementById('piper-speed-range'),
@@ -7305,6 +7312,34 @@
     return weatherPromise;
   }
 
+
+  function getEnabledNewsCategories() {
+    const cats = state.settings.newsCategories && typeof state.settings.newsCategories === 'object'
+      ? state.settings.newsCategories : {};
+    return ['ol', 'ligue1', 'politique', 'science', 'jazz', 'metal'].filter((c) => cats[c] !== false);
+  }
+
+  // Actualités RSS : arrière-plan uniquement, jamais bloquant, jamais
+  // pendant un appel vocal. Échec silencieux, ancien cache conservé.
+  function refreshNewsInBackground() {
+    try {
+      if (!window.PaulineNews || state.settings.newsEnabled === false) return;
+      if (state.newsRefreshInFlight || isVoiceCallActive()) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (!window.PaulineNews.needsRefresh(state.news, Date.now())) return;
+      state.newsRefreshInFlight = true;
+      window.PaulineNews.refreshNews(state.news, { categories: getEnabledNewsCategories() })
+        .then((result) => {
+          if (result && result.refreshed) {
+            state.news = result.cache;
+            saveJson(STORAGE_KEYS.news, state.news, { secondary: true, silent: true });
+          }
+        })
+        .catch(() => {})
+        .finally(() => { state.newsRefreshInFlight = false; });
+    } catch { /* les actualités ne doivent jamais casser l'app */ }
+  }
+
   function triggerBackgroundWeatherRefresh(options = {}) {
     if (!window.PaulineContext) return 'unavailable';
     const maxAgeMs =
@@ -7724,6 +7759,9 @@
         memories: state.memories,
         events: state.events,
         weather: state.weather,
+        newsCache: state.news,
+        newsEnabled: state.settings.newsEnabled !== false,
+        newsCategories: getEnabledNewsCategories(),
         memoryUsage: state.memoryUsage,
         memoryCapsules: state.memoryCapsules,
         useMemoryCapsules: USE_MEMORY_CAPSULES,
@@ -7818,6 +7856,9 @@
         memories: state.memories,
         events: state.events,
         weather: state.weather,
+        newsCache: state.news,
+        newsEnabled: state.settings.newsEnabled !== false,
+        newsCategories: getEnabledNewsCategories(),
         memoryUsage: state.memoryUsage,
         memoryCapsules: state.memoryCapsules,
         useMemoryCapsules: USE_MEMORY_CAPSULES,
@@ -10421,6 +10462,9 @@
               memories: state.memories,
               events: state.events,
               weather: state.weather,
+              newsCache: state.news,
+              newsEnabled: state.settings.newsEnabled !== false,
+              newsCategories: getEnabledNewsCategories(),
               memoryUsage: state.memoryUsage,
               memoryCapsules: state.memoryCapsules,
               useMemoryCapsules: USE_MEMORY_CAPSULES,
@@ -10857,6 +10901,7 @@
     }
 
     state.weather = loadJson(STORAGE_KEYS.weather, null);
+    state.news = window.PaulineNews ? window.PaulineNews.sanitizeCache(loadJson(STORAGE_KEYS.news, null), Date.now()) : state.news;
 
     const loadedUsage = loadJson(STORAGE_KEYS.memoryUsage, {});
     state.memoryUsage =
@@ -11159,6 +11204,13 @@
     if (els.initiativeToggle) {
       els.initiativeToggle.checked = state.settings.initiativeEnabled !== false;
     }
+    if (els.newsToggle) {
+      els.newsToggle.checked = state.settings.newsEnabled !== false;
+    }
+    (els.newsCategoryToggles || []).forEach((box) => {
+      const cats = state.settings.newsCategories || {};
+      box.checked = cats[box.dataset.newsCategory] !== false;
+    });
     if (els.initiativeLevelSelect) {
       els.initiativeLevelSelect.value = ['doux', 'normal', 'vif'].includes(state.settings.initiativeLevel)
         ? state.settings.initiativeLevel
@@ -11593,6 +11645,11 @@
       nextSettings.compactVoiceContext = els.compactVoiceContextToggle ? els.compactVoiceContextToggle.checked : true;
       nextSettings.pronunciationFixes = els.pronunciationFixesToggle ? els.pronunciationFixesToggle.checked : true;
       nextSettings.initiativeEnabled = els.initiativeToggle ? els.initiativeToggle.checked : true;
+      nextSettings.newsEnabled = els.newsToggle ? els.newsToggle.checked : true;
+      nextSettings.newsCategories = { ...(state.settings.newsCategories || {}) };
+      (els.newsCategoryToggles || []).forEach((box) => {
+        nextSettings.newsCategories[box.dataset.newsCategory] = box.checked;
+      });
       nextSettings.initiativeLevel =
         els.initiativeLevelSelect && ['doux', 'normal', 'vif'].includes(els.initiativeLevelSelect.value)
           ? els.initiativeLevelSelect.value
@@ -11856,12 +11913,14 @@
     });
     safeRun('refreshPiperStoredStatus', () => refreshPiperStoredStatus());
     safeRun('refreshWeatherIfNeeded', () => refreshWeatherIfNeeded());
+    safeRun('refreshNewsInBackground', () => refreshNewsInBackground());
     safeRun('syncPaulineLifeAndNotify', () =>
       syncPaulineLifeAndNotify({ suppressNotification: false })
     );
     setInterval(() => {
       try {
         refreshWeatherIfNeeded();
+        refreshNewsInBackground();
       } catch {
         // ignore timer failure
       }

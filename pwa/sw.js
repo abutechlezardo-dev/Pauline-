@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pauline-pwa-v69';
+const CACHE_NAME = 'pauline-pwa-v70';
 const VENDOR_CACHE_NAME = 'pauline-pwa-vendor-v1';
 const POCKET_CACHE_NAME = 'pauline-pocket-proto-v1';
 const VIDEO_CACHE_NAME = 'pauline-emotion-videos-v2';
@@ -22,6 +22,7 @@ const APP_SHELL_ASSETS = [
   './pauline-capsules.js',
   './pauline-capsule-compiler.js',
   './pauline-initiative.js',
+  './pauline-news.js',
   './pauline-backup.js',
   './app.js',
   './piper-worker.js',
