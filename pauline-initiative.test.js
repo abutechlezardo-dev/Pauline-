@@ -276,7 +276,7 @@ test('branchements app, réglages, cache v66', () => {
   assert.match(index, /id="initiative-toggle"/);
   assert.match(index, /id="initiative-silence-range"[\s\S]*?min="20"[\s\S]*?max="90"[\s\S]*?value="35"/);
   assert.match(index, /pauline-initiative\.js/);
-  assert.match(sw, /pauline-pwa-v68/);
+  assert.match(sw, /pauline-pwa-v69/);
   assert.match(sw, /pauline-initiative\.js/);
   assert.match(voice, /dispatchInitiativeTurn/);
   assert.match(context, /"openThreads"/);

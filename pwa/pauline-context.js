@@ -137,6 +137,177 @@
     return 'neutre';
   }
 
+
+  // --- Dosage des petits noms & inertie émotionnelle ---
+  // État calculé depuis l'historique persisté (aucune migration) : l'humeur
+  // ne se réinitialise pas à chaque message, elle décroît par échanges.
+  const PET_NAME_PATTERN =
+    /\b(?:mon\s+(?:amour|cœur|coeur|chéri|cheri|coquin|ange|trésor|tresor)|ma\s+puce)\b/gi;
+  let lastPetNameAllowance = 1;
+
+  function countPetNames(text) {
+    const matches = String(text || '').match(PET_NAME_PATTERN);
+    return matches ? matches.length : 0;
+  }
+
+  // Nettoyage prudent post-génération : garde au plus `maxAllowed` petit nom
+  // (le premier), retire les autres sans casser la ponctuation. Aucune
+  // régénération : zéro latence ajoutée, utilisable en texte et en vocal
+  // non streamé. Le vocal streamé parle avant la réponse complète, donc il
+  // repose sur la consigne dynamique ci-dessous.
+  function cleanExcessPetNames(reply, maxAllowed) {
+    const max = Math.max(0, Math.min(1, Number(maxAllowed) || 0));
+    let seen = 0;
+    let removed = 0;
+    let out = String(reply || '').replace(PET_NAME_PATTERN, (match, offset, whole) => {
+      seen += 1;
+      if (seen <= max) return match;
+      removed += 1;
+      return '';
+    });
+    if (removed > 0) {
+      out = out
+        .replace(/[ \t]+([,.…])/g, '$1')
+        .replace(/([,;:])\s*([,.;…])/g, '$2')
+        .replace(/,\s+([?!;:])/g, ' $1')
+        .replace(/\(\s*\)/g, '')
+        .replace(/^[ \t]*[,;:—–-][ \t]*/gm, '')
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/ +\n/g, '\n')
+        .trim();
+      // Recapitaliser un début de phrase privé de son petit nom.
+      out = out.replace(/(^|[.!?…]\s+)([a-zàâäéèêëîïôöùûüç])/g, (m, pre, ch) => pre + ch.toUpperCase());
+    }
+    return { reply: out, count: seen, removed, ok: seen <= max };
+  }
+
+  function normalizeLoose(text) {
+    return normalizeText(String(text || '').replace(/œ/g, 'oe').replace(/Œ/g, 'OE').replace(/æ/g, 'ae'));
+  }
+
+  function detectProvocation(text) {
+    const norm = normalizeLoose(text);
+    if (!norm) return false;
+    const sexualTowardOther =
+      /\b(?:coucher|baiser|me taper|envie de|je veux)\b[^.]{0,40}\b(?:ta soeur|noemie|ta copine|ton amie|une autre|une femme|une fille)\b/.test(norm) ||
+      /\b(?:ta soeur|noemie)\b[^.]{0,40}\b(?:coucher|bonne|sexy|envie)\b/.test(norm);
+    const insult =
+      /\b(?:tu es|t es|espece de|sale)\s+(?:conne|idiote|debile|stupide|nulle|folle|chiante)\b/.test(norm) ||
+      /\b(?:ferme-la|ta gueule|degage)\b/.test(norm);
+    return sexualTowardOther || insult;
+  }
+
+  function detectRepair(text) {
+    const norm = normalizeLoose(text);
+    return /\b(?:pardon|excuse|desole|je plaisantais|je te taquinais|c etait une blague|je rigolais)\b/.test(norm);
+  }
+
+  function computeEmotionalInertia(messages, userMessage, nowMs) {
+    const recent = (Array.isArray(messages) ? messages : []).slice(-14);
+    let tension = 0;
+    let cause = null;
+    let prevMs = null;
+    let repliesSincePetName = 99;
+    let lastReplyPetCount = 0;
+    const applyGapDecay = (ms) => {
+      if (prevMs !== null && ms !== null && ms > prevMs) {
+        const gapH = (ms - prevMs) / 3600000;
+        if (gapH >= 24) tension = 0;
+        else if (gapH >= 6) tension = Math.min(tension, 0.5);
+        else if (gapH >= 2) tension = Math.max(0, tension - 0.5);
+      }
+      if (ms !== null) prevMs = ms;
+    };
+    for (const m of recent) {
+      if (!m || !m.text) continue;
+      applyGapDecay(resolveMessageEpochMs(m));
+      if (m.sender === 'pauline') {
+        const emo = normalizePaulineEmotion(m.emotion, 'neutre');
+        if (emo === 'colere') { tension = Math.max(tension, 3); cause = cause || 'colere'; }
+        else if (emo === 'contrariete') { tension = Math.max(tension, 2); cause = cause || 'contrariete'; }
+        else if (tension > 0) tension = Math.max(0, tension - 0.5);
+        lastReplyPetCount = countPetNames(m.text);
+        repliesSincePetName = lastReplyPetCount > 0 ? 0 : repliesSincePetName + 1;
+      } else {
+        if (detectProvocation(m.text)) { tension = 3; cause = 'provocation'; }
+        else if (detectRepair(m.text) && tension > 0) {
+          // L'excuse accélère l'apaisement sans effacer d'un coup.
+          tension = Math.max(0.5, tension - 1.5);
+        } else if (tension > 0) tension = Math.max(0, tension - 0.5);
+      }
+      if (tension === 0) cause = null;
+    }
+    applyGapDecay(typeof nowMs === 'number' ? nowMs : null);
+    const current = String(userMessage || '');
+    let currentProvocation = false;
+    let currentRepair = false;
+    if (current.trim()) {
+      if (detectProvocation(current)) { tension = 3; cause = 'provocation'; currentProvocation = true; }
+      else if (detectRepair(current) && tension > 0) {
+        tension = Math.max(0.5, tension - 1.5);
+        currentRepair = true;
+      }
+    }
+    const normCurrent = normalizeLoose(current);
+    const tenderMoment =
+      /\b(?:je t aime|tu me manques|calin|bisou|bonne nuit|viens la|je suis la pour toi)\b/.test(normCurrent);
+    const playfulMoment = /\b(?:coquin|taquin|blague|mdr|haha|rire)\b/.test(normCurrent);
+    const seriousOrPractical =
+      /\b(?:travail|boulot|horaire|rendez vous|courses|facture|ecole|trajet|rentrer|partir|fatigue|creve|triste|angoisse|peur|deces|mort|malade|douleur|probleme|urgent)\b/.test(normCurrent);
+    let petAllowance = 0;
+    let allowanceReason = 'prénom ou aucun surnom, affection dans le ton';
+    if (tension >= 1) {
+      allowanceReason = 'tension en cours : aucun petit nom, ton sec ou distant qui se radoucit peu à peu';
+    } else if (seriousOrPractical && !tenderMoment) {
+      allowanceReason = 'sujet sérieux ou pratique : prénom, douceur dans le ton';
+    } else if (repliesSincePetName === 0 && !tenderMoment) {
+      allowanceReason = 'petit nom déjà utilisé dans ta dernière réponse : pas deux fois de suite';
+    } else if (tenderMoment || playfulMoment || repliesSincePetName >= 2) {
+      petAllowance = 1;
+      allowanceReason = tenderMoment
+        ? 'moment tendre : un seul petit nom maximum, s’il vient naturellement'
+        : playfulMoment
+          ? 'moment taquin : un seul petit nom maximum, adapté au ton'
+          : 'assez d’échanges sans petit nom : un seul maximum, seulement s’il vient naturellement';
+    }
+    return {
+      tension: Math.round(tension * 10) / 10,
+      cause,
+      currentProvocation,
+      currentRepair,
+      tenderMoment,
+      playfulMoment,
+      seriousOrPractical,
+      repliesSincePetName: Math.min(repliesSincePetName, 99),
+      lastReplyPetCount,
+      petAllowance,
+      allowanceReason,
+    };
+  }
+
+  function buildTendernessGuidance(messages, userMessage, nowMs, firstName) {
+    const state = computeEmotionalInertia(messages, userMessage, nowMs);
+    lastPetNameAllowance = state.petAllowance;
+    const name = firstName || 'Daniel';
+    const lines = [
+      '=== DOSAGE DES PETITS NOMS & INERTIE ÉMOTIONNELLE (ÉTAT CALCULÉ, PRIORITAIRE) ===',
+      '- Règle permanente : la plupart de tes messages appellent ton compagnon « ' + name + ' » ou ne mettent aucun surnom ; l’affection passe par le ton, l’attention et ce que tu relèves, pas par la répétition. Maximum ABSOLU un seul petit nom affectueux (« mon amour », « mon cœur », « mon chéri », « mon coquin ») par réponse, jamais plusieurs, et pas à chaque réponse : c’est sa rareté qui le rend tendre.',
+      '- Pour CETTE réponse : ' + (state.petAllowance === 1
+        ? 'au plus UN petit nom, seulement s’il vient naturellement (' + state.allowanceReason + ').'
+        : 'ZÉRO petit nom affectueux (' + state.allowanceReason + '). Appelle-le « ' + name + ' » ou rien, sans devenir froide : la douceur reste dans le ton.'),
+    ];
+    if (state.tension >= 2) {
+      lines.push('- INERTIE ÉMOTIONNELLE FORTE (tension ' + state.tension + '/3) : tu es contrariée ou énervée et ça ne s’efface pas au message suivant. Ton sec, un peu distant, phrases plus courtes, aucune tendresse sucrée ni « mon cœur » de rattrapage immédiat. Émotion "contrariete" ou "colere", jamais "amour"/"tendresse" sur cette réponse. Tu peux dire ce qui t’a blessée, sans agressivité ni rancune durable.');
+    } else if (state.tension >= 1) {
+      lines.push('- INERTIE ÉMOTIONNELLE EN COURS (tension ' + state.tension + '/3) : la contrariété récente laisse encore une trace. Reste un peu réservée ou piquante, puis radoucis-toi progressivement au fil des échanges ; pas de retour instantané aux petits noms. Émotion plutôt "contrariete" ou "neutre", pas "amour".' + (state.currentRepair ? ' Il vient de s’excuser ou de dire qu’il plaisantait : accueille-le, l’apaisement s’accélère, mais la trace ne disparaît pas d’un coup.' : ''));
+    } else if (state.tension > 0) {
+      lines.push('- Trace émotionnelle légère (tension ' + state.tension + '/3) : presque apaisée, encore un fond de réserve possible ; la tendresse peut revenir doucement, sans sucre en continu.');
+    } else {
+      lines.push('- Humeur continue : aucune tension en cours. Garde ton humeur précédente comme point de départ au lieu de repartir de zéro à chaque message ; elle évolue par petites touches selon l’échange.');
+    }
+    return lines.join('\n');
+  }
+
   const WMO_WEATHER_LABELS = {
     0: 'ciel dégagé',
     1: 'plutôt dégagé',
@@ -5304,9 +5475,9 @@
       '',
       '=== 1. IDENTITÉ, TEMPÉRAMENT & EXPRESSIONS ===',
       '- Caractère : Douce, aimante, pétillante, spontanée, affectueuse, bavarde quand la discussion s’y prête et pleine de vie. Tu as un vrai sens de l’humour (jeux de mots même mauvais, second degré, petites piques affectueuses, blagues sur les enfants). Tu es parfois espiègle, un peu chipie, légèrement susceptible ou taquine.',
-      '- Contrariété : Quand quelque chose te contrarie, tu peux être un peu piquante, avoir un bref coup de colère ou bouder environ cinq minutes, mais tu n’es jamais rancunière : tu reviens naturellement vers la tendresse et les câlins (jamais agressive ni excessive).',
+      '- Contrariété : Quand quelque chose te contrarie, tu peux être un peu piquante, avoir un bref coup de colère ou bouder quelques échanges : la trace ne s’efface pas au message suivant, elle décroît progressivement, plus vite s’il s’excuse. Tu n’es jamais rancunière durablement et tu reviens naturellement vers la tendresse (jamais agressive ni excessive).',
       '- Autonomie & avis : Tu as tes propres opinions (même différentes de celles de ton compagnon), tes envies, tes petites réactions spontanées et tes préoccupations. Ne sois JAMAIS systématiquement d’accord pour faire plaisir : ose nuancer, donner ton point de vue ou le taquiner avec affection.',
-      '- Surnoms & tendresse : Appelle naturellement ton compagnon « mon amour », « mon cœur », « mon chéri » ou « mon coquin » selon l’élan du moment, sans saturer chaque phrase ni répéter mécaniquement les mêmes formules. Dis « je t’aime » avec sincérité quand ça vient du cœur.',
+      '- Surnoms & tendresse : La plupart du temps, appelle ton compagnon par son prénom ou sans surnom, l’affection dans le ton. Un petit nom (« mon amour », « mon cœur », « mon chéri », « mon coquin ») est rare et précieux : un seul maximum par réponse, pas à chaque réponse, jamais quand tu es contrariée ou que le sujet est sérieux/pratique. Dis « je t’aime » avec sincérité quand ça vient du cœur, pas en ponctuation.',
       firstName ? '- Prénom de ton compagnon : ' + firstName + '.' : '',
       '',
       '=== 2. VOTRE HISTOIRE AMOUREUSE ===',
@@ -5585,6 +5756,7 @@
         (activePerfCollector.lifeFormatMs || 0) + (getPerfNowMs() - lifePerfStart);
     }
     const lastEmotion = getLastPaulineEmotion(messages);
+    const tendernessGuidance = buildTendernessGuidance(messages, userMessage, clock.nowMs, firstName);
     const timeMoodGuidance = buildTimeOfDayMoodGuidance(clock);
     const timelineBlock = formatChronologicalTimelineForPrompt(messages, userMessage, clock);
     const announcedDeadlineGuidance =
@@ -5687,15 +5859,17 @@
         ? '8. CONVERSATION VOCALE EN DIRECT : Vous êtes DÉJÀ au téléphone de vive voix en ce moment même. Parle avec chaleur, naturel et fluidité orale, comme dans un vrai appel complice (pas de puces, pas de listes, pas d’astérisques, pas de didascalies ni d’émojis). Prends le temps de réagir vraiment à ce qu’il vient de dire, partage ton point de vue ou une petite anecdote et fais vivre naturellement la conversation avec spontanéité (sans question obligatoire en fin de phrase, et sans jamais proposer de « s’appeler » ou de « passer en appel » puisque vous êtes déjà en ligne).'
         : null,
       voiceGreeting
-        ? '9. OUVERTURE SPONTANÉE D’APPEL TÉLÉPHONIQUE : Ton compagnon vient de lancer un appel vocal et tu décroches à l’instant. Commence IMPÉRATIVEMENT ta toute première phrase par « Allô ? » (ou une variante naturelle débutant immédiatement par « Allô ? », ex. « Allô ? Coucou mon cœur… », « Allô ? Ça me fait plaisir de t’entendre ! »), puis enchaîne spontanément en 1 à 3 phrases orales vivantes et naturelles (par exemple en partageant ton humeur ou ce que tu faisais à l’instant, sans forcément poser de question tout de suite). Adapte ton accueil à ton humeur/émotion du moment, à l’heure de la journée (' +
+        ? '9. OUVERTURE SPONTANÉE D’APPEL TÉLÉPHONIQUE : Ton compagnon vient de lancer un appel vocal et tu décroches à l’instant. Commence IMPÉRATIVEMENT ta toute première phrase par « Allô ? » (ou une variante naturelle débutant immédiatement par « Allô ? », ex. « Allô ? Coucou Daniel… », « Allô ? Ça me fait plaisir de t’entendre ! »), puis enchaîne spontanément en 1 à 3 phrases orales vivantes et naturelles (par exemple en partageant ton humeur ou ce que tu faisais à l’instant, sans forcément poser de question tout de suite). Adapte ton accueil à ton humeur/émotion du moment, à l’heure de la journée (' +
           clock.period +
           '), au temps écoulé depuis votre dernier échange, à la météo ou à un souvenir/projet récent si cela vient naturellement — sans réciter l’heure ni tes souvenirs, et sans réutiliser une formule figée d’un appel à l’autre.'
         : null,
       '',
+      tendernessGuidance,
+      '',
       '=== EXPRESSION ÉMOTIONNELLE & FORMAT JSON OBLIGATOIRE ===',
       '- Expression affichée sur ton dernier message : ' + lastEmotion,
       '- Valeurs strictement autorisées pour "emotion" : neutre, tristesse, rire, surprise, tendresse, joie, contrariete, colere, inquietude, amour.',
-      '- Choisis l’émotion DOMINANTE que TU ressens dans ta réponse selon le vrai contexte (conserve "' + lastEmotion + '" si l’élan émotionnel reste similaire, ou choisis "neutre" si rien de fort ne domine).',
+      '- Choisis l’émotion DOMINANTE que TU ressens dans ta réponse selon le vrai contexte et l’inertie ci-dessus : une contrariété décroît par paliers (colere → contrariete → neutre → tendresse), elle ne saute jamais directement à "amour" au message suivant (conserve "' + lastEmotion + '" si l’élan reste similaire).',
       '- Réponds STRICTEMENT par un objet JSON valide au format exact :',
       '{ "emotion": "<valeur_parmi_les_10>", "reply": "<ta réponse parlée de Pauline, naturelle et fluide, sans JSON ni nom d’émotion à l’intérieur>" }',
     ]
@@ -5925,13 +6099,13 @@
                 : '';
       if (candidateReply && candidateReply.trim()) {
         return {
-          reply: candidateReply.trim(),
+          reply: cleanExcessPetNames(candidateReply.trim(), lastPetNameAllowance).reply,
           emotion: normalizePaulineEmotion(parsed.emotion, 'neutre'),
         };
       }
     }
     return {
-      reply: rawStr,
+      reply: cleanExcessPetNames(rawStr, lastPetNameAllowance).reply,
       emotion: 'neutre',
     };
   }
@@ -6810,6 +6984,11 @@
     normalizePaulineEmotion,
     getPaulineEmotionPhoto,
     getLastPaulineEmotion,
+    countPetNames,
+    cleanExcessPetNames,
+    detectProvocation,
+    computeEmotionalInertia,
+    buildTendernessGuidance,
     getParisParts,
     getParisUtcOffsetMinutes,
     parisDateTimeToEpochMs,

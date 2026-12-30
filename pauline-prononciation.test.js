@@ -56,6 +56,6 @@ test('branchement combiné initiative + prononciation, cache v66 unique', () => 
   assert.match(app, /pronunciationFixesToggle/);
   assert.match(index, /id="pronunciation-fixes-toggle"/);
   assert.match(index, /id="initiative-toggle"/);
-  assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v68';/);
+  assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v69';/);
   assert.doesNotMatch(sw, /pauline-pwa-v65/);
 });
