@@ -36,6 +36,7 @@
     compactionEnabled: true,
     compactVoiceContext: true,
     pronunciationFixes: true,
+    roundChatUi: true,
     initiativeEnabled: true,
     initiativeLevel: 'doux',
     initiativeSilenceSec: 35,
@@ -415,6 +416,10 @@
     capsuleCompilerToggle: document.getElementById('capsule-compiler-toggle'),
     compactVoiceContextToggle: document.getElementById('compact-voice-context-toggle'),
     pronunciationFixesToggle: document.getElementById('pronunciation-fixes-toggle'),
+    roundChatUiToggle: document.getElementById('round-chat-ui-toggle'),
+    rondAvatarImg: document.getElementById('rond-avatar-img'),
+    rondEmotionChip: document.getElementById('rond-emotion-chip'),
+    rondStatus: document.getElementById('rond-status'),
     initiativeToggle: document.getElementById('initiative-toggle'),
     initiativeLevelSelect: document.getElementById('initiative-level-select'),
     initiativeSilenceRange: document.getElementById('initiative-silence-range'),
@@ -1110,12 +1115,53 @@
     }
   }
 
+  const ROND_EMOTION_LABELS = { neutre: 'neutre', joie: 'joie', rire: 'rire', tendresse: 'tendresse', amour: 'amour', tristesse: 'tristesse', colere: 'contrariété', contrariete: 'contrariété', surprise: 'surprise', inquietude: 'inquiétude', attente: 'attente' };
+
+  function isRoundChatUiEnabled() {
+    return state.settings.roundChatUi !== false;
+  }
+
+  function applyRoundChatUi() {
+    const shell = document.getElementById('app-shell');
+    if (shell) shell.classList.toggle('chat-ui-rond', isRoundChatUiEnabled());
+    updateRondHero();
+  }
+
+  function updateRondHero(emotionOverride) {
+    if (!els.rondAvatarImg) return;
+    let emotion = emotionOverride;
+    if (!emotion) {
+      for (let i = state.messages.length - 1; i >= 0; i -= 1) {
+        if (state.messages[i] && state.messages[i].sender === 'pauline' && state.messages[i].emotion) {
+          emotion = state.messages[i].emotion;
+          break;
+        }
+      }
+    }
+    const emotionKey = window.PaulineContext
+      ? window.PaulineContext.normalizePaulineEmotion(emotion || 'neutre', 'neutre')
+      : 'neutre';
+    const photoUrl = window.PaulineContext
+      ? window.PaulineContext.getPaulineEmotionPhoto(emotionKey)
+      : 'assets/emotions/neutre.jpg';
+    if (els.rondAvatarImg.getAttribute('src') !== photoUrl) els.rondAvatarImg.src = photoUrl;
+    const label = ROND_EMOTION_LABELS[emotionKey] || emotionKey;
+    if (els.rondEmotionChip) els.rondEmotionChip.textContent = label;
+    if (els.rondStatus) {
+      // Pas de doublon avec le statut de l'en-tête : l'émotion vit dans le chip.
+      els.rondStatus.textContent = '';
+    }
+    const hero = document.getElementById('rond-hero');
+    if (hero) hero.classList.toggle('is-speaking', Boolean(state.isSpeaking || state.isSending));
+  }
+
   function renderMessages() {
     if (isVoiceCallActive()) {
       state.chatRenderPendingAfterVoiceCall = true;
       return;
     }
     state.chatRenderPendingAfterVoiceCall = false;
+    updateRondHero();
     els.chatMessages.innerHTML = '';
 
     if (state.messages.length === 0 && !state.isSending) {
@@ -7434,13 +7480,13 @@
 
     if (els.chatInput) {
       if (avail.state === 'sleeping') {
-        els.chatInput.placeholder = 'Mode sommeil (00 h – 05 h) : téléphone de Pauline éteint…';
+        els.chatInput.placeholder = 'Pauline dort (00 h–05 h)…';
       } else if (avail.state === 'unavailable') {
-        els.chatInput.placeholder = 'Pauline est indisponible : ton message sera mis en attente…';
+        els.chatInput.placeholder = 'Pauline indisponible…';
       } else if (avail.state === 'busy') {
-        els.chatInput.placeholder = 'Envoie un petit SMS à Pauline (appel impossible)…';
+        els.chatInput.placeholder = 'Petit SMS à Pauline…';
       } else {
-        els.chatInput.placeholder = 'Écris un message à Pauline…';
+        els.chatInput.placeholder = 'Écris à Pauline…';
       }
     }
 
@@ -11201,6 +11247,9 @@
     if (els.pronunciationFixesToggle) {
       els.pronunciationFixesToggle.checked = state.settings.pronunciationFixes !== false;
     }
+    if (els.roundChatUiToggle) {
+      els.roundChatUiToggle.checked = state.settings.roundChatUi !== false;
+    }
     if (els.initiativeToggle) {
       els.initiativeToggle.checked = state.settings.initiativeEnabled !== false;
     }
@@ -11644,6 +11693,7 @@
       nextSettings.compactionEnabled = els.capsuleCompilerToggle ? els.capsuleCompilerToggle.checked : true;
       nextSettings.compactVoiceContext = els.compactVoiceContextToggle ? els.compactVoiceContextToggle.checked : true;
       nextSettings.pronunciationFixes = els.pronunciationFixesToggle ? els.pronunciationFixesToggle.checked : true;
+      nextSettings.roundChatUi = els.roundChatUiToggle ? els.roundChatUiToggle.checked : true;
       nextSettings.initiativeEnabled = els.initiativeToggle ? els.initiativeToggle.checked : true;
       nextSettings.newsEnabled = els.newsToggle ? els.newsToggle.checked : true;
       nextSettings.newsCategories = { ...(state.settings.newsCategories || {}) };
@@ -11691,6 +11741,8 @@
       }
 
       state.settings = nextSettings;
+      applyRoundChatUi();
+      renderMessages();
       if (state.settings.compactionEnabled !== false) scheduleCapsuleCompiler();
       else if (capsuleCompiler) capsuleCompiler.stop();
       if (state.settings.voiceEngine !== prevEngine || state.settings.piperVoiceId !== prevVoiceId) {
@@ -11900,6 +11952,7 @@
       updateStatusLine();
       updateSendButtonState();
     });
+    safeRun('applyRoundChatUi', () => applyRoundChatUi());
     safeRun('renderMessages', () => renderMessages());
     safeRun('renderMemories', () => renderMemories());
     safeRun('voices', () => {

@@ -141,5 +141,5 @@ test('parse : le nettoyage s’applique selon l’allocation calculée, sans ré
 
 test('cache v70', () => {
   const sw = fs.readFileSync(path.join(__dirname, 'pwa/sw.js'), 'utf8');
-  assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v70';/);
+  assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v71';/);
 });

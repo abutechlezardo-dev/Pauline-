@@ -139,6 +139,6 @@ test('contexte : bloc actualités injecté, désactivable, cache v70', () => {
   assert.match(sys(pc, [], t, 'Coucou', { newsCache: cache }), /ACTUALITÉS DU JOUR/);
   assert.doesNotMatch(sys(pc, [], t, 'Coucou', { newsCache: cache, newsEnabled: false }), /ACTUALITÉS DU JOUR/);
   const sw = fs.readFileSync(path.join(__dirname, 'pwa/sw.js'), 'utf8');
-  assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v70';/);
+  assert.match(sw, /const CACHE_NAME = 'pauline-pwa-v71';/);
   assert.match(sw, /pauline-news\.js/);
 });

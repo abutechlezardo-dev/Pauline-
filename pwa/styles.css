@@ -1534,3 +1534,61 @@ body.voice-mode-open {
     object-position: 50% 18%;
   }
 }
+
+/* Interface texto « grand rond » (v71, réglage roundChatUi, vocal inchangé) */
+.rond-hero { display: none; }
+.app-shell.chat-ui-rond .chat-view {
+  background:
+    radial-gradient(ellipse 90% 42% at 50% -6%, rgba(146, 64, 92, 0.42), rgba(146, 64, 92, 0) 62%),
+    linear-gradient(180deg, #241423 0%, #171019 46%, #100c13 100%);
+}
+.app-shell.chat-ui-rond .chat-wallpaper,
+.app-shell.chat-ui-rond .chat-scrim { display: none; }
+.app-shell.chat-ui-rond .rond-hero {
+  display: flex; flex-direction: column; align-items: center; gap: 8px;
+  padding: 14px 12px 6px; flex-shrink: 0;
+}
+.rond-status { display: none; } /* statut déjà dans l'en-tête, émotion dans le chip */
+.rond-avatar-wrap { position: relative; width: clamp(118px, 34vw, 168px); aspect-ratio: 1; }
+.rond-avatar-wrap::before, .rond-avatar-wrap::after {
+  content: ""; position: absolute; inset: -10px; border-radius: 50%;
+  border: 1.5px solid rgba(232, 168, 152, 0.35); pointer-events: none;
+}
+.rond-avatar-wrap::after { inset: -20px; border-color: rgba(232, 168, 152, 0.16); }
+.rond-hero.is-speaking .rond-avatar-wrap::before { animation: rond-ring 1.6s ease-in-out infinite; }
+@keyframes rond-ring { 0%,100% { transform: scale(1); opacity: .8; } 50% { transform: scale(1.045); opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { .rond-hero.is-speaking .rond-avatar-wrap::before { animation: none; } }
+.rond-avatar-img {
+  width: 100%; height: 100%; border-radius: 50%; object-fit: cover;
+  object-position: center 20%; display: block;
+  border: 2px solid rgba(255, 255, 255, 0.22);
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.55);
+}
+.rond-emotion-chip {
+  position: absolute; left: 50%; bottom: -8px; transform: translateX(-50%);
+  padding: 3px 12px; border-radius: 999px; font-size: 0.74rem; font-weight: 600;
+  color: #f6e8ee; background: rgba(52, 30, 46, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.2); white-space: nowrap;
+}
+.rond-wave { display: flex; align-items: center; gap: 4px; height: 16px; margin-top: 6px; }
+.rond-wave span { width: 3px; border-radius: 2px; background: rgba(232, 168, 152, 0.55); height: 6px; }
+.rond-wave span:nth-child(2), .rond-wave span:nth-child(4) { height: 11px; }
+.rond-wave span:nth-child(3) { height: 15px; }
+.app-shell.chat-ui-rond .msg-avatar { display: none; }
+.app-shell.chat-ui-rond .msg-row.pauline .msg-col { max-width: 92%; }
+.app-shell.chat-ui-rond .msg-row.pauline .msg-bubble,
+.app-shell.chat-ui-rond .msg-row.pauline .msg-bubble.msg-bubble-emotion {
+  background: transparent; border: none; box-shadow: none; backdrop-filter: none;
+  min-width: 0; min-height: 0; padding: 4px 6px; display: block;
+}
+.app-shell.chat-ui-rond .msg-bubble-bg,
+.app-shell.chat-ui-rond .msg-bubble-scrim,
+.app-shell.chat-ui-rond .msg-sender { display: none; }
+.app-shell.chat-ui-rond .msg-bubble-content { text-shadow: none; }
+.app-shell.chat-ui-rond .msg-row.user .msg-bubble {
+  background: #6d2438; color: #fdf3f5; font-weight: 500;
+  border-radius: 20px; border-bottom-right-radius: 6px; box-shadow: none;
+}
+.app-shell.chat-ui-rond .msg-time { text-shadow: none; color: rgba(247, 244, 249, 0.45); }
+.app-shell.chat-ui-rond .chat-input-bar { background: rgba(18, 12, 19, 0.92); }
+.app-shell.chat-ui-rond .send-btn { background: #6d2438; color: #fdf3f5; }
